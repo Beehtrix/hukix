@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loophalt-agent"
+version = "0.1.0"
+description = "Loophalt Agent — a terminal coding agent with the Loophalt security scanner built in"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Loophalt contributors" }]
+keywords = ["ai-agent", "coding-assistant", "cli", "security", "loophalt"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/loophalt/loophalt-agent"
+Scanner = "https://github.com/loophalt/loophalt"
+
+[project.scripts]
+loophalt-agent = "loophalt_agent:main"
+
+[tool.setuptools]
+py-modules = ["loophalt_agent"]

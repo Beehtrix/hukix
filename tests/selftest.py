@@ -416,6 +416,56 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestGemini(unittest.TestCase):
+    def setUp(self):
+        self.p = la.GeminiProvider("test-key", "gemini-3-flash-preview")
+
+    def test_convert_merges_and_maps_roles(self):
+        msgs = [
+            {"role": "user", "content": "build it"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "gemini-0", "name": "read_file",
+                             "args": {"path": "a.py"}}]},
+            {"role": "tool", "tool_call_id": "gemini-0", "name": "read_file",
+             "content": "print(1)"},
+            {"role": "tool", "tool_call_id": "gemini-1", "name": "list_files",
+             "content": "a.py"},
+        ]
+        contents = self.p._convert(msgs)
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
+        fc = contents[1]["parts"][0]["functionCall"]
+        self.assertEqual(fc["name"], "read_file")
+        # both tool results merged into ONE user turn, matched by name
+        responses = contents[2]["parts"]
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(responses[0]["functionResponse"]["name"], "read_file")
+        self.assertEqual(responses[1]["functionResponse"]["name"], "list_files")
+
+    def test_parse_text_and_calls(self):
+        data = {"candidates": [{"content": {"parts": [
+            {"text": "working on it"},
+            {"functionCall": {"name": "grep", "args": {"pattern": "x"}}},
+        ]}}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}}
+        out = self.p._parse(data)
+        self.assertEqual(out["text"], "working on it")
+        self.assertEqual(out["tool_calls"][0]["name"], "grep")
+        self.assertEqual(out["tool_calls"][0]["args"], {"pattern": "x"})
+        self.assertEqual(out["usage"], {"input": 10, "output": 5})
+
+    def test_make_provider_gemini(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ["GEMINI_API_KEY"] = "k"
+            prov = la.make_provider("gemini")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.GeminiProvider)
+        self.assertEqual(prov.model, "gemini-3-flash-preview")
+
+
 class TestMcp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-")

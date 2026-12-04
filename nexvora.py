@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1271,6 +1271,78 @@ def _model_env():
     return os.environ.get("NEXVORA_MODEL") or os.environ.get("LOOPHALT_AGENT_MODEL")
 
 
+class GeminiProvider:
+    """Google Gemini via the AI Studio generateContent API.
+
+    Gemini matches function responses by NAME (no call ids), so calls get
+    synthetic ids and results are converted back by tool name. Consecutive
+    same-role contents are merged — the API expects alternating turns.
+    """
+    name = "gemini"
+
+    def __init__(self, api_key, model):
+        self.api_key = api_key
+        self.model = model
+
+    def _convert(self, messages):
+        contents = []
+        for m in messages:
+            if m["role"] == "user":
+                role, parts = "user", [{"text": m["content"]}]
+            elif m["role"] == "assistant":
+                role, parts = "model", []
+                if m.get("content"):
+                    parts.append({"text": m["content"]})
+                for tc in m.get("tool_calls", []):
+                    parts.append({"functionCall": {"name": tc["name"],
+                                                   "args": tc["args"]}})
+                if not parts:
+                    parts = [{"text": ""}]
+            elif m["role"] == "tool":
+                role = "user"
+                parts = [{"functionResponse": {
+                    "name": m["name"],
+                    "response": {"result": m["content"]}}}]
+            else:
+                continue
+            if contents and contents[-1]["role"] == role:
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": role, "parts": parts})
+        return contents
+
+    def _parse(self, data):
+        cand = (data.get("candidates") or [{}])[0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        text, calls = "", []
+        for i, part in enumerate(parts):
+            if "text" in part:
+                text += part["text"]
+            elif "functionCall" in part:
+                fc = part["functionCall"]
+                calls.append({"id": "gemini-%d" % i, "name": fc.get("name", ""),
+                              "args": fc.get("args") or {}})
+        usage = data.get("usageMetadata") or {}
+        return {"text": text, "tool_calls": calls,
+                "usage": {"input": usage.get("promptTokenCount", 0),
+                          "output": usage.get("candidatesTokenCount", 0)}}
+
+    def chat(self, system, messages):
+        decls = [{"name": t["name"], "description": t["description"],
+                  "parameters": {"type": "object",
+                                 "properties": _spec_schema(t)[0],
+                                 "required": _spec_schema(t)[1]}}
+                 for t in all_tool_specs()]
+        data = _http_json(
+            "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
+            % self.model,
+            {"system_instruction": {"parts": [{"text": system}]},
+             "contents": self._convert(messages),
+             "tools": [{"function_declarations": decls}]},
+            {"x-goog-api-key": self.api_key})
+        return self._parse(data)
+
+
 def make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").lower()
@@ -1279,6 +1351,8 @@ def make_provider(provider_name=None, model=None):
             provider_name = "anthropic"
         elif os.environ.get("OPENAI_API_KEY"):
             provider_name = "openai"
+        elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+            provider_name = "gemini"
     if provider_name == "anthropic":
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:
@@ -1290,6 +1364,11 @@ def make_provider(provider_name=None, model=None):
             raise ToolError("OPENAI_API_KEY is not set")
         return OpenAIProvider(key, model or _model_env() or "gpt-4.1",
                               os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1")
+    if provider_name == "gemini":
+        key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not key:
+            raise ToolError("GEMINI_API_KEY is not set")
+        return GeminiProvider(key, model or _model_env() or "gemini-3-flash-preview")
     if provider_name == "ollama":
         # Local open-weight model via Ollama — no API key exists or is needed.
         return OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
@@ -1532,7 +1611,7 @@ def main(argv=None):
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama"], default=None)
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini"], default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")

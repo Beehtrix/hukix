@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -198,12 +198,29 @@ TOOL_SPECS = [
         },
         "required": [],
     },
+    {
+        "name": "spawn_agent",
+        "description": ("Delegate a self-contained sub-task to a fresh sub-agent with its own clean "
+                        "context (same project, same tools). Use it for parallelisable research, "
+                        "a large search, or an independent piece of work whose intermediate steps "
+                        "would clutter your own context. The sub-agent returns only its final "
+                        "summary. Sub-agents cannot spawn further sub-agents."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "The complete sub-task, stated so the sub-agent needs nothing else"},
+                "max_steps": {"type": "integer", "description": "Step budget for the sub-agent (default 20, max 25)"},
+            },
+            "required": ["task"],
+        },
+    },
 ]
 
 
 class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
-                 shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None):
+                 shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
+                 depth=0, provider=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -215,6 +232,8 @@ class Context:
         self.hooks = dict(hooks or {})
         self.checkpoints = []  # [(path, old_content_or_None)] — /undo stack
         self.todos = []
+        self.depth = depth      # 0 = main agent; sub-agents run at depth+1
+        self.provider = provider  # set by agent_turn; spawn_agent needs it
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo)."""
@@ -874,6 +893,44 @@ def tool_todo_write(ctx, items):
     return "\n".join(lines)
 
 
+def tool_spawn_agent(ctx, task, max_steps=20):
+    """Delegate a sub-task to a fresh sub-agent (own context, same project).
+
+    Depth is capped at 1: a sub-agent cannot spawn its own sub-agents.
+    The child inherits the parent's locks (plan mode, shell allowlist,
+    approval mode) and gets its own checkpoint stack. Only its final
+    summary comes back — the intermediate steps stay out of the parent's
+    context, which is the point.
+    """
+    if ctx.depth >= 1:
+        return "error: sub-agents cannot spawn sub-agents (depth cap reached)"
+    provider = ctx.provider
+    if provider is None:
+        return "error: no provider is attached to this session"
+    try:
+        steps = max(1, min(int(max_steps or 20), 25))
+    except (TypeError, ValueError):
+        steps = 20
+
+    def child_print(text):
+        ctx.print_fn("  [sub-agent] %s" % text)
+
+    child = Context(ctx.root, auto_yes=ctx.auto_yes, scanner=ctx.scanner,
+                    input_fn=ctx.input_fn, print_fn=child_print,
+                    shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
+                    allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
+                    depth=ctx.depth + 1, provider=provider)
+    system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
+              "sub-task. Work only on that sub-task, use tools as needed, and "
+              "finish with a concise summary of what you found or did — that "
+              "summary is all the main agent will see.")
+    child_messages = []
+    final = agent_turn(provider, child, child_messages, task,
+                       max_steps=steps, system=system)
+    return _truncate("[sub-agent result]\n%s" % (final or "(no summary produced)"),
+                     8000)
+
+
 TOOL_FUNCS = {
     "read_file": tool_read_file,
     "write_file": tool_write_file,
@@ -886,6 +943,7 @@ TOOL_FUNCS = {
     "site_info": tool_site_info,
     "todo_write": tool_todo_write,
     "loophalt_scan": tool_loophalt_scan,
+    "spawn_agent": tool_spawn_agent,
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project"}
@@ -1219,6 +1277,7 @@ def _compact_context(provider, system, messages, budget=150000,
 
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text."""
+    ctx.provider = provider
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0

@@ -415,5 +415,43 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestSubAgents(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_spawn_agent_round_trip(self):
+        # script order: parent asks to spawn -> child answers -> parent wraps up
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call("c1", "spawn_agent",
+                                             {"task": "count the files"})]},
+            {"text": "There are 3 files.", "tool_calls": []},
+            {"text": "Done — the sub-agent reports 3 files.", "tool_calls": []},
+        ])
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "delegate it")
+        self.assertIn("3 files", final)
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("[sub-agent result]", tool_msgs[0]["content"])
+        self.assertIn("There are 3 files.", tool_msgs[0]["content"])
+
+    def test_depth_cap(self):
+        self.ctx.depth = 1
+        self.ctx.provider = ScriptedProvider([])
+        out = la.tool_spawn_agent(self.ctx, "anything")
+        self.assertIn("depth cap", out)
+
+    def test_no_provider_is_clean_error(self):
+        out = la.tool_spawn_agent(self.ctx, "anything")
+        self.assertIn("no provider", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

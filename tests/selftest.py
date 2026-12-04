@@ -13,6 +13,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -413,6 +414,60 @@ class TestCompaction(unittest.TestCase):
         stub = _StubProvider()
         self.assertFalse(la._compact_context(stub, "sys", msgs, budget=10 ** 9))
         self.assertEqual(stub.calls, 0)
+
+
+class TestMcp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=self.out.append)
+        self.servers = []
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.close()
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _config(self):
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_mcp_server.py")
+        return {"mcp_servers": {"fake": {"command": [sys.executable, fake]}}}
+
+    def test_connect_registers_and_calls(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__fake__echo_upper", names)
+        result = la.run_tool(self.ctx, "mcp__fake__echo_upper", {"text": "abc"})
+        self.assertEqual(result, "ABC")
+
+    def test_plan_mode_blocks_mcp(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "mcp__fake__echo_upper", {"text": "abc"})
+        self.assertTrue(result.startswith("error: plan mode is ON"))
+
+    def test_bad_server_is_skipped(self):
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"nope": {"command": ["/nonexistent/binary-xyz"]}}},
+            print_fn=self.out.append)
+        self.assertEqual(servers, [])
+
+    def test_spec_schema_normalises_both_shapes(self):
+        flat = {"properties": {"a": {}}, "required": ["a"]}
+        nested = {"input_schema": {"properties": {"b": {}}, "required": []}}
+        self.assertEqual(la._spec_schema(flat), ({"a": {}}, ["a"]))
+        self.assertEqual(la._spec_schema(nested), ({"b": {}}, []))
+        # every built-in spec must normalise without raising
+        for spec in la.TOOL_SPECS:
+            props, req = la._spec_schema(spec)
+            self.assertIsInstance(props, dict)
+            self.assertIsInstance(req, list)
 
 
 class TestSubAgents(unittest.TestCase):

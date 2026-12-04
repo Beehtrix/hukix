@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -964,6 +964,15 @@ def _run_hook(ctx, hook_name):
 
 
 def run_tool(ctx, name, args):
+    if name in MCP_DISPATCH:
+        if ctx.plan_mode:
+            return ("error: plan mode is ON — MCP tools are blocked too, since "
+                    "an external tool may change state outside the project.")
+        server, remote = MCP_DISPATCH[name]
+        try:
+            return server.call(remote, args or {})
+        except Exception as e:  # a dead server must never crash the loop
+            return "error: MCP call failed: %s" % e
     fn = TOOL_FUNCS.get(name)
     if fn is None:
         return "error: unknown tool %s" % name
@@ -982,6 +991,114 @@ def run_tool(ctx, name, args):
     if name in ("write_file", "edit_file") and not result.startswith("error"):
         result += _run_hook(ctx, "after_write")
     return result
+
+
+# --------------------------------------------------------------------------
+# MCP client (stdio transport, JSON-RPC 2.0, newline-delimited)
+#
+# Servers are declared in .nexvora.json:
+#   "mcp_servers": {"docs": {"command": ["npx", "-y", "some-mcp-server"],
+#                            "env": {"KEY": "value"}}}
+# Their tools appear as mcp__<server>__<tool> alongside the built-ins.
+# --------------------------------------------------------------------------
+
+
+class McpServer:
+    def __init__(self, name, command, env=None):
+        self.name = name
+        self._id = 0
+        full_env = dict(os.environ)
+        full_env.update(env or {})
+        self.proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=full_env)
+        self.tools = []
+
+    def _send(self, payload):
+        self.proc.stdin.write(json.dumps(payload) + "\n")
+        self.proc.stdin.flush()
+
+    def _request(self, method, params=None):
+        self._id += 1
+        rid = self._id
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method,
+                    "params": params or {}})
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise ToolError("MCP server '%s' closed the connection" % self.name)
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # tolerate stray non-JSON lines on stdout
+            if msg.get("id") != rid:
+                continue  # a notification or someone else's response
+            if "error" in msg:
+                raise ToolError("MCP '%s' error: %s" % (self.name, msg["error"]))
+            return msg.get("result") or {}
+
+    def connect(self):
+        self._request("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "nexvora", "version": VERSION},
+        })
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        result = self._request("tools/list")
+        self.tools = result.get("tools", [])
+        return self.tools
+
+    def call(self, tool, args):
+        result = self._request("tools/call", {"name": tool, "arguments": args})
+        parts = []
+        for block in result.get("content", []):
+            if block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            else:
+                parts.append("[%s content]" % block.get("type", "unknown"))
+        text = "\n".join(parts) if parts else "(no content returned)"
+        if result.get("isError"):
+            return "error: %s" % text
+        return _truncate(text)
+
+    def close(self):
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+
+
+def connect_mcp_servers(config, print_fn=print):
+    """Spawn every configured MCP server and register its tools.
+
+    Returns the list of live McpServer objects. A server that fails to
+    start is reported and skipped — it never blocks the session.
+    """
+    servers = []
+    for name, cfg in (config.get("mcp_servers") or {}).items():
+        command = (cfg or {}).get("command")
+        if not command:
+            print_fn("MCP '%s': no command configured — skipped" % name)
+            continue
+        try:
+            server = McpServer(name, command, (cfg or {}).get("env"))
+            tools = server.connect()
+        except Exception as e:
+            print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
+            continue
+        for tool in tools:
+            schema = tool.get("inputSchema") or {}
+            full = "mcp__%s__%s" % (name, tool["name"])
+            DYNAMIC_TOOLS.append({
+                "name": full,
+                "description": "[MCP %s] %s" % (name, tool.get("description", "")),
+                "properties": schema.get("properties", {}),
+                "required": schema.get("required", []),
+            })
+            MCP_DISPATCH[full] = (server, tool["name"])
+        servers.append(server)
+        print_fn("MCP '%s': connected, %d tool(s)" % (name, len(tools)))
+    return servers
 
 
 # --------------------------------------------------------------------------
@@ -1021,6 +1138,28 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     raise last_err
 
 
+def _spec_schema(t):
+    """Normalise a tool spec to (properties, required).
+
+    Specs come in two shapes: flat (properties/required at top level) and
+    Anthropic-style (nested under input_schema). Providers use this so
+    both shapes work — without it the nested shape crashes chat().
+    """
+    if "input_schema" in t:
+        s = t["input_schema"] or {}
+        return s.get("properties", {}), s.get("required", [])
+    return t.get("properties", {}), t.get("required", [])
+
+
+def all_tool_specs():
+    """Built-in specs plus any dynamically registered (MCP) tools."""
+    return TOOL_SPECS + DYNAMIC_TOOLS
+
+
+DYNAMIC_TOOLS = []   # specs registered at runtime (MCP servers)
+MCP_DISPATCH = {}    # full tool name -> (McpServer, remote tool name)
+
+
 class AnthropicProvider:
     name = "anthropic"
 
@@ -1052,9 +1191,10 @@ class AnthropicProvider:
 
     def chat(self, system, messages):
         tools = [{"name": t["name"], "description": t["description"],
-                  "input_schema": {"type": "object", "properties": t["properties"],
-                                   "required": t["required"]}}
-                 for t in TOOL_SPECS]
+                  "input_schema": {"type": "object",
+                                   "properties": _spec_schema(t)[0],
+                                   "required": _spec_schema(t)[1]}}
+                 for t in all_tool_specs()]
         data = _http_json(
             "https://api.anthropic.com/v1/messages",
             {"model": self.model, "max_tokens": 8192, "system": system,
@@ -1104,9 +1244,9 @@ class OpenAIProvider:
         tools = [{"type": "function",
                   "function": {"name": t["name"], "description": t["description"],
                                "parameters": {"type": "object",
-                                              "properties": t["properties"],
-                                              "required": t["required"]}}}
-                 for t in TOOL_SPECS]
+                                              "properties": _spec_schema(t)[0],
+                                              "required": _spec_schema(t)[1]}}}
+                 for t in all_tool_specs()]
         data = _http_json(
             self.base_url + "/chat/completions",
             {"model": self.model, "messages": self._convert(system, messages),
@@ -1311,7 +1451,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
-               "allow_shell", "hooks"}
+               "allow_shell", "hooks", "mcp_servers"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -1425,6 +1565,12 @@ def main(argv=None):
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
     commands = load_commands(ctx.root)
+
+    mcp_servers = connect_mcp_servers(cfg)
+    if mcp_servers:
+        import atexit
+        for _srv in mcp_servers:
+            atexit.register(_srv.close)
 
     print("Nexvora %s — provider %s, model %s, project %s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,

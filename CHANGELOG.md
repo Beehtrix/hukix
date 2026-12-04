@@ -1,0 +1,70 @@
+# Changelog
+
+## 0.9.0 — Automation Creation
+
+- `make_automation` / `list_automations` / `remove_automation` tools:
+  the agent creates its own scheduled jobs. A job is a JSON spec in
+  `.nexvora/automations/<name>.json` (name, schedule, task, enabled,
+  created_at, last_run), confined to the project root like every file
+  tool. Schedules are an interval (`15m`, `1h`, `2h`, `1d`) or a daily
+  local time (`09:30`); names are validated slug-safe.
+- `--automate "<instruction>"`: the configured model designs one
+  automation from a plain instruction and saves it through the same
+  validation path; with no provider configured it fails honestly and
+  saves nothing.
+- `--run-automations`: executes every due job once through the normal
+  agent loop (for cron / Task Scheduler / systemd timers), appends a
+  line to `.nexvora/automations/logs/<name>.log` and stamps `last_run`
+  — also on failure, so a broken job cannot hot-loop. Disabled jobs
+  never run.
+- 71 selftests (15 new automation tests: validation, list/remove,
+  interval + daily due calculation, disabled jobs, a stubbed due-run
+  with log write, plan-mode blocking, `--automate` design parsing).
+
+## 0.8.0 — Media tools
+
+- `make_audio` (edge-tts narration) and `make_video` (ReelForge render:
+  script → subtitled vertical MP4) tools.
+
+## 0.7.0 — Review mode
+
+- `--review [base]`: read-only review of the current diff with Loophalt
+  scanner findings, a verdict, and plan mode forced on.
+
+## 0.6.0 — Skills
+
+- Project skills in `.nexvora/skills/`, catalogued in the system prompt
+  and loaded on demand with `use_skill`.
+
+## 0.5.0 — Streaming
+
+- Streaming responses on all providers, with a plain-call fallback when
+  a stream dies before producing text.
+
+## 0.4.1 — Gemini provider
+
+- Native Gemini provider (default model `gemini-3-flash-preview`).
+
+## 0.4.0 — MCP client
+
+- MCP client (stdio, JSON-RPC): servers from `.nexvora.json` register
+  their tools alongside the built-ins; tool-spec normaliser so both
+  spec shapes work with every provider.
+
+## 0.3.2 — Sub-agents
+
+- `spawn_agent`: delegate a self-contained sub-task to a fresh
+  sub-agent (depth cap 1); only its final summary returns.
+
+## 0.3.1 — Real context compaction
+
+- Long sessions are compacted by summarising the middle of the
+  transcript instead of dropping messages; orphan tool results are
+  never left behind.
+
+## 0.3.0 — One-prompt builds, web reading
+
+- One-prompt build mode (plan → scaffold → write → build → fix →
+  scan), `read_url` and `site_info` web-reading tools, plan mode,
+  `NEXVORA.md` project memory, named sessions, slash commands and
+  checkpoint/undo.

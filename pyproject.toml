@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexvora"
-version = "0.8.0"
+version = "0.9.0"
 description = "Nexvora — a terminal coding agent that builds websites and apps from one prompt, with the Loophalt security scanner built in"
 readme = "README.md"
 license = { text = "MIT" }

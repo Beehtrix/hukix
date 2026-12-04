@@ -62,6 +62,8 @@ nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 nexvora --resume my-session                   # pick a saved session back up
+nexvora --automate "check PRs every 15m"      # design + save an automation (see below)
+nexvora --run-automations                     # run every due automation once (for cron)
 ```
 
 Inside a session: `/help` lists the commands — `/plan`, `/scan`,
@@ -96,6 +98,46 @@ is substituted). Project memory is read from `NEXVORA.md` (or
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `todo_write` | The agent's visible plan |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
+| `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
+| `list_automations` | List automations with schedule, last run and next due |
+| `remove_automation` | Delete an automation by name |
+
+## Automations
+
+Nexvora can create its own recurring jobs. Ask in plain words — in a
+session ("check for new PRs every 15 minutes and merge the verified
+ones") or in one shot:
+
+```bash
+nexvora --automate "check for new PRs every 15 minutes, verify each one, merge the green ones and report"
+```
+
+The model designs the job (name, schedule, task) and it is saved —
+through the same validation as the `make_automation` tool — as a JSON
+spec in `.nexvora/automations/<name>.json`:
+
+```json
+{"name": "pr-watch", "schedule": "15m", "task": "Check for new PRs…",
+ "enabled": true, "created_at": "2026-12-04T09:00:00", "last_run": null}
+```
+
+A schedule is an **interval** (`15m`, `1h`, `2h`, `1d`) or a **daily
+local time** (`09:30`) — a deliberately tiny language, not cron syntax.
+Names are slug-safe (`pr-watch`, `seo-crawl`).
+
+Nexvora does not daemonise. Point cron, Task Scheduler or a systemd
+timer at the runner; each invocation executes every due job once
+through the normal agent loop, appends a line to
+`.nexvora/automations/logs/<name>.log`, and stamps `last_run` (also on
+failure, so a broken job cannot hot-loop):
+
+```bash
+*/15 * * * *  cd /path/to/project && nexvora --run-automations
+```
+
+Disabled jobs never run. With no model provider configured,
+`--automate` and `--run-automations` fail with a clear error and save
+nothing — an automation is never fabricated.
 
 Sessions auto-save (`last`) and can be named; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
@@ -117,7 +159,7 @@ of dropping messages, and provider calls retry with backoff on
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 28 tests, no network or API key —
+python3 -m unittest tests.selftest   # 71 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

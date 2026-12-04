@@ -26,6 +26,8 @@ Usage:
   nexvora                             # interactive session
   nexvora "add a login form"          # one-shot task
   nexvora --yes "..."                 # auto-approve shell commands
+  nexvora --automate "check PRs every 15m"   # design + save an automation
+  nexvora --run-automations                  # run due automations (for cron)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -33,6 +35,7 @@ Scanner: https://github.com/loophalt/loophalt
 
 import argparse
 import json
+from datetime import datetime, timedelta
 import os
 import re
 import shutil
@@ -44,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -56,6 +59,7 @@ How you work:
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
 - Project skills (.nexvora/skills/) are listed in your instructions with one-line descriptions. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
+- Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `nexvora --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
 - All file tools are confined to the project root. Do not try to escape it.
 - When the task is done, summarise briefly: what changed, what you ran to verify it, and the scan result. Do not paste whole files into the summary.
 
@@ -250,6 +254,36 @@ TOOL_SPECS = [
             },
             "required": ["task"],
         },
+    },
+    {
+        "name": "make_automation",
+        "description": ("Create a scheduled automation for this project: a job spec saved to "
+                        ".nexvora/automations/<name>.json. The schedule is an interval like "
+                        "'15m', '1h', '2h', '1d' or a daily local time like '09:30'. Due jobs "
+                        "run when `nexvora --run-automations` is invoked (e.g. from cron). Use "
+                        "it when the user asks for recurring work — a watch, a periodic check, "
+                        "a scheduled report."),
+        "properties": {
+            "name": {"type": "string", "description": "Slug-safe job name, e.g. 'pr-watch'"},
+            "schedule": {"type": "string", "description": "Interval ('15m', '1h', '1d') or daily local time ('09:30')"},
+            "task": {"type": "string", "description": "The complete instruction the agent executes on each run"},
+            "enabled": {"type": "boolean", "description": "Whether the job runs (default true)"},
+        },
+        "required": ["name", "schedule", "task"],
+    },
+    {
+        "name": "list_automations",
+        "description": "List this project's automations with schedule, enabled state, last run and next due time.",
+        "properties": {},
+        "required": [],
+    },
+    {
+        "name": "remove_automation",
+        "description": "Delete one of this project's automations by name.",
+        "properties": {
+            "name": {"type": "string", "description": "The automation name to remove"},
+        },
+        "required": ["name"],
     },
 ]
 
@@ -1028,6 +1062,269 @@ def tool_use_skill(ctx, name):
     return _truncate(skill["body"], 16000)
 
 
+# --------------------------------------------------------------------------
+# Automations — scheduled jobs the agent creates for itself.
+#
+# A job is a JSON spec in .nexvora/automations/<name>.json inside the
+# project root: {name, schedule, task, enabled, created_at, last_run}.
+# A schedule is an interval ("15m", "1h", "2h", "1d") or a daily local
+# time ("09:30") — deliberately a tiny language, not cron syntax.
+# Nexvora does not daemonise: an external scheduler (cron, Task
+# Scheduler, a systemd timer) runs `nexvora --run-automations`, which
+# executes every due job once through the normal agent loop, appends a
+# line to .nexvora/automations/logs/<name>.log and stamps last_run.
+# --------------------------------------------------------------------------
+
+_AUTOMATION_NAME_RX = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_INTERVAL_RX = re.compile(r"^(\d+)\s*([mhd])$")
+_DAILY_RX = re.compile(r"^([01][0-9]|2[0-3]):([0-5][0-9])$")
+
+
+def _parse_schedule(schedule):
+    """Validate a schedule string.
+
+    Returns ("interval", minutes) or ("daily", (hour, minute)).
+    Raises ToolError for anything else.
+    """
+    if not isinstance(schedule, str) or not schedule.strip():
+        raise ToolError("a schedule is required: an interval like '15m' / '1h' / '2h' / '1d' "
+                        "or a daily time like '09:30'")
+    s = schedule.strip().lower()
+    m = _INTERVAL_RX.match(s)
+    if m:
+        n = int(m.group(1))
+        if n <= 0:
+            raise ToolError("interval must be positive: %r" % schedule)
+        return "interval", n * {"m": 1, "h": 60, "d": 1440}[m.group(2)]
+    m = _DAILY_RX.match(s)
+    if m:
+        return "daily", (int(m.group(1)), int(m.group(2)))
+    raise ToolError("unrecognised schedule %r — use an interval like '15m', '1h', '2h', '1d' "
+                    "or a daily time like '09:30'" % schedule)
+
+
+def _schedule_label(schedule):
+    """Canonical stored form of a schedule: '15m' / '2h' / '1d' / 'HH:MM'."""
+    kind, value = _parse_schedule(schedule)
+    if kind == "daily":
+        return "%02d:%02d" % value
+    if value % 1440 == 0:
+        return "%dd" % (value // 1440)
+    if value % 60 == 0:
+        return "%dh" % (value // 60)
+    return "%dm" % value
+
+
+def _validate_automation_name(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ToolError("an automation name is required")
+    name = name.strip()
+    if len(name) > 64 or not _AUTOMATION_NAME_RX.match(name):
+        raise ToolError("automation name must be slug-safe — lowercase letters, digits and "
+                        "single hyphens, e.g. 'pr-watch' (got %r)" % name)
+    return name
+
+
+def _automations_dir(ctx):
+    return _resolve(ctx, ".nexvora/automations")
+
+
+def _automation_file(ctx, name):
+    return _automations_dir(ctx) / (name + ".json")
+
+
+def _load_automations(ctx):
+    """All specs on disk, sorted by name. A corrupt file is skipped with
+    a warning rather than crashing the run."""
+    base = _automations_dir(ctx)
+    if not base.is_dir():
+        return []
+    specs = []
+    for p in sorted(base.glob("*.json")):
+        try:
+            spec = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            print("warning: ignoring unreadable automation %s: %s" % (p, e),
+                  file=sys.stderr)
+            continue
+        if isinstance(spec, dict) and spec.get("name"):
+            specs.append(spec)
+    return specs
+
+
+def _save_automation(ctx, spec):
+    path = _automation_file(ctx, spec["name"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _parse_stamp(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def automation_next_due(spec, now=None):
+    """When this automation is next due, as a datetime.
+
+    Interval jobs: last_run + interval; never run means due now.
+    Daily jobs: today's scheduled time if the job has not run since it,
+    else tomorrow's. A disabled job still reports a time — callers
+    check `enabled` themselves (automation_is_due does).
+    """
+    now = now or datetime.now()
+    kind, value = _parse_schedule(spec.get("schedule", ""))
+    last = _parse_stamp(spec.get("last_run"))
+    if kind == "interval":
+        if last is None:
+            return now
+        return last + timedelta(minutes=value)
+    today = now.replace(hour=value[0], minute=value[1], second=0, microsecond=0)
+    if last is not None and last >= today:
+        return today + timedelta(days=1)
+    if now >= today:
+        return now
+    return today
+
+
+def automation_is_due(spec, now=None):
+    if not spec.get("enabled", True):
+        return False
+    now = now or datetime.now()
+    return automation_next_due(spec, now) <= now
+
+
+def create_automation(ctx, name, schedule, task, enabled=True):
+    """Validate and persist one automation spec; returns the spec dict.
+    Shared by the make_automation tool and the --automate CLI mode, so
+    both go through exactly the same validation."""
+    name = _validate_automation_name(name)
+    label = _schedule_label(schedule)
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("the automation task must be a non-empty instruction")
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("true", "yes", "1", "on")
+    if _automation_file(ctx, name).exists():
+        raise ToolError("automation %r already exists — remove it first or pick another name"
+                        % name)
+    spec = {
+        "name": name,
+        "schedule": label,
+        "task": task.strip(),
+        "enabled": bool(enabled),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "last_run": None,
+    }
+    _save_automation(ctx, spec)
+    return spec
+
+
+def tool_make_automation(ctx, name, schedule, task, enabled=True):
+    spec = create_automation(ctx, name, schedule, task, enabled)
+    return ("automation %r saved to .nexvora/automations/%s.json — schedule %s, %s. "
+            "It runs when `nexvora --run-automations` is invoked (e.g. from cron) "
+            "and the job is due."
+            % (spec["name"], spec["name"], spec["schedule"],
+               "enabled" if spec["enabled"] else "disabled"))
+
+
+def tool_list_automations(ctx):
+    specs = _load_automations(ctx)
+    if not specs:
+        return "no automations defined in this project (.nexvora/automations/ is empty)"
+    now = datetime.now()
+    lines = ["%d automation(s):" % len(specs)]
+    for spec in specs:
+        when = "DUE NOW" if automation_is_due(spec, now) else \
+            "next due %s" % automation_next_due(spec, now).isoformat(timespec="minutes")
+        lines.append("- %s [%s] schedule %s — %s; last run: %s"
+                     % (spec["name"],
+                        "enabled" if spec.get("enabled", True) else "disabled",
+                        spec.get("schedule"), when, spec.get("last_run") or "never"))
+    return "\n".join(lines)
+
+
+def tool_remove_automation(ctx, name):
+    name = _validate_automation_name(name)
+    path = _automation_file(ctx, name)
+    if not path.is_file():
+        raise ToolError("no automation named %r" % name)
+    path.unlink()
+    return "automation %r removed" % name
+
+
+def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
+    """Execute every due automation once through the normal agent loop.
+
+    Appends one line per run to .nexvora/automations/logs/<name>.log and
+    stamps last_run in the spec — also on failure, so a broken job does
+    not hot-loop on every scheduler tick. Returns a list of
+    {"name", "status", "summary"} dicts, one per job that ran.
+    """
+    now = now or datetime.now()
+    results = []
+    for spec in _load_automations(ctx):
+        if not automation_is_due(spec, now):
+            continue
+        messages = []
+        try:
+            final = agent_turn(provider, ctx, messages, spec["task"],
+                               max_steps=max_steps, system=system)
+            status, summary = "ok", (final or "").strip()
+        except ToolError as e:
+            status, summary = "error", str(e)
+        stamp = now.isoformat(timespec="seconds")
+        spec["last_run"] = stamp
+        _save_automation(ctx, spec)
+        log_path = _resolve(ctx, ".nexvora/automations/logs/%s.log" % spec["name"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write("%s [%s] schedule=%s status=%s — %s\n"
+                     % (stamp, spec["name"], spec.get("schedule"), status,
+                        " ".join(summary.split())[:300]))
+        results.append({"name": spec["name"], "status": status, "summary": summary})
+    return results
+
+
+AUTOMATE_SYSTEM = """You design ONE scheduled automation for the Nexvora coding agent. The user describes a recurring job in plain words; you turn it into a job spec.
+
+Reply with ONLY a JSON object — no prose, no code fences:
+{"name": "<slug>", "schedule": "<interval or daily time>", "task": "<the instruction the agent executes on each run>", "enabled": true}
+
+Rules:
+- name: slug-safe — lowercase letters, digits, single hyphens (e.g. "pr-watch").
+- schedule: an interval like "15m", "1h", "2h", "1d", OR a daily local time "HH:MM" (24-hour). Use whichever the user means; if they give no timing, default to "1h".
+- task: a complete, self-contained instruction the agent can execute unattended in the project directory — name what to check, what to do with what it finds, and what to report. Do not reference this conversation.
+- enabled: true unless the user asks for the job to start disabled."""
+
+
+def design_automation(provider, ctx, instruction):
+    """Ask the model to design one automation from a plain instruction
+    and save it through the same validation path as make_automation.
+    Raises ToolError — saving nothing — when the model returns no
+    usable design."""
+    if not instruction or not instruction.strip():
+        raise ToolError("an instruction is required for --automate")
+    resp = provider.chat(AUTOMATE_SYSTEM,
+                         [{"role": "user", "content": instruction.strip()}])
+    text = (resp or {}).get("text") or ""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ToolError("the model did not return an automation design — nothing was saved")
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError as e:
+        raise ToolError("could not parse the model's automation design (%s) — nothing was saved" % e)
+    if not isinstance(data, dict):
+        raise ToolError("the model's automation design was not a JSON object — nothing was saved")
+    return create_automation(ctx, data.get("name"), data.get("schedule"),
+                             data.get("task"), data.get("enabled", True))
+
+
 TOOL_FUNCS = {
     "read_file": tool_read_file,
     "write_file": tool_write_file,
@@ -1044,10 +1341,13 @@ TOOL_FUNCS = {
     "use_skill": tool_use_skill,
     "make_audio": tool_make_audio,
     "make_video": tool_make_video,
+    "make_automation": tool_make_automation,
+    "list_automations": tool_list_automations,
+    "remove_automation": tool_remove_automation,
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project",
-               "make_audio", "make_video"}
+               "make_audio", "make_video", "make_automation", "remove_automation"}
 
 
 def _run_hook(ctx, hook_name):
@@ -2023,6 +2323,10 @@ def main(argv=None):
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     ap.add_argument("--review", nargs="?", const="", default=None,
                     help="review the current diff (optionally against a base ref, e.g. --review main) and exit")
+    ap.add_argument("--automate", default=None, metavar="INSTRUCTION",
+                    help="design one automation from a plain instruction using the model, save it, print the spec and exit")
+    ap.add_argument("--run-automations", action="store_true",
+                    help="run every due automation once (meant for cron / Task Scheduler) and exit")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
     ns = ap.parse_args(argv)
 
@@ -2072,6 +2376,23 @@ def main(argv=None):
         except ToolError as e:
             print("error: %s" % e, file=sys.stderr)
             return 2
+        return 0
+    if ns.automate is not None:
+        try:
+            spec = design_automation(provider, ctx, ns.automate)
+        except ToolError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        print("Automation saved:")
+        print(json.dumps(spec, indent=2))
+        return 0
+    if ns.run_automations:
+        ran = run_due_automations(provider, ctx, system=system, max_steps=max_steps)
+        if not ran:
+            print("No automations due.")
+        for r in ran:
+            print("%s: %s — %s" % (r["name"], r["status"],
+                                   " ".join(r["summary"].split())[:200]))
         return 0
     if ns.resume is not None:
         loaded = load_session(ns.resume or "last")

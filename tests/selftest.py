@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -804,6 +805,162 @@ class TestSubAgents(unittest.TestCase):
     def test_no_provider_is_clean_error(self):
         out = la.tool_spawn_agent(self.ctx, "anything")
         self.assertIn("no provider", out)
+
+
+class TestAutomations(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-auto-")
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _spec(self, name):
+        p = self.root / ".nexvora" / "automations" / (name + ".json")
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _create(self, name="pr-watch", schedule="15m",
+                task="Check for new PRs and merge the verified ones."):
+        return la.run_tool(self.ctx, "make_automation",
+                           {"name": name, "schedule": schedule, "task": task})
+
+    def test_create_spec_fields(self):
+        out = self._create()
+        self.assertIn("saved", out)
+        spec = self._spec("pr-watch")
+        self.assertEqual(spec["name"], "pr-watch")
+        self.assertEqual(spec["schedule"], "15m")
+        self.assertEqual(spec["task"],
+                         "Check for new PRs and merge the verified ones.")
+        self.assertTrue(spec["enabled"])
+        self.assertIsNone(spec["last_run"])
+        self.assertIn("created_at", spec)
+
+    def test_schedule_label_normalises(self):
+        self.assertIn("saved", self._create(name="two-hours", schedule="120m"))
+        self.assertEqual(self._spec("two-hours")["schedule"], "2h")
+        self.assertIn("saved", self._create(name="daily", schedule="09:30"))
+        self.assertEqual(self._spec("daily")["schedule"], "09:30")
+
+    def test_list_shows_jobs_and_due_state(self):
+        empty = la.run_tool(self.ctx, "list_automations", {})
+        self.assertIn("no automations", empty)
+        self._create()
+        self._create(name="morning-report", schedule="09:30",
+                     task="Summarise yesterday's changes.")
+        out = la.run_tool(self.ctx, "list_automations", {})
+        self.assertIn("pr-watch", out)
+        self.assertIn("morning-report", out)
+        self.assertIn("09:30", out)
+        self.assertIn("DUE NOW", out)  # a never-run interval job is due
+
+    def test_bad_schedule_rejected(self):
+        for bad in ("every hour", "25:00", "9:99", "0m", "", "weekly"):
+            out = self._create(name="x-job", schedule=bad)
+            self.assertTrue(out.startswith("error:"), bad)
+        self.assertEqual(la._load_automations(self.ctx), [])
+
+    def test_bad_name_rejected(self):
+        for bad in ("Bad Name", "../evil", "UPPER", "has space", "-lead", ""):
+            out = self._create(name=bad)
+            self.assertTrue(out.startswith("error:"), bad)
+        self.assertEqual(la._load_automations(self.ctx), [])
+
+    def test_empty_task_rejected(self):
+        out = self._create(task="   ")
+        self.assertTrue(out.startswith("error:"))
+        self.assertEqual(la._load_automations(self.ctx), [])
+
+    def test_duplicate_name_rejected(self):
+        self.assertIn("saved", self._create())
+        out = self._create()
+        self.assertIn("already exists", out)
+
+    def test_remove(self):
+        self._create(name="gone")
+        out = la.run_tool(self.ctx, "remove_automation", {"name": "gone"})
+        self.assertIn("removed", out)
+        self.assertFalse(
+            (self.root / ".nexvora" / "automations" / "gone.json").exists())
+        again = la.run_tool(self.ctx, "remove_automation", {"name": "gone"})
+        self.assertTrue(again.startswith("error:"))
+
+    def test_due_interval(self):
+        now = datetime(2026, 12, 4, 12, 0, 0)
+        spec = {"name": "a", "schedule": "15m", "enabled": True, "last_run": None}
+        self.assertTrue(la.automation_is_due(spec, now))          # never run
+        spec["last_run"] = "2026-12-04T11:50:00"
+        self.assertFalse(la.automation_is_due(spec, now))         # 10m < 15m
+        spec["last_run"] = "2026-12-04T11:40:00"
+        self.assertTrue(la.automation_is_due(spec, now))          # 20m > 15m
+        self.assertEqual(la.automation_next_due(spec, now),
+                         datetime(2026, 12, 4, 11, 55, 0))
+
+    def test_due_daily(self):
+        spec = {"name": "d", "schedule": "09:30", "enabled": True, "last_run": None}
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 4, 9, 0)))
+        self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 4, 10, 0)))
+        spec["last_run"] = "2026-12-04T09:35:00"
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 4, 10, 0)))
+        self.assertEqual(la.automation_next_due(spec, datetime(2026, 12, 4, 10, 0)),
+                         datetime(2026, 12, 5, 9, 30))
+        self.assertTrue(la.automation_is_due(spec, datetime(2026, 12, 5, 9, 45)))
+
+    def test_disabled_never_due(self):
+        spec = {"name": "off", "schedule": "15m", "enabled": False, "last_run": None}
+        self.assertFalse(la.automation_is_due(spec, datetime(2026, 12, 4, 12, 0)))
+        self.assertIn("saved", la.run_tool(
+            self.ctx, "make_automation",
+            {"name": "off-job", "schedule": "15m", "task": "do it",
+             "enabled": False}))
+        provider = ScriptedProvider([{"text": "should not happen", "tool_calls": []}])
+        ran = la.run_due_automations(provider, self.ctx,
+                                     now=datetime(2026, 12, 4, 12, 0))
+        self.assertEqual(ran, [])
+        self.assertEqual(provider.calls, 0)
+
+    def test_run_due_with_stub_provider(self):
+        self._create()
+        provider = ScriptedProvider(
+            [{"text": "Checked: 2 PRs, nothing to merge.", "tool_calls": []}])
+        now = datetime(2026, 12, 4, 12, 0, 0)
+        ran = la.run_due_automations(provider, self.ctx, now=now)
+        self.assertEqual([r["name"] for r in ran], ["pr-watch"])
+        self.assertEqual(ran[0]["status"], "ok")
+        self.assertEqual(self._spec("pr-watch")["last_run"], "2026-12-04T12:00:00")
+        log = self.root / ".nexvora" / "automations" / "logs" / "pr-watch.log"
+        self.assertTrue(log.is_file())
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("status=ok", text)
+        self.assertIn("nothing to merge", text)
+        # same moment again: the 15m interval has not elapsed -> not due
+        ran2 = la.run_due_automations(provider, self.ctx, now=now)
+        self.assertEqual(ran2, [])
+
+    def test_plan_mode_blocks_create(self):
+        self.ctx.plan_mode = True
+        out = self._create(name="blocked")
+        self.assertTrue(out.startswith("error: plan mode is ON"))
+        self.assertEqual(la._load_automations(self.ctx), [])
+
+    def test_design_automation_from_model_json(self):
+        provider = ScriptedProvider([
+            {"text": 'Here is the design: {"name": "inbox-watch", "schedule": "1h", '
+                     '"task": "Check the inbox and flag anything urgent.", '
+                     '"enabled": true}', "tool_calls": []}])
+        spec = la.design_automation(provider, self.ctx,
+                                    "check my inbox every hour for urgent mail")
+        self.assertEqual(spec["name"], "inbox-watch")
+        self.assertEqual(spec["schedule"], "1h")
+        self.assertTrue(
+            (self.root / ".nexvora" / "automations" / "inbox-watch.json").is_file())
+
+    def test_design_automation_garbage_saves_nothing(self):
+        provider = ScriptedProvider([{"text": "Sure thing, done!", "tool_calls": []}])
+        with self.assertRaises(la.ToolError):
+            la.design_automation(provider, self.ctx, "do something hourly")
+        self.assertEqual(la._load_automations(self.ctx), [])
 
 
 if __name__ == "__main__":

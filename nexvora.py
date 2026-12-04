@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -55,6 +55,7 @@ How you work:
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
+- Project skills (.nexvora/skills/) are listed in your instructions with one-line descriptions. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
 - All file tools are confined to the project root. Do not try to escape it.
 - When the task is done, summarise briefly: what changed, what you ran to verify it, and the scan result. Do not paste whole files into the summary.
 
@@ -197,6 +198,17 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "File or directory to scan, relative to the project root"},
         },
         "required": [],
+    },
+    {
+        "name": "use_skill",
+        "description": ("Load a project skill's full instructions by name. Skills live in "
+                        ".nexvora/skills/ and are listed in the system prompt with a "
+                        "one-line description each. Load one when the task matches its "
+                        "description, then follow the instructions it returns."),
+        "properties": {
+            "name": {"type": "string", "description": "Skill name from the available-skills list"},
+        },
+        "required": ["name"],
     },
     {
         "name": "spawn_agent",
@@ -931,6 +943,15 @@ def tool_spawn_agent(ctx, task, max_steps=20):
                      8000)
 
 
+def tool_use_skill(ctx, name):
+    skills = getattr(ctx, "skills", None) or {}
+    skill = skills.get(name)
+    if skill is None:
+        known = ", ".join(sorted(skills)) or "(none)"
+        return "error: no skill named %r — available: %s" % (name, known)
+    return _truncate(skill["body"], 16000)
+
+
 TOOL_FUNCS = {
     "read_file": tool_read_file,
     "write_file": tool_write_file,
@@ -944,6 +965,7 @@ TOOL_FUNCS = {
     "todo_write": tool_todo_write,
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,
+    "use_skill": tool_use_skill,
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project"}
@@ -1762,6 +1784,61 @@ def load_commands(root):
     return cmds
 
 
+def _parse_skill(text):
+    """Split a skill file into (frontmatter dict, body).
+
+    Frontmatter is the simple `key: value` block between --- lines at the
+    top (name, description). No YAML dependency — two keys are all we use.
+    """
+    meta = {}
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            for line in text[3:end].splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    meta[k.strip().lower()] = v.strip()
+            body = text[end + 4:].lstrip("\n")
+    return meta, body
+
+
+def load_skills(root):
+    """Project skills from .nexvora/skills/: either <name>/SKILL.md folders
+    or flat <name>.md files. Returns {name: {description, body}}."""
+    skills = {}
+    d = Path(root) / ".nexvora" / "skills"
+    if not d.is_dir():
+        return skills
+    candidates = []
+    for sub in sorted(d.iterdir()):
+        if sub.is_dir() and (sub / "SKILL.md").is_file():
+            candidates.append((sub.name, sub / "SKILL.md"))
+        elif sub.is_file() and sub.suffix == ".md":
+            candidates.append((sub.stem, sub))
+    for name, path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        meta, body = _parse_skill(text)
+        skills[meta.get("name") or name] = {
+            "description": meta.get("description", ""), "body": body}
+    return skills
+
+
+def skills_catalogue(skills):
+    """The one-line-per-skill block appended to the system prompt. Bodies
+    stay out of context until the model loads one with use_skill."""
+    if not skills:
+        return ""
+    lines = ["", "Available project skills (load with use_skill when a task matches):"]
+    for name in sorted(skills):
+        desc = skills[name]["description"] or "(no description)"
+        lines.append("- %s: %s" % (name, desc))
+    return "\n".join(lines)
+
+
 def load_config(root):
     """Read <root>/.nexvora.json if present. Unknown keys warn."""
     p = Path(root) / ".nexvora.json"
@@ -1824,6 +1901,8 @@ def main(argv=None):
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
     commands = load_commands(ctx.root)
+    ctx.skills = load_skills(ctx.root)
+    system += skills_catalogue(ctx.skills)
 
     mcp_servers = connect_mcp_servers(cfg)
     if mcp_servers:
@@ -1867,11 +1946,18 @@ def main(argv=None):
             return 0
         if line == "/help":
             print("Commands: /plan (toggle plan mode) · /undo (revert last file change) · "
-                  "/compact (summarise old context) · "
+                  "/compact (summarise old context) · /skills (list project skills) · "
                   "/scan [path] · /clear (forget conversation) · /model · "
                   "/save [name] · /resume [name] · /exit")
             if commands:
                 print("Custom commands: %s" % ", ".join("/" + c for c in sorted(commands)))
+            continue
+        if line == "/skills":
+            if ctx.skills:
+                for name in sorted(ctx.skills):
+                    print("- %s: %s" % (name, ctx.skills[name]["description"] or "(no description)"))
+            else:
+                print("No project skills (.nexvora/skills/) in this project.")
             continue
         if line == "/plan":
             ctx.plan_mode = not ctx.plan_mode

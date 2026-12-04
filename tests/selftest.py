@@ -416,6 +416,41 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestSkills(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-skills-")
+        base = Path(self.tmp) / ".nexvora" / "skills"
+        (base / "seo-audit").mkdir(parents=True)
+        (base / "seo-audit" / "SKILL.md").write_text(
+            "---\nname: seo-audit\ndescription: Audit a site's SEO\n---\n"
+            "Step 1: check titles.\nStep 2: check headings.\n", encoding="utf-8")
+        (base / "release.md").write_text(
+            "Just release instructions, no frontmatter.\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_load_both_layouts(self):
+        skills = la.load_skills(self.tmp)
+        self.assertEqual(sorted(skills), ["release", "seo-audit"])
+        self.assertEqual(skills["seo-audit"]["description"], "Audit a site's SEO")
+        self.assertIn("Step 1: check titles.", skills["seo-audit"]["body"])
+        self.assertEqual(skills["release"]["description"], "")
+
+    def test_use_skill_tool(self):
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        ctx.skills = la.load_skills(self.tmp)
+        out = la.run_tool(ctx, "use_skill", {"name": "seo-audit"})
+        self.assertIn("Step 2: check headings.", out)
+        missing = la.run_tool(ctx, "use_skill", {"name": "nope"})
+        self.assertTrue(missing.startswith("error: no skill named"))
+
+    def test_catalogue(self):
+        cat = la.skills_catalogue(la.load_skills(self.tmp))
+        self.assertIn("- seo-audit: Audit a site's SEO", cat)
+        self.assertEqual(la.skills_catalogue({}), "")
+
+
 class TestStreaming(unittest.TestCase):
     def test_anthropic_stream(self):
         p = la.AnthropicProvider("k", "m")

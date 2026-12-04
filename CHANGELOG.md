@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0 — Web Search (Yep)
+
+- `web_search` tool: ranked web results (title, URL, description) from
+  the Yep Search API, built on Ahrefs' 100B+ page index. The agent can
+  now look up current information, documentation and references instead
+  of only reading URLs it is handed.
+- Key from the `YEP_API_KEY` environment variable (free key at
+  platform.yep.com), or a connected Yep account inside the Muse
+  environment. Without a key the tool fails honestly and says how to
+  configure it — it never invents results.
+- Contract notes (verified live): the API accepts a `query` field only;
+  result count is clamped client-side (default 8, max 20); the endpoint
+  sits behind Cloudflare, so the tool sends a browser user agent.
+- 74 selftests (3 new: registration, empty-query rejection, result
+  formatting + limit clamp with a stubbed transport).
+
 ## 0.9.0 — Automation Creation
 
 - `make_automation` / `list_automations` / `remove_automation` tools:

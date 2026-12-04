@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -157,6 +157,22 @@ TOOL_SPECS = [
             "type": "object",
             "properties": {"url": {"type": "string"}},
             "required": ["url"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": ("Search the web with the Yep Search API (Ahrefs' 100B+ page index) and "
+                        "return ranked results with titles, URLs and descriptions. Use it to find "
+                        "current information, documentation, examples or references you do not "
+                        "already know. Needs a key: the YEP_API_KEY environment variable (free "
+                        "at platform.yep.com) or a connected Yep account."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "The search query"},
+                "limit": {"type": "integer", "description": "Max results to return (default 8, max 20)"},
+            },
+            "required": ["query"],
         },
     },
     {
@@ -757,6 +773,60 @@ def tool_read_url(ctx, url):
     return "%s\n\n%s" % (head, text)
 
 
+def tool_web_search(ctx, query, limit=8):
+    """Search the web via the Yep Search API (Ahrefs index).
+
+    Key sources, in order: the YEP_API_KEY environment variable, or —
+    inside the Muse environment — the user's connected Yep account.
+    """
+    query = (query or "").strip()
+    if not query:
+        raise ToolError("web_search needs a non-empty query")
+    try:
+        limit = max(1, min(int(limit), 20))
+    except (TypeError, ValueError):
+        limit = 8
+    payload = json.dumps({"query": query}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://platform.yep.com/api/search", data=payload, method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            # platform.yep.com sits behind Cloudflare, which refuses the
+            # default Python user agent (error 1010; verified 2026-12-04).
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        })
+    key = os.environ.get("YEP_API_KEY")
+    if key:
+        req.add_header("Authorization", "Bearer %s" % key)
+    else:
+        try:
+            sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+            from dynamic_credentials import add_surrogate_to_request
+            add_surrogate_to_request(req, "custom.yep",
+                                     allowed_hosts=["platform.yep.com"])
+        except Exception:
+            raise ToolError("web_search is not configured: set the YEP_API_KEY "
+                            "environment variable (free key: platform.yep.com)")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise ToolError("Yep search failed: HTTP %d" % e.code)
+    except urllib.error.URLError as e:
+        raise ToolError("Yep search failed: %s" % e.reason)
+    results = data.get("results") or []
+    if not results:
+        return "No results for %r." % query
+    lines = ["Web search results for %r (via Yep / Ahrefs index):" % query]
+    for i, r in enumerate(results[:limit], 1):
+        lines.append("%d. %s\n   %s\n   %s" % (
+            i, r.get("title") or "(untitled)", r.get("url") or "",
+            (r.get("description") or "")[:300]))
+    return "\n".join(lines)
+
+
 _TECH_SIGNATURES = [
     ("WordPress", ("wp-content", "wp-includes", "generator\" content=\"WordPress")),
     ("Shopify", ("cdn.shopify.com", "Shopify.theme")),
@@ -1334,6 +1404,7 @@ TOOL_FUNCS = {
     "run_shell": tool_run_shell,
     "scaffold_project": tool_scaffold_project,
     "read_url": tool_read_url,
+    "web_search": tool_web_search,
     "site_info": tool_site_info,
     "todo_write": tool_todo_write,
     "loophalt_scan": tool_loophalt_scan,

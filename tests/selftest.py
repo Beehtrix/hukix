@@ -963,5 +963,51 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(la._load_automations(self.ctx), [])
 
 
+class TestWebSearch(unittest.TestCase):
+    def test_registered(self):
+        self.assertIn("web_search", la.TOOL_FUNCS)
+        names = [t["name"] for t in la.TOOL_SPECS]
+        self.assertIn("web_search", names)
+
+    def test_empty_query_rejected(self):
+        with self.assertRaises(la.ToolError):
+            la.tool_web_search(None, "")
+        with self.assertRaises(la.ToolError):
+            la.tool_web_search(None, "   ")
+
+    def test_formats_results_and_clamps_limit(self):
+        payload = {"results": [
+            {"title": "One", "url": "https://a.example", "description": "first"},
+            {"title": "Two", "url": "https://b.example", "description": "second"},
+            {"title": "Three", "url": "https://c.example", "description": "third"},
+        ]}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode()
+
+        orig_open = la.urllib.request.urlopen
+        orig_key = os.environ.get("YEP_API_KEY")
+        os.environ["YEP_API_KEY"] = "test-key"
+        la.urllib.request.urlopen = lambda req, timeout=0: FakeResp()
+        try:
+            out = la.tool_web_search(None, "anything", limit=2)
+        finally:
+            la.urllib.request.urlopen = orig_open
+            if orig_key is None:
+                os.environ.pop("YEP_API_KEY", None)
+            else:
+                os.environ["YEP_API_KEY"] = orig_key
+        self.assertIn("1. One", out)
+        self.assertIn("2. Two", out)
+        self.assertNotIn("Three", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

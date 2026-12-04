@@ -95,6 +95,7 @@ is substituted). Project memory is read from `NEXVORA.md` (or
 | `run_shell` | Shell commands — approval first unless allowed by config |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
+| `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY` |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `todo_write` | The agent's visible plan |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |

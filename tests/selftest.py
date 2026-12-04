@@ -701,6 +701,24 @@ class TestGemini(unittest.TestCase):
         self.assertEqual(out["tool_calls"][0]["args"], {"pattern": "x"})
         self.assertEqual(out["usage"], {"input": 10, "output": 5})
 
+    def test_thought_signature_round_trip(self):
+        # Gemini 3 attaches a thoughtSignature to each functionCall and
+        # demands it back on the next turn (HTTP 400 without it).
+        data = {"candidates": [{"content": {"parts": [
+            {"functionCall": {"name": "write_file", "args": {"path": "a.txt"}},
+             "thoughtSignature": "sig-abc"},
+        ]}}], "usageMetadata": {}}
+        out = self.p._parse(data)
+        self.assertEqual(out["tool_calls"][0]["thought_signature"], "sig-abc")
+        msgs = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": out["tool_calls"]},
+        ]
+        contents = self.p._convert(msgs)
+        part = contents[1]["parts"][0]
+        self.assertEqual(part["functionCall"]["name"], "write_file")
+        self.assertEqual(part["thoughtSignature"], "sig-abc")
+
     def test_make_provider_gemini(self):
         saved = dict(os.environ)
         try:

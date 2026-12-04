@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1895,8 +1895,15 @@ class GeminiProvider:
                 if m.get("content"):
                     parts.append({"text": m["content"]})
                 for tc in m.get("tool_calls", []):
-                    parts.append({"functionCall": {"name": tc["name"],
-                                                   "args": tc["args"]}})
+                    part = {"functionCall": {"name": tc["name"],
+                                             "args": tc["args"]}}
+                    # Gemini 3 requires the thought signature it issued
+                    # with a function call to be echoed back verbatim on
+                    # the next turn, as a sibling of functionCall in the
+                    # part, or it rejects the request (HTTP 400).
+                    if tc.get("thought_signature"):
+                        part["thoughtSignature"] = tc["thought_signature"]
+                    parts.append(part)
                 if not parts:
                     parts = [{"text": ""}]
             elif m["role"] == "tool":
@@ -1921,8 +1928,11 @@ class GeminiProvider:
                 text += part["text"]
             elif "functionCall" in part:
                 fc = part["functionCall"]
-                calls.append({"id": "gemini-%d" % i, "name": fc.get("name", ""),
-                              "args": fc.get("args") or {}})
+                call = {"id": "gemini-%d" % i, "name": fc.get("name", ""),
+                        "args": fc.get("args") or {}}
+                if part.get("thoughtSignature"):
+                    call["thought_signature"] = part["thoughtSignature"]
+                calls.append(call)
         usage = data.get("usageMetadata") or {}
         return {"text": text, "tool_calls": calls,
                 "usage": {"input": usage.get("promptTokenCount", 0),

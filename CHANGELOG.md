@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.2 — Gemini 3 thought signatures
+
+- Fix: Gemini 3 models attach a `thoughtSignature` to every function
+  call and reject the next turn without it (HTTP 400). The provider now
+  captures the signature when parsing a response and echoes it back,
+  as a sibling of `functionCall` in the part, when converting history.
+  Found by the first full live agent run on a free AI Studio key: the
+  file write succeeded and the follow-up turn failed until this fix.
+- Verified live end to end: a one-shot task on `gemini-3-flash-preview`
+  completes cleanly (file created, summary reported, exit 0).
+- 76 selftests (1 new: thought-signature round trip).
+
 ## 0.10.1 — Gemini via connected account
 
 - The Gemini provider now falls back to a connected Gemini account

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Selftest for Loophalt Agent — no network, no API key needed.
+"""Selftest for Nexvora — no network, no API key needed.
 
 A scripted mock provider drives the real agent loop and the real tools:
 it writes an insecure file, scans it with a fake Loophalt scanner, fixes
@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import loophalt_agent as la
+import nexvora as la
 
 
 class ScriptedProvider:
@@ -204,7 +204,7 @@ class ProviderConvertTest(unittest.TestCase):
 
     def test_no_key_is_a_clean_error(self):
         old = {k: os.environ.pop(k, None) for k in
-               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_PROVIDER")}
+               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_PROVIDER", "NEXVORA_PROVIDER")}
         try:
             with self.assertRaises(la.ToolError):
                 la.make_provider()
@@ -215,7 +215,7 @@ class ProviderConvertTest(unittest.TestCase):
 
     def test_ollama_needs_no_key(self):
         old = {k: os.environ.pop(k, None) for k in
-               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_MODEL", "OLLAMA_BASE_URL")}
+               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_MODEL", "NEXVORA_MODEL", "OLLAMA_BASE_URL")}
         try:
             p = la.make_provider("ollama")
             self.assertEqual(p.base_url, "http://localhost:11434/v1")
@@ -225,6 +225,128 @@ class ProviderConvertTest(unittest.TestCase):
             for k, v in old.items():
                 if v is not None:
                     os.environ[k] = v
+
+
+class TestV03Features(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              input_fn=lambda prompt="": "y",
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        import shutil as _sh
+        _sh.rmtree(self.tmp, ignore_errors=True)
+
+    def test_scaffold_html(self):
+        out = la.run_tool(self.ctx, "scaffold_project", {"template": "html", "name": "My Bakery"})
+        self.assertIn("Scaffolded", out)
+        idx = Path(self.tmp) / "my-bakery" / "index.html"
+        self.assertTrue(idx.is_file())
+        self.assertIn("My Bakery", idx.read_text(encoding="utf-8"))
+
+    def test_scaffold_refuses_nonempty(self):
+        la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
+        out = la.run_tool(self.ctx, "scaffold_project", {"template": "flask", "name": "App One"})
+        self.assertIn("refusing to overwrite", out)
+
+    def test_scaffold_unknown_template(self):
+        out = la.run_tool(self.ctx, "scaffold_project", {"template": "rails", "name": "X"})
+        self.assertIn("unknown template", out)
+
+    def test_binary_read_guard(self):
+        p = Path(self.tmp) / "blob.bin"
+        p.write_bytes(b"\x00\x01\x02binary")
+        out = la.run_tool(self.ctx, "read_file", {"path": "blob.bin"})
+        self.assertIn("binary file", out)
+
+    def test_text_extractor(self):
+        html = ("<html><head><title>Hi</title><style>x{}</style></head><body>"
+                "<h1>Head</h1><p>Some text</p><script>evil()</script>"
+                "<a href='/about'>About</a></body></html>")
+        title, text, links = la._TextExtractor().extract(html)
+        self.assertEqual(title, "Hi")
+        self.assertIn("Some text", text)
+        self.assertNotIn("evil", text)
+        self.assertIn("/about", links)
+
+    def test_meta_map(self):
+        metas = la._meta_map('<meta name="description" content="A bakery site">'
+                             '<meta property="og:site_name" content="Bakery">')
+        self.assertEqual(metas["description"], "A bakery site")
+        self.assertEqual(metas["og:site_name"], "Bakery")
+
+    def test_plan_mode_blocks_writes(self):
+        self.ctx.plan_mode = True
+        out = la.run_tool(self.ctx, "write_file", {"path": "x.txt", "content": "hi"})
+        self.assertIn("plan mode is ON", out)
+        self.assertFalse((Path(self.tmp) / "x.txt").exists())
+        out2 = la.run_tool(self.ctx, "list_files", {})
+        self.assertNotIn("plan mode", out2)
+
+    def test_checkpoint_undo(self):
+        la.run_tool(self.ctx, "write_file", {"path": "a.txt", "content": "v1"})
+        la.run_tool(self.ctx, "edit_file", {"path": "a.txt", "old_text": "v1", "new_text": "v2"})
+        self.assertEqual((Path(self.tmp) / "a.txt").read_text(encoding="utf-8"), "v2")
+        msg = self.ctx.undo_last()
+        self.assertIn("restored", msg)
+        self.assertEqual((Path(self.tmp) / "a.txt").read_text(encoding="utf-8"), "v1")
+        self.ctx.undo_last()
+        self.assertFalse((Path(self.tmp) / "a.txt").exists())
+
+    def test_todo_write(self):
+        out = la.run_tool(self.ctx, "todo_write",
+                          {"items": [{"text": "step one", "status": "in_progress"},
+                                     {"text": "step two"}]})
+        self.assertIn("step one", out)
+        self.assertEqual(len(self.ctx.todos), 2)
+
+    def test_allowlist_skips_prompt(self):
+        asked = []
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt="": asked.append(1) or "n",
+                         print_fn=lambda *a: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell", {"command": "echo allowed-ran"})
+        self.assertIn("allowed-ran", out)
+        self.assertEqual(asked, [])
+
+    def test_config_roundtrip(self):
+        (Path(self.tmp) / ".nexvora.json").write_text(
+            json.dumps({"provider": "ollama", "bogus": 1}), encoding="utf-8")
+        cfg = la.load_config(self.tmp)
+        self.assertEqual(cfg.get("provider"), "ollama")
+        self.assertNotIn("bogus", cfg)
+
+    def test_memory_and_commands(self):
+        (Path(self.tmp) / "NEXVORA.md").write_text("Project rules here", encoding="utf-8")
+        name, text = la.load_memory(self.tmp)
+        self.assertEqual(name, "NEXVORA.md")
+        self.assertIn("Project rules", text)
+        d = Path(self.tmp) / ".nexvora" / "commands"
+        d.mkdir(parents=True)
+        (d / "review.md").write_text("Review $ARGUMENTS carefully", encoding="utf-8")
+        cmds = la.load_commands(self.tmp)
+        self.assertIn("review", cmds)
+
+    def test_context_guard_trims(self):
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "tool", "tool_call_id": "1", "name": "read_file",
+                 "content": "x" * 900000}]
+        la._guard_context(msgs, budget=1000)
+        self.assertIn("trimmed", msgs[1]["content"])
+
+    def test_session_roundtrip(self):
+        msgs = [{"role": "user", "content": "hello"}]
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            la.save_session("test-one", msgs)
+            loaded = la.load_session("test-one")
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+        self.assertEqual(loaded, msgs)
 
 
 if __name__ == "__main__":

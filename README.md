@@ -1,25 +1,29 @@
-# Loophalt Agent
+# Nexvora
 
-**A terminal coding agent with a security scanner built in.**
+**One prompt in — a complete, working, SEO-ready website or app out.**
 
-Loophalt Agent is a Claude Code-style coding assistant that lives in your
-terminal — including the integrated terminal of VS Code or any editor.
-It reads and writes code, searches your project, and runs shell commands
-with your approval. What makes it different from a general-purpose coding
-agent: it carries **[Loophalt](https://github.com/loophalt/loophalt)**,
-the zero-dependency static security scanner, as a tool — so after it
-writes code, it scans its own work and fixes the critical/high findings
-before calling the task done.
+Nexvora is a terminal coding agent (Claude Code-style) built around one
+headline job: give it a single prompt and it plans the project, picks a
+scaffold, writes the files, runs the build, fixes its own errors, scans
+the result with [Loophalt](https://github.com/loophalt/loophalt) — the
+zero-dependency security scanner — and only then calls the job done.
+It also reads the live web: hand it any URL and it will profile the site
+(tech stack, SEO signals, sitemap, contacts) before it writes a line.
 
 Zero dependencies. Python 3.9+ standard library only. Bring your own
-model key.
+model key — Anthropic, any OpenAI-compatible endpoint, or a local model
+via Ollama with no key at all.
+
+> Nexvora is the agent shell of a bigger programme: every tool in the
+> Loophalt org (scanner, SEO suite, MergeGate) feeds its data into this
+> agent, and that data is being distilled into a house-trained model.
+> The end state is one platform where all of it lives inside one agent.
 
 ## Install
 
 ```bash
-pip install loophalt-agent        # (once published) — or from source:
-git clone https://github.com/loophalt/loophalt-agent
-cd loophalt-agent
+git clone https://github.com/loophalt/nexvora
+cd nexvora
 pip install .
 ```
 
@@ -38,7 +42,7 @@ export ANTHROPIC_API_KEY=...        # Anthropic (default model: claude-sonnet-4-
 export OPENAI_API_KEY=...           # OpenAI (default model: gpt-4.1)
 export OPENAI_BASE_URL=...          # optional: any OpenAI-compatible endpoint
                                     # (OpenRouter, NVIDIA NIM, Ollama, LM Studio…)
-export LOOPHALT_AGENT_MODEL=...     # optional: override the model name
+export NEXVORA_MODEL=...            # optional: override the model name
 ```
 
 **No key at all — run a local open-weight model.** Install
@@ -47,69 +51,83 @@ entirely on your own machine:
 
 ```bash
 ollama pull qwen2.5-coder
-loophalt-agent --provider ollama
+nexvora --provider ollama
 ```
-
-Nothing leaves your computer and there is no per-token cost — the
-trade-off is that a local model is only as strong as your hardware
-allows (a 7B model runs on 8 GB RAM; 14B/32B want a real GPU).
 
 ## Use it
 
 ```bash
 cd your-project
-loophalt-agent                                  # interactive session
-loophalt-agent "add rate limiting to the API"   # one-shot task
-loophalt-agent --yes "run the tests and fix failures"   # auto-approve shell
+nexvora                                       # interactive session
+nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
+nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+nexvora --resume my-session                   # pick a saved session back up
 ```
 
-Inside a session:
+Inside a session: `/help` lists the commands — `/plan`, `/scan`,
+`/undo` (checkpoint rollback), `/save` / `/resume`, `/model`, `/clear`.
+Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
+is substituted). Project memory is read from `NEXVORA.md` (or
+`AGENTS.md` / `CLAUDE.md`) and injected into every session.
 
-- `/scan [path]` — run the Loophalt scanner right now, no model involved
-- `/exit` — quit
+## What it does on a build
 
-In VS Code: open the integrated terminal (`` Ctrl+` ``) in your project
-folder and run `loophalt-agent` — the agent works on the same files the
-editor shows, so its edits appear in your editor as it makes them.
+1. **Plans** — a visible todo list (`todo_write`) before any file is touched
+2. **Scaffolds** — deterministic templates (plain HTML, Flask, FastAPI,
+   Express, Next.js); the HTML scaffold ships SEO-ready: unique
+   title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
+   robots.txt
+3. **Writes + builds** — runs the real build/tests; failures are parsed
+   and fed back into a fix loop
+4. **Scans** — Loophalt checks the generated code; critical/high
+   findings go back through the fix loop, never silently passed
+5. **SEO pass** — for site work it profiles first with `site_info`,
+   then builds to the checklist
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `read_file` | Read a file (with line numbers, optional range) |
-| `write_file` | Create or overwrite a file |
-| `edit_file` | Replace one exact, unique block of text |
-| `list_files` | List project files (skips `.git`, `node_modules`, …) |
-| `grep` | Regex search across the project |
-| `run_shell` | Run a shell command — **asks your approval first** unless `--yes` |
-| `loophalt_scan` | Scan code with Loophalt and return the findings |
+| `read_file` / `write_file` / `edit_file` | File work, confined to the project root |
+| `list_files` / `grep` | Project navigation and regex search |
+| `run_shell` | Shell commands — approval first unless allowed by config |
+| `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
+| `read_url` | Fetch a web page as clean text |
+| `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
+| `todo_write` | The agent's visible plan |
+| `loophalt_scan` | Security-scan code with Loophalt and return findings |
 
-All file tools are confined to the project root. The agent cannot edit
-files outside it.
+Sessions auto-save (`last`) and can be named; writes/edits snapshot to
+a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
+model, shell allowlist prefixes and after-write hooks. Long sessions
+are protected by a context guard that trims stale tool output instead
+of dropping messages, and provider calls retry with backoff on
+429/5xx.
 
-## How it relates to the rest of Loophalt
+## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
-  scanner itself (113 checks, zero dependencies), usable standalone,
-  as a GitHub Action, or via its MCP server.
-- **Loophalt Agent** (this repo) — the coding agent that *uses* the
-  scanner while it writes code.
-- **[MergeGate](https://github.com/loophalt/mergegate)** — PR triage
-  for maintainers: slop scoring and duplicate-PR detection.
+  security scanner (113 checks), standalone, GitHub Action, MCP server
+- **[loophalt/mergegate](https://github.com/loophalt/mergegate)** — PR
+  triage for maintainers: slop scoring, duplicate-PR detection
+- **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**
+  — the SEO analyzer suite whose data trains this agent
+- **Nexvora** (this repo) — the agent that uses all of it
 
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # no network or API key needed —
-                                     # a scripted mock provider drives
-                                     # the real loop and tools end to end
+python3 -m unittest tests.selftest   # 28 tests, no network or API key —
+                                     # a scripted mock provider drives the
+                                     # real loop and tools end to end
 ```
 
 ## Roadmap
 
+- MCP client, sub-agents, streaming, real context compaction
+- Dataset mining from verified merged PRs → LoRA fine-tune of an
+  open-weight coder base (the house model)
 - Gemini provider (native API)
-- Session save/resume and project memory file (`AGENT.md`)
-- Diff view before file writes, with per-edit approval
 - A native VS Code extension (today the agent runs in its terminal)
 
 ## License

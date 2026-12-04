@@ -416,6 +416,104 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestStreaming(unittest.TestCase):
+    def test_anthropic_stream(self):
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 11}}},
+            {"type": "content_block_start", "content_block": {"type": "text"}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hel"}},
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "lo"}},
+            {"type": "content_block_stop"},
+            {"type": "content_block_start",
+             "content_block": {"type": "tool_use", "id": "t1", "name": "grep"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "input_json_delta", "partial_json": "{\"pat"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "input_json_delta", "partial_json": "tern\": \"x\"}"}},
+            {"type": "content_block_stop"},
+            {"type": "message_delta", "usage": {"output_tokens": 7}},
+        ]
+        chunks = []
+        out = p._parse_stream(events, chunks.append)
+        self.assertEqual(out["text"], "Hello")
+        self.assertEqual("".join(chunks), "Hello")
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "t1", "name": "grep", "args": {"pattern": "x"}}])
+        self.assertEqual(out["usage"], {"input": 11, "output": 7})
+
+    def test_openai_stream(self):
+        p = la.OpenAIProvider("k", "m")
+        events = [
+            {"choices": [{"delta": {"content": "Hi "}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "read_file",
+                                                      "arguments": "{\"pa"}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "th\": \"a.py\"}"}}]}}]},
+            {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4}},
+        ]
+        chunks = []
+        out = p._parse_stream(events, chunks.append)
+        self.assertEqual(out["text"], "Hi ")
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "c1", "name": "read_file", "args": {"path": "a.py"}}])
+        self.assertEqual(out["usage"], {"input": 3, "output": 4})
+
+    def test_gemini_stream(self):
+        p = la.GeminiProvider("k", "m")
+        events = [
+            {"candidates": [{"content": {"parts": [{"text": "par"}]}}],
+             "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1}},
+            {"candidates": [{"content": {"parts": [
+                {"text": "tial"},
+                {"functionCall": {"name": "grep", "args": {"pattern": "y"}}}]}}],
+             "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3}},
+        ]
+        chunks = []
+        out = p._parse_stream(events, chunks.append)
+        self.assertEqual(out["text"], "partial")
+        self.assertEqual(out["tool_calls"][0]["name"], "grep")
+        self.assertEqual(out["usage"], {"input": 2, "output": 3})
+
+    def test_agent_turn_streams_and_falls_back(self):
+        class Streamy:
+            name = "streamy"
+            model = "m"
+            def __init__(self, fail=False):
+                self.fail = fail
+                self.chat_called = False
+            def chat_stream(self, system, messages, on_text):
+                if self.fail:
+                    raise RuntimeError("boom")
+                on_text("streamed")
+                return {"text": "streamed", "tool_calls": [],
+                        "usage": {"input": 1, "output": 1}}
+            def chat(self, system, messages):
+                self.chat_called = True
+                return {"text": "plain", "tool_calls": [],
+                        "usage": {"input": 0, "output": 0}}
+
+        tmp = tempfile.mkdtemp(prefix="nexvora-stream-")
+        try:
+            shown = []
+            ctx = la.Context(tmp, print_fn=lambda s: None)
+            ctx.stream_fn = shown.append
+            prov = Streamy()
+            msgs = []
+            la.agent_turn(prov, ctx, msgs, "hi", system="sys")
+            self.assertEqual("".join(shown), "streamed\n")
+            self.assertFalse(prov.chat_called)
+            # stream dies before any text -> plain chat fallback
+            shown.clear()
+            prov2 = Streamy(fail=True)
+            msgs2 = []
+            la.agent_turn(prov2, ctx, msgs2, "hi", system="sys")
+            self.assertTrue(prov2.chat_called)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestGemini(unittest.TestCase):
     def setUp(self):
         self.p = la.GeminiProvider("test-key", "gemini-3-flash-preview")

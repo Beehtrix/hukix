@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1138,6 +1138,32 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     raise last_err
 
 
+def _http_sse(url, payload, headers, timeout=300):
+    """POST JSON and yield parsed SSE `data:` events one by one."""
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers}, method="POST")
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:600]
+        raise ToolError("provider HTTP %d: %s" % (e.code, body))
+    except urllib.error.URLError as e:
+        raise ToolError("provider unreachable: %s" % e.reason)
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                yield json.loads(data)
+            except json.JSONDecodeError:
+                continue
+
+
 def _spec_schema(t):
     """Normalise a tool spec to (properties, required).
 
@@ -1212,6 +1238,58 @@ class AnthropicProvider:
                 "usage": {"input": usage.get("input_tokens", 0),
                           "output": usage.get("output_tokens", 0)}}
 
+    def _tools_payload(self):
+        return [{"name": t["name"], "description": t["description"],
+                 "input_schema": {"type": "object",
+                                  "properties": _spec_schema(t)[0],
+                                  "required": _spec_schema(t)[1]}}
+                for t in all_tool_specs()]
+
+    def _parse_stream(self, events, on_text):
+        text, calls = "", []
+        usage = {"input": 0, "output": 0}
+        cur = None
+        for ev in events:
+            kind = ev.get("type")
+            if kind == "message_start":
+                u = (ev.get("message") or {}).get("usage") or {}
+                usage["input"] = u.get("input_tokens", 0)
+            elif kind == "content_block_start":
+                block = ev.get("content_block") or {}
+                if block.get("type") == "tool_use":
+                    cur = {"id": block.get("id", ""), "name": block.get("name", ""),
+                           "args_str": ""}
+            elif kind == "content_block_delta":
+                d = ev.get("delta") or {}
+                if d.get("type") == "text_delta":
+                    chunk = d.get("text", "")
+                    text += chunk
+                    on_text(chunk)
+                elif d.get("type") == "input_json_delta" and cur is not None:
+                    cur["args_str"] += d.get("partial_json", "")
+            elif kind == "content_block_stop":
+                if cur is not None:
+                    try:
+                        args = json.loads(cur["args_str"] or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    calls.append({"id": cur["id"], "name": cur["name"], "args": args})
+                    cur = None
+            elif kind == "message_delta":
+                u = ev.get("usage") or {}
+                if u.get("output_tokens"):
+                    usage["output"] = u["output_tokens"]
+        return {"text": text, "tool_calls": calls, "usage": usage}
+
+    def chat_stream(self, system, messages, on_text):
+        events = _http_sse(
+            "https://api.anthropic.com/v1/messages",
+            {"model": self.model, "max_tokens": 8192, "system": system,
+             "messages": self._convert(messages), "tools": self._tools_payload(),
+             "stream": True},
+            {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
+        return self._parse_stream(events, on_text)
+
 
 class OpenAIProvider:
     name = "openai"
@@ -1265,6 +1343,57 @@ class OpenAIProvider:
         return {"text": msg.get("content") or "", "tool_calls": calls,
                 "usage": {"input": usage.get("prompt_tokens", 0),
                           "output": usage.get("completion_tokens", 0)}}
+
+    def _tools_payload(self):
+        return [{"type": "function",
+                 "function": {"name": t["name"], "description": t["description"],
+                              "parameters": {"type": "object",
+                                             "properties": _spec_schema(t)[0],
+                                             "required": _spec_schema(t)[1]}}}
+                for t in all_tool_specs()]
+
+    def _parse_stream(self, events, on_text):
+        text, usage = "", {"input": 0, "output": 0}
+        pending = {}  # index -> {id, name, args_str}
+        for ev in events:
+            if ev.get("usage"):
+                usage = {"input": ev["usage"].get("prompt_tokens", 0),
+                         "output": ev["usage"].get("completion_tokens", 0)}
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            if delta.get("content"):
+                text += delta["content"]
+                on_text(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                slot = pending.setdefault(idx, {"id": "", "name": "", "args_str": ""})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["args_str"] += fn["arguments"]
+        calls = []
+        for idx in sorted(pending):
+            slot = pending[idx]
+            try:
+                args = json.loads(slot["args_str"] or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append({"id": slot["id"], "name": slot["name"], "args": args})
+        return {"text": text, "tool_calls": calls, "usage": usage}
+
+    def chat_stream(self, system, messages, on_text):
+        events = _http_sse(
+            self.base_url + "/chat/completions",
+            {"model": self.model, "messages": self._convert(system, messages),
+             "tools": self._tools_payload(), "stream": True,
+             "stream_options": {"include_usage": True}},
+            {"Authorization": "Bearer " + self.api_key})
+        return self._parse_stream(events, on_text)
 
 
 def _model_env():
@@ -1341,6 +1470,34 @@ class GeminiProvider:
              "tools": [{"function_declarations": decls}]},
             {"x-goog-api-key": self.api_key})
         return self._parse(data)
+
+    def _parse_stream(self, events, on_text):
+        text, calls = "", []
+        usage = {"input": 0, "output": 0}
+        for ev in events:
+            out = self._parse(ev)
+            if out["text"]:
+                text += out["text"]
+                on_text(out["text"])
+            calls.extend(out["tool_calls"])
+            if out["usage"]["input"] or out["usage"]["output"]:
+                usage = out["usage"]
+        return {"text": text, "tool_calls": calls, "usage": usage}
+
+    def chat_stream(self, system, messages, on_text):
+        decls = [{"name": t["name"], "description": t["description"],
+                  "parameters": {"type": "object",
+                                 "properties": _spec_schema(t)[0],
+                                 "required": _spec_schema(t)[1]}}
+                 for t in all_tool_specs()]
+        events = _http_sse(
+            "https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse"
+            % self.model,
+            {"system_instruction": {"parts": [{"text": system}]},
+             "contents": self._convert(messages),
+             "tools": [{"function_declarations": decls}]},
+            {"x-goog-api-key": self.api_key})
+        return self._parse_stream(events, on_text)
 
 
 def make_provider(provider_name=None, model=None):
@@ -1504,7 +1661,24 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         _guard_context(messages)
         if _estimate_tokens(messages) > 150000:
             _compact_context(provider, system or SYSTEM_PROMPT, messages)
-        resp = provider.chat(system or SYSTEM_PROMPT, messages)
+        resp = None
+        streamed = {"shown": False}
+        stream_fn = getattr(ctx, "stream_fn", None)
+        chat_stream = getattr(provider, "chat_stream", None)
+        if chat_stream is not None and stream_fn is not None:
+            def _on_text(chunk):
+                streamed["shown"] = True
+                stream_fn(chunk)
+            try:
+                resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
+                if streamed["shown"]:
+                    stream_fn("\n")
+            except Exception as e:
+                if streamed["shown"]:
+                    raise ToolError("stream interrupted: %s" % e)
+                resp = None  # nothing shown yet — fall back to a plain call
+        if resp is None:
+            resp = provider.chat(system or SYSTEM_PROMPT, messages)
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
         usage_out += u.get("output", 0)
@@ -1513,7 +1687,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
             msg["tool_calls"] = resp["tool_calls"]
         messages.append(msg)
         if resp["text"]:
-            ctx.print_fn(resp["text"])
+            if not streamed["shown"]:
+                ctx.print_fn(resp["text"])
             final_text = resp["text"]
         if not resp["tool_calls"]:
             break
@@ -1631,6 +1806,11 @@ def main(argv=None):
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
                   hooks=cfg.get("hooks") or {})
+
+    def _stdout_stream(chunk):
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+    ctx.stream_fn = _stdout_stream
     max_steps = ns.max_steps or int(cfg.get("max_steps") or 40)
     try:
         provider = make_provider(ns.provider or cfg.get("provider"),

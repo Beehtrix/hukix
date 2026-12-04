@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.6 — OpenRouter provider
+
+- New provider: `--provider openrouter` runs the agent through
+  OpenRouter's OpenAI-compatible API (`https://openrouter.ai/api/v1`)
+  — one key, 431 models. The key comes from `OPENROUTER_API_KEY` or,
+  inside the Muse environment, the connected OpenRouter account.
+  Default model: `nvidia/nemotron-3-ultra-550b-a55b:free`, a free
+  agentic model the connected key can actually run; override with
+  `--model` for any paid model.
+- Verified live end to end on the free tier: a one-shot task completes
+  cleanly — the agent created the file and verified it by reading it
+  back (exit 0). The key is a free-tier key (50 free-model requests a
+  day, no credits), so paid models need a top-up on the account.
+- 79 selftests (1 new: OpenRouter provider construction).
+
 ## 0.10.5 — Groq provider
 
 - New provider: `--provider groq` runs the agent on Groq's

@@ -1016,6 +1016,24 @@ class TestGroqProvider(unittest.TestCase):
         self.assertEqual(prov.name, "groq")
 
 
+class TestOpenRouterProvider(unittest.TestCase):
+    def test_make_provider_openrouter(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["OPENROUTER_API_KEY"] = "k"
+            prov = la.make_provider("openrouter")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://openrouter.ai/api/v1")
+        self.assertEqual(prov.model, "nvidia/nemotron-3-ultra-550b-a55b:free")
+        self.assertEqual(prov.name, "openrouter")
+
+
 class TestConnectorKey(unittest.TestCase):
     def test_unknown_connector_returns_none(self):
         self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))

@@ -963,6 +963,11 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(la._load_automations(self.ctx), [])
 
 
+class TestConnectorKey(unittest.TestCase):
+    def test_unknown_connector_returns_none(self):
+        self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))
+
+
 class TestWebSearch(unittest.TestCase):
     def test_registered(self):
         self.assertIn("web_search", la.TOOL_FUNCS)

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.1 — Gemini via connected account
+
+- The Gemini provider now falls back to a connected Gemini account
+  inside the Muse environment when `GEMINI_API_KEY` /
+  `GOOGLE_API_KEY` are not set. The fallback uses a credential
+  surrogate — the real key is swapped in at egress and never seen by
+  the agent. Outside Muse the behaviour is unchanged.
+- Verified live: the connected AI Studio key authenticates and lists
+  models (including the default `gemini-3-flash-preview`), and an agent
+  run reaches the API through the fallback. Generation on that key's
+  project currently returns 403 (free tier not available for the
+  project) — a project billing state, not a code path failure. The
+  agent surfaces the provider error honestly and stops.
+- 75 selftests (1 new: unknown connector names resolve to no key).
+
 ## 0.10.0 — Web Search (Yep)
 
 - `web_search` tool: ranked web results (title, URL, description) from

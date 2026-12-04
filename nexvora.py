@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1972,6 +1972,22 @@ class GeminiProvider:
         return self._parse_stream(events, on_text)
 
 
+def _connector_key(credential_name):
+    """Surrogate for a connected account inside the Muse environment.
+
+    The surrogate is a placeholder, not the real key: Muse swaps in
+    the real credential at egress on requests to the registered host.
+    Returns None anywhere else (no Muse connection available).
+    """
+    try:
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import dynamic_credential_entry
+        entry = dynamic_credential_entry(credential_name, "access_token")
+        return entry.get("surrogate") or None
+    except Exception:
+        return None
+
+
 def make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").lower()
@@ -1995,6 +2011,9 @@ def make_provider(provider_name=None, model=None):
                               os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1")
     if provider_name == "gemini":
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not key:
+            # Muse environment: fall back to the connected Gemini account.
+            key = _connector_key("custom.gemini")
         if not key:
             raise ToolError("GEMINI_API_KEY is not set")
         return GeminiProvider(key, model or _model_env() or "gemini-3-flash-preview")

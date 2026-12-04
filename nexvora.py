@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.3"
+VERSION = "0.10.4"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -2033,6 +2033,17 @@ def make_provider(provider_name=None, model=None):
         if not key:
             raise ToolError("GEMINI_API_KEY is not set")
         return GeminiProvider(key, model or _model_env() or "gemini-3-flash-preview")
+    if provider_name == "moonshot":
+        # Kimi (Moonshot AI) — an OpenAI-compatible API on its own host.
+        key = os.environ.get("MOONSHOT_API_KEY")
+        if not key:
+            key = _connector_key("custom.moonshot")
+        if not key:
+            raise ToolError("MOONSHOT_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env() or "kimi-k3",
+                              "https://api.moonshot.ai/v1")
+        prov.name = "moonshot"
+        return prov
     if provider_name == "ollama":
         # Local open-weight model via Ollama — no API key exists or is needed.
         return OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
@@ -2418,7 +2429,7 @@ def main(argv=None):
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini"], default=None)
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini", "moonshot"], default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")

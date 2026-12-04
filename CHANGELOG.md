@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.4 — Kimi (Moonshot) provider
+
+- New provider: `--provider moonshot` runs the agent on Moonshot AI's
+  Kimi models through their OpenAI-compatible API
+  (`https://api.moonshot.ai/v1`, default model `kimi-k3`). The key
+  comes from `MOONSHOT_API_KEY` or, inside the Muse environment, the
+  connected Moonshot account.
+- Verified live: the connected key authenticates and lists its models
+  (`kimi-k3`, `kimi-k3.1-pro`). Generation currently stops at
+  Moonshot's billing gate (HTTP 429, account suspended for
+  insufficient balance) — the account needs a recharge; the agent
+  surfaces the error honestly. A full run follows once it is topped up.
+- 77 selftests (1 new: Moonshot provider construction).
+
 ## 0.10.3 — OpenAI via connected account
 
 - The OpenAI provider now falls back to a connected OpenAI account

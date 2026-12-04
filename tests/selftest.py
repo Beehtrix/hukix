@@ -981,6 +981,23 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(la._load_automations(self.ctx), [])
 
 
+class TestMoonshotProvider(unittest.TestCase):
+    def test_make_provider_moonshot(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["MOONSHOT_API_KEY"] = "k"
+            prov = la.make_provider("moonshot")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.moonshot.ai/v1")
+        self.assertEqual(prov.model, "kimi-k3")
+
+
 class TestConnectorKey(unittest.TestCase):
     def test_unknown_connector_returns_none(self):
         self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.3 — OpenAI via connected account
+
+- The OpenAI provider now falls back to a connected OpenAI account
+  inside the Muse environment when `OPENAI_API_KEY` is not set —
+  only for the plain `openai` provider with no custom base URL, since
+  the credential surrogate is valid only on api.openai.com.
+- Verified live: the connected key authenticates and lists models
+  (gpt-4.1, gpt-5 family). Generation currently stops at OpenAI's
+  billing gate (HTTP 429, credit balance exhausted) — the account has
+  no credits; OpenAI has no free tier. The agent surfaces the error
+  honestly. A full run follows once credits are added.
+- 76 selftests.
+
 ## 0.10.2 — Gemini 3 thought signatures
 
 - Fix: Gemini 3 models attach a `thoughtSignature` to every function

@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -2015,6 +2015,12 @@ def make_provider(provider_name=None, model=None):
         return AnthropicProvider(key, model or _model_env() or "claude-sonnet-4-5")
     if provider_name in ("openai", "openai-compatible", "compatible"):
         key = os.environ.get("OPENAI_API_KEY")
+        if not key and provider_name == "openai" \
+                and not os.environ.get("OPENAI_BASE_URL"):
+            # Muse environment: fall back to the connected OpenAI
+            # account. Never for compatible endpoints — the surrogate is
+            # only valid on api.openai.com.
+            key = _connector_key("custom.openai")
         if not key:
             raise ToolError("OPENAI_API_KEY is not set")
         return OpenAIProvider(key, model or _model_env() or "gpt-4.1",

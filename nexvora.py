@@ -47,7 +47,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.4"
+VERSION = "0.10.5"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1584,6 +1584,14 @@ def connect_mcp_servers(config, print_fn=print):
 # --------------------------------------------------------------------------
 
 
+# Some provider endpoints sit behind Cloudflare, which bans the default
+# Python user agent outright (error 1010) — Groq is one. A browser user
+# agent keeps every provider reachable and is accepted by the rest.
+_PROVIDER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36")
+
+
 def _http_json(url, payload, headers, timeout=300, retries=3):
     """POST JSON with retry on transient failures (429 / 5xx / network).
 
@@ -1594,7 +1602,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     for attempt in range(retries + 1):
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers}, method="POST")
+            headers={"Content-Type": "application/json",
+                     "User-Agent": _PROVIDER_UA, **headers}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -1614,7 +1623,8 @@ def _http_sse(url, payload, headers, timeout=300):
     """POST JSON and yield parsed SSE `data:` events one by one."""
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers}, method="POST")
+        headers={"Content-Type": "application/json",
+                 "User-Agent": _PROVIDER_UA, **headers}, method="POST")
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -2044,6 +2054,18 @@ def make_provider(provider_name=None, model=None):
                               "https://api.moonshot.ai/v1")
         prov.name = "moonshot"
         return prov
+    if provider_name == "groq":
+        # Groq — an OpenAI-compatible API on its own host, behind
+        # Cloudflare (the browser user agent above is what lets it in).
+        key = os.environ.get("GROQ_API_KEY")
+        if not key:
+            key = _connector_key("custom.groq")
+        if not key:
+            raise ToolError("GROQ_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env() or "openai/gpt-oss-120b",
+                              "https://api.groq.com/openai/v1")
+        prov.name = "groq"
+        return prov
     if provider_name == "ollama":
         # Local open-weight model via Ollama — no API key exists or is needed.
         return OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
@@ -2429,7 +2451,7 @@ def main(argv=None):
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini", "moonshot"], default=None)
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini", "moonshot", "groq"], default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")

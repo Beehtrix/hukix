@@ -998,6 +998,24 @@ class TestMoonshotProvider(unittest.TestCase):
         self.assertEqual(prov.model, "kimi-k3")
 
 
+class TestGroqProvider(unittest.TestCase):
+    def test_make_provider_groq(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["GROQ_API_KEY"] = "k"
+            prov = la.make_provider("groq")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.groq.com/openai/v1")
+        self.assertEqual(prov.model, "openai/gpt-oss-120b")
+        self.assertEqual(prov.name, "groq")
+
+
 class TestConnectorKey(unittest.TestCase):
     def test_unknown_connector_returns_none(self):
         self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))

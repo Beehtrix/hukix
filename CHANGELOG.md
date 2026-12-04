@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.5 — Groq provider
+
+- New provider: `--provider groq` runs the agent on Groq's
+  OpenAI-compatible API (`https://api.groq.com/openai/v1`, default
+  model `openai/gpt-oss-120b`). The key comes from `GROQ_API_KEY` or,
+  inside the Muse environment, the connected Groq account.
+- Provider HTTP calls now send a browser user agent. Groq sits behind
+  Cloudflare, which bans the default Python user agent outright
+  (error 1010); the same fix keeps every other provider reachable.
+- Verified live end to end on Groq's free tier: a one-shot task
+  completes cleanly — the agent created the file and verified it by
+  reading it back (exit 0).
+- 78 selftests (1 new: Groq provider construction).
+
 ## 0.10.4 — Kimi (Moonshot) provider
 
 - New provider: `--provider moonshot` runs the agent on Moonshot AI's

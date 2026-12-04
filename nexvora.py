@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1839,6 +1839,76 @@ def skills_catalogue(skills):
     return "\n".join(lines)
 
 
+REVIEW_SYSTEM = """You are Nexvora in code-review mode. You are given a git diff and Loophalt scanner findings for the changed files. Review ONLY what the diff changes.
+
+Output, in this order:
+1. SUMMARY — two or three sentences: what this change does.
+2. FINDINGS — grouped by severity (critical, high, medium, low). Each finding: file:line, what is wrong, why it matters, and the concrete fix. Security problems and correctness bugs first; style nits last and only if they are real. If the scanner reported something, verify it against the diff before repeating it — do not echo false positives.
+3. VERDICT — one line: "VERDICT: approve" or "VERDICT: request changes", with the single most important reason.
+
+Be specific and brief. Do not invent issues to fill the list: an honest "no findings" is a valid review. You cannot edit anything in this mode."""
+
+
+def _git(root, args):
+    proc = subprocess.run(["git", "-C", str(root)] + args,
+                          capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise ToolError("git %s failed: %s" % (args[0], proc.stderr.strip()[:300]))
+    return proc.stdout
+
+
+def gather_review(root, base=""):
+    """Collect the diff to review: uncommitted changes vs HEAD by default,
+    or the committed range base...HEAD when a base ref is given."""
+    _git(root, ["rev-parse", "--git-dir"])  # raises when not a repo
+    if base:
+        diff = _git(root, ["diff", "%s...HEAD" % base])
+        names = _git(root, ["diff", "--name-only", "%s...HEAD" % base])
+        untracked = ""
+    else:
+        diff = _git(root, ["diff", "HEAD"])
+        names = _git(root, ["diff", "--name-only", "HEAD"])
+        untracked = _git(root, ["ls-files", "--others", "--exclude-standard"])
+    files = [f for f in names.splitlines() if f.strip()]
+    return diff, files, [u for u in untracked.splitlines() if u.strip()]
+
+
+def run_review(provider, ctx, base=""):
+    """One read-only review turn over the current diff. Returns the text."""
+    diff, files, untracked = gather_review(ctx.root, base)
+    if not diff.strip() and not untracked:
+        return "Nothing to review — no changes found."
+    scan_notes = []
+    scanner = _find_scanner(ctx)
+    if scanner:
+        for f in files[:20]:
+            try:
+                out = subprocess.run(
+                    [sys.executable, scanner, str(ctx.root / f)],
+                    capture_output=True, text=True, timeout=120)
+                if out.stdout.strip():
+                    scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
+            except Exception:
+                continue
+    prompt = ["Review this change.", "", "Changed files: %s" % (", ".join(files) or "(none)")]
+    if untracked:
+        prompt.append("Untracked files (not in the diff): %s" % ", ".join(untracked))
+    prompt.append("")
+    prompt.append("Loophalt scanner findings on the changed files:")
+    prompt.append("\n".join(scan_notes) if scan_notes else "(none / scanner unavailable)")
+    prompt.append("")
+    prompt.append("DIFF:")
+    prompt.append(_truncate(diff, 60000))
+    was_plan = ctx.plan_mode
+    ctx.plan_mode = True  # a review never edits
+    try:
+        messages = []
+        return agent_turn(provider, ctx, messages, "\n".join(prompt),
+                          max_steps=12, system=REVIEW_SYSTEM)
+    finally:
+        ctx.plan_mode = was_plan
+
+
 def load_config(root):
     """Read <root>/.nexvora.json if present. Unknown keys warn."""
     p = Path(root) / ".nexvora.json"
@@ -1872,6 +1942,8 @@ def main(argv=None):
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
+    ap.add_argument("--review", nargs="?", const="", default=None,
+                    help="review the current diff (optionally against a base ref, e.g. --review main) and exit")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
     ns = ap.parse_args(argv)
 
@@ -1915,6 +1987,13 @@ def main(argv=None):
              ", memory: " + mem_name if mem_name else "",
              ", PLAN MODE" if ctx.plan_mode else ""))
     messages = []
+    if ns.review is not None:
+        try:
+            run_review(provider, ctx, ns.review)
+        except ToolError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        return 0
     if ns.resume is not None:
         loaded = load_session(ns.resume or "last")
         if loaded is None:

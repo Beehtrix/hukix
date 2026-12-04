@@ -14,6 +14,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -414,6 +415,61 @@ class TestCompaction(unittest.TestCase):
         stub = _StubProvider()
         self.assertFalse(la._compact_context(stub, "sys", msgs, budget=10 ** 9))
         self.assertEqual(stub.calls, 0)
+
+
+class TestReview(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-review-")
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.env = env
+        subprocess.run(["git", "init", "-q", self.tmp], check=True, env=env)
+        Path(self.tmp, "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", self.tmp, "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "init"],
+                       check=True, env=env)
+        Path(self.tmp, "app.py").write_text("x = 2\n", encoding="utf-8")
+        Path(self.tmp, "new.py").write_text("y = 3\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_gather_review(self):
+        diff, files, untracked = la.gather_review(Path(self.tmp))
+        self.assertIn("-x = 1", diff)
+        self.assertIn("+x = 2", diff)
+        self.assertEqual(files, ["app.py"])
+        self.assertEqual(untracked, ["new.py"])
+
+    def test_run_review_readonly_and_prompt(self):
+        seen = {}
+
+        class Stub:
+            name = "stub"
+            model = "m"
+            def chat(self, system, messages):
+                seen["system"] = system
+                seen["prompt"] = messages[-1]["content"]
+                seen["plan"] = ctx.plan_mode
+                return {"text": "VERDICT: approve", "tool_calls": [],
+                        "usage": {"input": 0, "output": 0}}
+
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        out = la.run_review(Stub(), ctx)
+        self.assertEqual(out, "VERDICT: approve")
+        self.assertIn("+x = 2", seen["prompt"])
+        self.assertIn("new.py", seen["prompt"])
+        self.assertTrue(seen["plan"])       # forced read-only during review
+        self.assertFalse(ctx.plan_mode)     # restored afterwards
+        self.assertIn("code-review mode", seen["system"])
+
+    def test_not_a_repo(self):
+        plain = tempfile.mkdtemp(prefix="nexvora-norepo-")
+        try:
+            with self.assertRaises(la.ToolError):
+                la.gather_review(Path(plain))
+        finally:
+            shutil.rmtree(plain, ignore_errors=True)
 
 
 class TestSkills(unittest.TestCase):

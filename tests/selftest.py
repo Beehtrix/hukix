@@ -1034,6 +1034,24 @@ class TestOpenRouterProvider(unittest.TestCase):
         self.assertEqual(prov.name, "openrouter")
 
 
+class TestMistralProvider(unittest.TestCase):
+    def test_make_provider_mistral(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["MISTRAL_API_KEY"] = "k"
+            prov = la.make_provider("mistral")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.mistral.ai/v1")
+        self.assertEqual(prov.model, "codestral-latest")
+        self.assertEqual(prov.name, "mistral")
+
+
 class TestConnectorKey(unittest.TestCase):
     def test_unknown_connector_returns_none(self):
         self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))

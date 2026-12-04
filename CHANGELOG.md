@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.7 — Mistral provider
+
+- New provider: `--provider mistral` runs the agent on Mistral AI's
+  OpenAI-compatible API (`https://api.mistral.ai/v1`, default model
+  `codestral-latest`, their coding model). The key comes from
+  `MISTRAL_API_KEY` or, inside the Muse environment, the connected
+  Mistral account.
+- Verified live: the connected key authenticates and lists its models
+  (codestral, mistral-medium, ministral families). Generation
+  currently stops at Mistral's billing gate (HTTP 402, no API
+  subscription or budget configured on the account) — the agent
+  surfaces the error honestly. A full run follows once the account
+  has a subscription.
+- 80 selftests (1 new: Mistral provider construction).
+
 ## 0.10.6 — OpenRouter provider
 
 - New provider: `--provider openrouter` runs the agent through

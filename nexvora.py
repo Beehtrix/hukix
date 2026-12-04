@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -1150,6 +1150,73 @@ def _guard_context(messages, budget=150000):
                             % len(m["content"]))
 
 
+def _message_digest(messages, per_msg=500):
+    """Plain-text digest of a transcript slice, for summarisation."""
+    lines = []
+    for m in messages:
+        role = m.get("role", "?")
+        content = (m.get("content") or "")[:per_msg]
+        calls = ""
+        if m.get("tool_calls"):
+            calls = " [calls: %s]" % ", ".join(
+                "%s(%s)" % (tc.get("name", "?"),
+                            json.dumps(tc.get("args") or {})[:120])
+                for tc in m["tool_calls"])
+        lines.append("%s: %s%s" % (role, content, calls))
+    return "\n".join(lines)
+
+
+_COMPACT_SYSTEM = (
+    "You compress a coding agent's transcript. Summarise the excerpt so the "
+    "agent can continue seamlessly. Keep, in order: the task and its current "
+    "state; files created or changed and what changed; key decisions and why; "
+    "errors hit and how they were resolved; anything still outstanding. "
+    "Drop pleasantries, raw tool output and dead ends. Be specific — name "
+    "files, functions and values. Plain text, under 600 words.")
+
+
+def _compact_context(provider, system, messages, budget=150000,
+                     keep_head=2, keep_tail=10):
+    """Real compaction: summarise the MIDDLE of the transcript, keep the
+    head (original task) and the tail (recent work) verbatim.
+
+    Boundaries are adjusted so tool-call/result pairing survives: the tail
+    never starts with an orphaned tool result, and the head never ends on
+    an assistant tool-call whose results were summarised away. If the
+    provider call fails, a structural digest is used instead — compaction
+    must never break the turn. Returns True when compaction happened.
+    """
+    if _estimate_tokens(messages) <= budget:
+        return False
+    if len(messages) <= keep_head + keep_tail + 2:
+        return False
+    head = list(messages[:keep_head])
+    tail = list(messages[len(messages) - keep_tail:])
+    middle = list(messages[keep_head:len(messages) - keep_tail])
+    while tail and tail[0].get("role") == "tool":
+        middle.append(tail.pop(0))
+    while head and head[-1].get("role") == "assistant" and head[-1].get("tool_calls"):
+        middle.insert(0, head.pop())
+    if not middle:
+        return False
+    digest = _message_digest(middle)
+    try:
+        resp = provider.chat(_COMPACT_SYSTEM,
+                             [{"role": "user", "content": digest}])
+        summary = (resp.get("text") or "").strip()
+        if not summary:
+            raise ValueError("empty summary")
+    except Exception:
+        summary = ("(structural summary — the summariser was unavailable)\n"
+                   + _message_digest(middle, per_msg=200)[:6000])
+    messages[:] = head + [{
+        "role": "user",
+        "content": ("[context compacted — summary of %d earlier messages]\n%s"
+                    % (len(middle), summary)),
+    }] + tail
+    return True
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text."""
     messages.append({"role": "user", "content": user_text})
@@ -1157,6 +1224,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     usage_in = usage_out = 0
     for _ in range(max_steps):
         _guard_context(messages)
+        if _estimate_tokens(messages) > 150000:
+            _compact_context(provider, system or SYSTEM_PROMPT, messages)
         resp = provider.chat(system or SYSTEM_PROMPT, messages)
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
@@ -1334,6 +1403,7 @@ def main(argv=None):
             return 0
         if line == "/help":
             print("Commands: /plan (toggle plan mode) · /undo (revert last file change) · "
+                  "/compact (summarise old context) · "
                   "/scan [path] · /clear (forget conversation) · /model · "
                   "/save [name] · /resume [name] · /exit")
             if commands:
@@ -1346,6 +1416,14 @@ def main(argv=None):
             continue
         if line == "/undo":
             print(ctx.undo_last())
+            continue
+        if line == "/compact":
+            before = len(messages)
+            if _compact_context(provider, system, messages, budget=0):
+                print("Compacted %d messages into a summary (%d remain)."
+                      % (before, len(messages)))
+            else:
+                print("Nothing to compact yet.")
             continue
         if line == "/clear":
             messages = []

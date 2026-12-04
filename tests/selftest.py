@@ -349,5 +349,71 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual(loaded, msgs)
 
 
+class _StubProvider:
+    """Minimal provider stub for compaction tests."""
+    name = "stub"
+    model = "stub-1"
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.calls = 0
+
+    def chat(self, system, messages):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("summariser down")
+        return {"text": "SUMMARY: task in progress; a.py created; 1 error fixed.",
+                "tool_calls": [], "usage": {}}
+
+
+def _long_transcript(n_tool_pairs=14):
+    msgs = [{"role": "user", "content": "Build the thing."},
+            {"role": "assistant", "content": "On it."}]
+    for i in range(n_tool_pairs):
+        msgs.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "t%d" % i, "name": "read_file",
+                                     "args": {"path": "f%d.py" % i}}]})
+        msgs.append({"role": "tool", "tool_call_id": "t%d" % i,
+                     "name": "read_file", "content": "x" * 900})
+    msgs.append({"role": "user", "content": "Now the next step."})
+    msgs.append({"role": "assistant", "content": "Doing it."})
+    return msgs
+
+
+class TestCompaction(unittest.TestCase):
+    def test_compacts_middle_keeps_head_and_tail(self):
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        self.assertTrue(la._compact_context(stub, "sys", msgs, budget=100))
+        self.assertEqual(msgs[0]["content"], "Build the thing.")
+        self.assertIn("context compacted", msgs[2]["content"])
+        self.assertIn("SUMMARY:", msgs[2]["content"])
+        self.assertEqual(msgs[-1]["content"], "Doing it.")
+        self.assertLess(len(msgs), 20)
+
+    def test_no_orphan_tool_results(self):
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        la._compact_context(stub, "sys", msgs, budget=100, keep_tail=9)
+        for i, m in enumerate(msgs):
+            if m["role"] == "tool":
+                prev = msgs[i - 1]
+                self.assertTrue(
+                    prev.get("tool_calls") or prev["role"] == "tool",
+                    "orphan tool result at %d" % i)
+
+    def test_fallback_when_summariser_fails(self):
+        msgs = _long_transcript()
+        stub = _StubProvider(fail=True)
+        self.assertTrue(la._compact_context(stub, "sys", msgs, budget=100))
+        self.assertIn("structural summary", msgs[2]["content"])
+
+    def test_under_budget_is_noop(self):
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        self.assertFalse(la._compact_context(stub, "sys", msgs, budget=10 ** 9))
+        self.assertEqual(stub.calls, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

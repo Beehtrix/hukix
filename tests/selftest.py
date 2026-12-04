@@ -417,6 +417,65 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestMediaTools(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-media-")
+        self.ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        self.saved_env = dict(os.environ)
+        self.bindir = Path(self.tmp) / "bin"
+        self.bindir.mkdir()
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake_bin(self, name, body):
+        p = self.bindir / name
+        p.write_text(body, encoding="utf-8")
+        p.chmod(0o755)
+        os.environ["PATH"] = str(self.bindir)
+
+    def test_make_audio_with_engine(self):
+        self._fake_bin("edge-tts",
+                       "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do "
+                       "if [ \"$prev\" = \"--write-media\" ]; then out=\"$a\"; fi; "
+                       "prev=\"$a\"; done\nprintf 'FAKEAUDIO' > \"$out\"\n")
+        out = la.run_tool(self.ctx, "make_audio", {"text": "hello", "out": "n.mp3"})
+        self.assertIn("audio written: n.mp3", out)
+        self.assertEqual(Path(self.tmp, "n.mp3").read_bytes(), b"FAKEAUDIO")
+
+    def test_make_audio_no_engine(self):
+        os.environ["PATH"] = str(self.bindir)  # empty bin dir
+        out = la.run_tool(self.ctx, "make_audio", {"text": "hello", "out": "n.mp3"})
+        self.assertTrue(out.startswith("error: no TTS engine available"))
+
+    def test_make_video_with_reelforge(self):
+        fake = Path(self.tmp) / "reelforge.py"
+        fake.write_text(
+            "import sys\n"
+            "out = sys.argv[sys.argv.index('--out') + 1]\n"
+            "open(out, 'wb').write(b'FAKEVIDEO')\n"
+            "print('rendered ok')\n", encoding="utf-8")
+        os.environ["REELFORGE_PATH"] = str(fake)
+        Path(self.tmp, "script.txt").write_text("scene one\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "make_video",
+                          {"script_file": "script.txt", "out": "v.mp4"})
+        self.assertIn("video written: v.mp4", out)
+        self.assertEqual(Path(self.tmp, "v.mp4").read_bytes(), b"FAKEVIDEO")
+
+    def test_make_video_missing_engine_and_plan_block(self):
+        os.environ.pop("REELFORGE_PATH", None)
+        os.environ["PATH"] = str(self.bindir)
+        out = la.run_tool(self.ctx, "make_video",
+                          {"script_file": "s.txt", "out": "v.mp4"})
+        self.assertTrue(out.startswith("error: ReelForge not found"))
+        self.ctx.plan_mode = True
+        blocked = la.run_tool(self.ctx, "make_video",
+                              {"script_file": "s.txt", "out": "v.mp4"})
+        self.assertTrue(blocked.startswith("error: plan mode is ON"))
+
+
 class TestReview(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-review-")

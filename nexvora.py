@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -209,6 +209,31 @@ TOOL_SPECS = [
             "name": {"type": "string", "description": "Skill name from the available-skills list"},
         },
         "required": ["name"],
+    },
+    {
+        "name": "make_audio",
+        "description": ("Generate narration audio (MP3) from text with a local TTS engine "
+                        "(edge-tts). Use it for voiceovers, audio versions of content, or "
+                        "the narration track of a video. If no TTS engine is installed the "
+                        "tool says so honestly — it never fakes audio."),
+        "properties": {
+            "text": {"type": "string", "description": "The text to speak"},
+            "out": {"type": "string", "description": "Output .mp3 path, relative to the project root"},
+            "voice": {"type": "string", "description": "Optional edge-tts voice name (e.g. en-US-AriaNeural)"},
+        },
+        "required": ["text", "out"],
+    },
+    {
+        "name": "make_video",
+        "description": ("Build a finished vertical video (MP4, subtitles burned in) from a "
+                        "narration script file using ReelForge. The script file holds one "
+                        "scene per line. Use it when the user asks for a video, reel or short. "
+                        "Long builds are normal — the tool waits for the render to finish."),
+        "properties": {
+            "script_file": {"type": "string", "description": "Path to the script text file, relative to the project root"},
+            "out": {"type": "string", "description": "Output .mp4 path, relative to the project root"},
+        },
+        "required": ["script_file", "out"],
     },
     {
         "name": "spawn_agent",
@@ -943,6 +968,57 @@ def tool_spawn_agent(ctx, task, max_steps=20):
                      8000)
 
 
+def tool_make_audio(ctx, text, out, voice=None):
+    engine = shutil.which("edge-tts")
+    if not engine:
+        return ("error: no TTS engine available — looked for `edge-tts` on PATH. "
+                "Install it (pip install edge-tts) or build the video with make_video, "
+                "whose engine (ReelForge) has its own voice chain.")
+    target = _resolve(ctx, out)
+    cmd = [engine, "--text", text, "--write-media", str(target)]
+    if voice:
+        cmd += ["--voice", voice]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=max(ctx.shell_timeout, 120))
+    if proc.returncode != 0 or not target.is_file():
+        return "error: TTS failed: %s" % (proc.stderr.strip()[:400] or "no output file")
+    return "audio written: %s (%d bytes)" % (out, target.stat().st_size)
+
+
+def _find_reelforge(ctx):
+    """Locate ReelForge: REELFORGE_PATH, a sibling checkout, or PATH."""
+    env = os.environ.get("REELFORGE_PATH")
+    if env and Path(env).is_file():
+        return [sys.executable, env]
+    for cand in (ctx.root.parent / "reelforge" / "reelforge.py",
+                 ctx.root / "reelforge.py"):
+        if cand.is_file():
+            return [sys.executable, str(cand)]
+    exe = shutil.which("reelforge")
+    if exe:
+        return [exe]
+    return None
+
+
+def tool_make_video(ctx, script_file, out):
+    cmd_prefix = _find_reelforge(ctx)
+    if not cmd_prefix:
+        return ("error: ReelForge not found — set REELFORGE_PATH to reelforge.py, "
+                "place a reelforge checkout next to the project, or install reelforge on PATH.")
+    script = _resolve(ctx, script_file)
+    if not script.is_file():
+        return "error: script file not found: %s" % script_file
+    target = _resolve(ctx, out)
+    cmd = cmd_prefix + ["build", "--script", str(script), "--out", str(target)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    tail = (proc.stdout.strip().splitlines() or [""])[-3:]
+    if proc.returncode != 0 or not target.is_file():
+        return "error: video build failed: %s" % (
+            (proc.stderr.strip() or "\n".join(tail))[:500])
+    return "video written: %s (%d bytes)\n%s" % (
+        out, target.stat().st_size, "\n".join(tail))
+
+
 def tool_use_skill(ctx, name):
     skills = getattr(ctx, "skills", None) or {}
     skill = skills.get(name)
@@ -966,9 +1042,12 @@ TOOL_FUNCS = {
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,
     "use_skill": tool_use_skill,
+    "make_audio": tool_make_audio,
+    "make_video": tool_make_video,
 }
 
-WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project"}
+WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project",
+               "make_audio", "make_video"}
 
 
 def _run_hook(ctx, hook_name):

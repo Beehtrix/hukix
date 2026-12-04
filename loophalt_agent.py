@@ -10,12 +10,16 @@ fix what the scanner finds before calling the work done.
 
 Zero dependencies: Python 3.9+ standard library only.
 
-Providers (bring your own key):
+Providers (bring your own key — or none):
   Anthropic        ANTHROPIC_API_KEY     (default model claude-sonnet-4-5)
   OpenAI / compat  OPENAI_API_KEY        (default model gpt-4.1;
                                           OPENAI_BASE_URL for compatible
                                           endpoints: OpenRouter, NVIDIA NIM,
                                           Ollama, LM Studio, ...)
+  Ollama (local)   no key at all         --provider ollama; runs a local
+                                          open-weight model (default
+                                          qwen2.5-coder) on your own machine
+                                          via http://localhost:11434/v1
 
 Usage:
   loophalt-agent                      # interactive session
@@ -477,9 +481,14 @@ def make_provider(provider_name=None, model=None):
             raise ToolError("OPENAI_API_KEY is not set")
         return OpenAIProvider(key, model or os.environ.get("LOOPHALT_AGENT_MODEL") or "gpt-4.1",
                               os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1")
+    if provider_name == "ollama":
+        # Local open-weight model via Ollama — no API key exists or is needed.
+        return OpenAIProvider("ollama", model or os.environ.get("LOOPHALT_AGENT_MODEL") or "qwen2.5-coder",
+                              os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434/v1")
     raise ToolError(
         "no provider available — set ANTHROPIC_API_KEY or OPENAI_API_KEY "
-        "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint)")
+        "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
+        "or use --provider ollama for a local model with no key")
 
 
 # --------------------------------------------------------------------------
@@ -530,7 +539,7 @@ def main(argv=None):
         prog="loophalt-agent",
         description="Loophalt Agent — terminal coding agent with the Loophalt security scanner built in.")
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
-    ap.add_argument("--provider", choices=["anthropic", "openai"], default=None)
+    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama"], default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")

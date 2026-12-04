@@ -213,6 +213,19 @@ class ProviderConvertTest(unittest.TestCase):
                 if v is not None:
                     os.environ[k] = v
 
+    def test_ollama_needs_no_key(self):
+        old = {k: os.environ.pop(k, None) for k in
+               ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOOPHALT_AGENT_MODEL", "OLLAMA_BASE_URL")}
+        try:
+            p = la.make_provider("ollama")
+            self.assertEqual(p.base_url, "http://localhost:11434/v1")
+            self.assertEqual(p.model, "qwen2.5-coder")
+            self.assertEqual(p.api_key, "ollama")
+        finally:
+            for k, v in old.items():
+                if v is not None:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

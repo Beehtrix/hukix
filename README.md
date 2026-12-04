@@ -41,6 +41,19 @@ export OPENAI_BASE_URL=...          # optional: any OpenAI-compatible endpoint
 export LOOPHALT_AGENT_MODEL=...     # optional: override the model name
 ```
 
+**No key at all — run a local open-weight model.** Install
+[Ollama](https://ollama.com), pull a coding model, and the agent runs
+entirely on your own machine:
+
+```bash
+ollama pull qwen2.5-coder
+loophalt-agent --provider ollama
+```
+
+Nothing leaves your computer and there is no per-token cost — the
+trade-off is that a local model is only as strong as your hardware
+allows (a 7B model runs on 8 GB RAM; 14B/32B want a real GPU).
+
 ## Use it
 
 ```bash

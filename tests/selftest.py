@@ -11,6 +11,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
   or: python3 tests/selftest.py
 """
 
+import io
 import json
 import os
 import shutil
@@ -18,7 +19,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from email.message import Message
+from email.utils import format_datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1131,6 +1135,76 @@ class TestMistralProvider(unittest.TestCase):
         self.assertEqual(prov.base_url, "https://api.mistral.ai/v1")
         self.assertEqual(prov.model, "codestral-latest")
         self.assertEqual(prov.name, "mistral")
+
+
+class _FakeResponse:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return b'{"ok": true}'
+
+
+def _http_error(code, retry_after=None):
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.test/v1", code, "error", headers,
+        io.BytesIO(b"slow down"))
+
+
+class TestRetryBackoff(unittest.TestCase):
+    def test_parse_retry_after_seconds(self):
+        self.assertEqual(la._parse_retry_after("5"), 5.0)
+        self.assertEqual(la._parse_retry_after("0"), 0.0)
+        self.assertEqual(la._parse_retry_after("-3"), 0.0)
+        self.assertIsNone(la._parse_retry_after("junk"))
+        self.assertIsNone(la._parse_retry_after(None))
+
+    def test_parse_retry_after_http_date(self):
+        now = datetime.now(timezone.utc)
+        value = format_datetime(now + timedelta(seconds=30))
+        parsed = la._parse_retry_after(value, now=now)
+        self.assertAlmostEqual(parsed, 30.0, delta=2.0)
+
+    def test_retry_delay_respects_header_jitter_and_cap(self):
+        no_jitter = lambda: 0.0
+        self.assertEqual(la._retry_delay(0, 5.0, rand=no_jitter), 5.0)
+        self.assertEqual(la._retry_delay(2, None, rand=no_jitter), 4.0)
+        self.assertEqual(la._retry_delay(0, 9999.0, rand=no_jitter),
+                         la.RETRY_MAX_DELAY)
+        self.assertEqual(la._retry_delay(0, None, rand=lambda: 1.0), 1.25)
+        self.assertGreaterEqual(
+            la._retry_delay(0, 5.0, rand=lambda: 1.0), 5.0)
+
+    def test_http_json_honours_retry_after(self):
+        sleeps = []
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=[_http_error(429, "7"),
+                                       _FakeResponse()]), \
+                patch.object(la.time, "sleep",
+                             lambda s: sleeps.append(s)), \
+                patch.object(la.random, "random", lambda: 0.0), \
+                patch.dict(os.environ, {"NEXVORA_DEBUG": "1"}), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            result = la._http_json("https://example.test/v1", {}, {})
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(sleeps, [7.0])
+        self.assertIn("Retry-After", err.getvalue())
+
+    def test_http_json_does_not_retry_client_errors(self):
+        sleeps = []
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=_http_error(400)), \
+                patch.object(la.time, "sleep",
+                             lambda s: sleeps.append(s)):
+            with self.assertRaises(la.ToolError):
+                la._http_json("https://example.test/v1", {}, {})
+        self.assertEqual(sleeps, [])
 
 
 class TestConnectorKey(unittest.TestCase):

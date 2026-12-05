@@ -2429,11 +2429,13 @@ def _session_dir():
     return d
 
 
-def save_session(name, messages):
+def save_session(name, messages, root=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
-    path.write_text(json.dumps({"version": VERSION, "messages": messages}, indent=1),
-                    encoding="utf-8")
+    payload = {"version": VERSION, "messages": messages,
+               "root": str(Path(root).resolve()) if root else None,
+               "saved_at": datetime.now().isoformat(timespec="seconds")}
+    path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
 
 
@@ -2447,6 +2449,33 @@ def load_session(name):
         return data.get("messages") or []
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def latest_session_for_root(root):
+    """(name, messages) of the newest session saved for root, or None.
+
+    Sessions saved before project roots were recorded have no root and
+    never match, so --continue stays scoped to the current project.
+    """
+    target = str(Path(root).resolve())
+    best = None
+    for path in _session_dir().glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or data.get("root") != target:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0
+        key = (data.get("saved_at") or "", mtime)
+        if best is None or key > best[0]:
+            best = (key, path.stem, data.get("messages") or [])
+    if best is None:
+        return None
+    return best[1], best[2]
 
 
 def load_commands(root):
@@ -2617,7 +2646,9 @@ def main(argv=None):
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")
     ap.add_argument("--plan", action="store_true", help="start in plan mode (read-only until you approve a plan)")
-    ap.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
+    resume_group = ap.add_mutually_exclusive_group()
+    resume_group.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
+    resume_group.add_argument("--continue", dest="continue_session", action="store_true", help="resume the most recent session for this project directory")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
@@ -2701,11 +2732,18 @@ def main(argv=None):
             return 2
         messages = loaded
         print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)))
+    if ns.continue_session:
+        found = latest_session_for_root(ctx.root)
+        if found is None:
+            print("No prior session for this project — starting fresh.")
+        else:
+            name, messages = found
+            print("Resumed session %r (%d messages)." % (name, len(messages)))
     if ns.prompt:
         try:
             agent_turn(provider, ctx, messages, " ".join(ns.prompt),
                        max_steps=max_steps, system=system)
-            save_session("last", messages)
+            save_session("last", messages, root=ctx.root)
         except ToolError as e:
             print("error: %s" % e, file=sys.stderr)
             return 1
@@ -2721,7 +2759,7 @@ def main(argv=None):
         if not line:
             continue
         if line in ("/exit", "/quit"):
-            save_session("last", messages)
+            save_session("last", messages, root=ctx.root)
             return 0
         if line == "/help":
             print("Commands: /plan (toggle plan mode) · /undo (revert last file change) · "
@@ -2762,7 +2800,7 @@ def main(argv=None):
             print("Provider %s, model %s" % (provider.name, provider.model))
             continue
         if line == "/save" or line.startswith("/save "):
-            print("Saved to %s" % save_session(line[5:].strip() or "last", messages))
+            print("Saved to %s" % save_session(line[5:].strip() or "last", messages, root=ctx.root))
             continue
         if line == "/resume" or line.startswith("/resume "):
             loaded = load_session(line[7:].strip() or "last")
@@ -2782,7 +2820,7 @@ def main(argv=None):
             print("(custom command /%s)" % name)
         try:
             agent_turn(provider, ctx, messages, line, max_steps=max_steps, system=system)
-            save_session("last", messages)
+            save_session("last", messages, root=ctx.root)
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

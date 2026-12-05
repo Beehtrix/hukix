@@ -207,6 +207,26 @@ class ToolTest(unittest.TestCase):
                              {"path": "x.py", "old_text": "dup", "new_text": "y"})
         self.assertIn("appears 2 times", result)
 
+    def test_edit_multiple_match_lists_line_numbers(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "x.py", "content": "dup\na\ndup\nb\ndup\n"})
+        result = la.run_tool(self.ctx, "edit_file",
+                             {"path": "x.py", "old_text": "dup", "new_text": "y"})
+        self.assertIn("appears 3 times", result)
+        self.assertIn("lines 1, 3, 5", result)
+
+    def test_edit_not_found_suggests_closest_region(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "x.py",
+                     "content": "def total(items):\n    return sum(items)\n"})
+        result = la.run_tool(
+            self.ctx, "edit_file",
+            {"path": "x.py", "old_text": "return sum(item)", "new_text": "y"})
+        self.assertIn("old_text not found", result)
+        self.assertIn("Closest matching region (line 2)", result)
+        self.assertIn("return sum(items)", result)
+        self.assertLess(len(result), 2000)
+
     def test_grep_finds_lines(self):
         la.run_tool(self.ctx, "write_file", {"path": "m.py", "content": "alpha\nbeta needle\n"})
         out = la.run_tool(self.ctx, "grep", {"pattern": "needle"})

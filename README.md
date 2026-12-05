@@ -170,11 +170,8 @@ python3 -m unittest tests.selftest   # 98 tests, no network or API key —
 
 ## Roadmap
 
-- MCP client, sub-agents, streaming, real context compaction
 - Dataset mining from verified merged PRs → LoRA fine-tune of an
   open-weight coder base (the house model)
-- Gemini provider (native API)
-- A native VS Code extension (today the agent runs in its terminal)
 
 ## License
 

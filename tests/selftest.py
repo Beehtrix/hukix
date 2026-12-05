@@ -436,6 +436,80 @@ class TestV03Features(unittest.TestCase):
                 os.environ["HOME"] = old_home
         self.assertEqual(loaded, msgs)
 
+    def test_sessions_record_project_and_latest_is_scoped(self):
+        proj1 = Path(self.tmp) / "proj1"
+        proj2 = Path(self.tmp) / "proj2"
+        proj1.mkdir()
+        proj2.mkdir()
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            la.save_session("s1", [{"role": "user", "content": "one"}],
+                            root=proj1)
+            la.save_session("s2", [{"role": "user", "content": "two"}],
+                            root=proj2)
+            la.save_session("s3", [{"role": "user", "content": "three"}],
+                            root=proj1)
+            sessions = Path(self.tmp) / ".nexvora" / "sessions"
+            for name, stamp in (("s1", "2026-01-01T10:00:00"),
+                                ("s2", "2026-01-01T11:00:00"),
+                                ("s3", "2026-01-01T12:00:00")):
+                path = sessions / (name + ".json")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["saved_at"] = stamp
+                path.write_text(json.dumps(data), encoding="utf-8")
+            recorded = json.loads(
+                (sessions / "s1.json").read_text(encoding="utf-8"))
+            self.assertEqual(recorded["root"], str(proj1.resolve()))
+            self.assertEqual(
+                la.latest_session_for_root(proj1),
+                ("s3", [{"role": "user", "content": "three"}]))
+            self.assertEqual(
+                la.latest_session_for_root(proj2),
+                ("s2", [{"role": "user", "content": "two"}]))
+            self.assertIsNone(
+                la.latest_session_for_root(Path(self.tmp) / "elsewhere"))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+
+    def test_continue_flag_resumes_latest_and_starts_fresh(self):
+        class StubProvider:
+            name = "stub"
+            model = "stub-1"
+
+            def chat(self, system, messages):
+                return {"text": "", "tool_calls": []}
+
+        proj = Path(self.tmp) / "proj"
+        proj.mkdir()
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            with patch.object(la, "make_provider",
+                              return_value=StubProvider()), \
+                    patch("builtins.input", side_effect=EOFError), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = la.main(["--continue", "--cwd", str(proj)])
+            self.assertEqual(rc, 0)
+            self.assertIn("starting fresh", out.getvalue())
+            la.save_session("work", [{"role": "user", "content": "hi"}],
+                            root=proj)
+            with patch.object(la, "make_provider",
+                              return_value=StubProvider()), \
+                    patch("builtins.input", side_effect=EOFError), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = la.main(["--continue", "--cwd", str(proj)])
+            self.assertEqual(rc, 0)
+            self.assertIn("Resumed session 'work'", out.getvalue())
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+
 
 class _StubProvider:
     """Minimal provider stub for compaction tests."""

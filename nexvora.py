@@ -61,7 +61,7 @@ How you work:
 - Make the smallest change that fully solves the task. Match the project's existing style, naming and dependencies. Do not add new dependencies unless the task requires them.
 - After writing or editing code, verify your work: run the project's tests or the relevant command with run_shell when one exists.
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
-- SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
+- SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
 - Project skills (.nexvora/skills/) are listed in your instructions with one-line descriptions. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
 - Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `nexvora --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
@@ -195,6 +195,18 @@ TOOL_SPECS = [
             "properties": {"url": {"type": "string"}},
             "required": ["url"],
         },
+    },
+    {
+        "name": "site_check",
+        "description": ("Check the generated HTML pages in a project directory for SEO/quality defects: "
+                        "missing or duplicate <title>, missing meta description, anything other than "
+                        "exactly one <h1>, images without alt text, broken internal links, and oversized "
+                        "unminified assets. Run this after a web build the way loophalt_scan runs after "
+                        "code changes, fix what it finds, then re-check to prove it is gone."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory to check, relative to the project root (default: the root)"},
+        },
+        "required": [],
     },
     {
         "name": "todo_write",
@@ -1132,6 +1144,152 @@ def tool_site_info(ctx, url):
     return "\n".join(out)
 
 
+class _SitePageParser:
+    """Collect the per-page facts site_check needs from one HTML file."""
+
+    def __init__(self):
+        from html.parser import HTMLParser
+
+        class P(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.title = ""
+                self._in_title = False
+                self.h1_count = 0
+                self.links = []
+                self.imgs_no_alt = []
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag == "title":
+                    self._in_title = True
+                elif tag == "h1":
+                    self.h1_count += 1
+                elif tag == "a":
+                    href = attrs.get("href")
+                    if href:
+                        self.links.append(href)
+                elif tag == "img":
+                    if not (attrs.get("alt") or "").strip():
+                        self.imgs_no_alt.append(attrs.get("src") or "(no src)")
+
+            def handle_endtag(self, tag):
+                if tag == "title":
+                    self._in_title = False
+
+            def handle_data(self, data):
+                if self._in_title:
+                    self.title += data.strip()
+
+        self.parser = P()
+
+    def parse(self, html_text):
+        self.parser.feed(html_text)
+        return self.parser
+
+
+SITE_CHECK_ASSET_LIMIT = 100 * 1024  # bytes
+
+
+def check_site(root, path="."):
+    """Check generated HTML pages under path for SEO/quality defects.
+
+    Crawls the .html files on disk (no HTTP): title presence and
+    uniqueness, meta description presence, exactly one H1, alt text on
+    every image, and internal-link integrity; plus a performance smell
+    for oversized unminified .css/.js assets (over the size limit with
+    more than a handful of lines — a minified bundle is one long line).
+    The description check reuses _meta_map, the site_info machinery.
+
+    Returns a list of {"file", "check", "message"} findings, files
+    visited in sorted order for stable output.
+    """
+    from urllib.parse import urlparse
+
+    base = (Path(root) / path).resolve() if not os.path.isabs(path) \
+        else Path(path).resolve()
+    if not base.is_dir():
+        raise ToolError("site_check needs a directory: %s" % path)
+    pages = sorted(p for p in base.rglob("*.html")
+                   if not any(part in _SKIP_DIRS for part in p.parts))
+    findings = []
+    titles = {}
+    for page in pages:
+        rel = str(page.relative_to(base))
+        html_text = page.read_text(encoding="utf-8", errors="replace")
+        parsed = _SitePageParser().parse(html_text)
+        title = parsed.title.strip()
+        if not title:
+            findings.append({"file": rel, "check": "title",
+                             "message": "missing <title>"})
+        elif title in titles:
+            findings.append({"file": rel, "check": "title",
+                             "message": "duplicate <title> %r (also on %s)"
+                                        % (title, titles[title])})
+        else:
+            titles[title] = rel
+        if not _meta_map(html_text).get("description"):
+            findings.append({"file": rel, "check": "meta",
+                             "message": "missing meta description"})
+        if parsed.h1_count != 1:
+            findings.append({"file": rel, "check": "h1",
+                             "message": "%d <h1> tags (want exactly 1)"
+                                        % parsed.h1_count})
+        for src in parsed.imgs_no_alt:
+            findings.append({"file": rel, "check": "alt",
+                             "message": "<img> without alt text: %s" % src})
+        for href in parsed.links:
+            parsed_href = urlparse(href)
+            if parsed_href.scheme or parsed_href.netloc:
+                continue  # external link (or mailto:/tel:/javascript:)
+            href = parsed_href.path
+            if not href:
+                continue  # anchor-only link
+            target = (page.parent / href).resolve() \
+                if not href.startswith("/") \
+                else (base / href.lstrip("/")).resolve()
+            if not target.is_file():
+                findings.append({"file": rel, "check": "link",
+                                 "message": "broken internal link: %s" % href})
+    for asset in sorted(base.rglob("*")):
+        if asset.suffix not in (".css", ".js") or not asset.is_file():
+            continue
+        if any(part in _SKIP_DIRS for part in asset.parts):
+            continue
+        if asset.stat().st_size <= SITE_CHECK_ASSET_LIMIT:
+            continue
+        lines = asset.read_text(encoding="utf-8",
+                                errors="replace").count("\n")
+        if lines > 5:
+            findings.append({"file": str(asset.relative_to(base)),
+                             "check": "asset",
+                             "message": "oversized unminified asset (%d KB, "
+                                        "%d lines)"
+                                        % (asset.stat().st_size // 1024,
+                                           lines)})
+    return findings
+
+
+def tool_site_check(ctx, path="."):
+    """Check generated HTML pages under path for SEO/quality defects.
+
+    The post-build audit: title/meta/H1/alt/link integrity on every
+    page plus oversized unminified assets. Run it after a web build the
+    way loophalt_scan runs after code changes, fix what it finds, then
+    re-check to prove it is gone.
+    """
+    target = _resolve(ctx, path)
+    if not target.is_dir():
+        raise ToolError("site_check needs a directory: %s" % path)
+    findings = check_site(ctx.root, path)
+    if not findings:
+        return "Site check of %s: 0 findings. Clean." % path
+    lines = ["Site check of %s: %d finding(s)" % (path, len(findings))]
+    for f in findings:
+        lines.append("  %s: [%s] %s" % (f["file"], f["check"], f["message"]))
+    return "\n".join(lines)
+
+
 def tool_run_shell(ctx, command):
     allowed = any(command.strip().startswith(prefix) for prefix in ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
@@ -1600,6 +1758,7 @@ TOOL_FUNCS = {
     "read_url": tool_read_url,
     "web_search": tool_web_search,
     "site_info": tool_site_info,
+    "site_check": tool_site_check,
     "todo_write": tool_todo_write,
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,

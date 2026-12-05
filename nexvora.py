@@ -34,8 +34,10 @@ Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import codecs
 import json
 from datetime import datetime, timedelta
+import mimetypes
 import os
 import re
 import shutil
@@ -67,6 +69,8 @@ If a tool returns an error, read it and adapt — do not repeat the exact same f
 
 MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
 MAX_READ_LINES = 1500
+MAX_READ_FILE_BYTES = 1_048_576
+READ_FILE_CHUNK_SIZE = 8192
 
 
 class ToolError(Exception):
@@ -362,25 +366,158 @@ def _truncate(text, limit=MAX_TOOL_RESULT):
     return text[:limit] + "\n... [truncated %d chars]" % (len(text) - limit)
 
 
+def _inspect_read_file(p, size_limit=None):
+    size = 0
+    sample = bytearray()
+    has_nul = False
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    utf8_valid = True
+    try:
+        with p.open("rb") as f:
+            while True:
+                read_size = READ_FILE_CHUNK_SIZE
+                if size_limit is not None:
+                    read_size = min(read_size, size_limit + 1 - size)
+                chunk = f.read(read_size)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size_limit is not None and size > size_limit:
+                    raise ToolError(
+                        "file is too large to read at once (over the %d-byte limit). "
+                        "Request start_line/end_line for a range or use grep to inspect it."
+                        % size_limit
+                    )
+                has_nul = has_nul or b"\x00" in chunk
+                if len(sample) < 8192:
+                    sample.extend(chunk[:8192 - len(sample)])
+                if utf8_valid:
+                    try:
+                        decoder.decode(chunk)
+                    except UnicodeDecodeError:
+                        utf8_valid = False
+                        decoder = None
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (p, e))
+    if utf8_valid:
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            utf8_valid = False
+    controls = sum(
+        1 for byte in sample
+        if byte < 32 and byte not in (9, 10, 12, 13)
+    )
+    looks_binary = has_nul or controls >= max(2, len(sample) // 10)
+    return size, looks_binary, utf8_valid
+
+
+def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
+    start = max(1, start_line or 1)
+    last_line = start + MAX_READ_LINES - 1
+    if end_line:
+        last_line = min(last_line, end_line)
+    if last_line < start:
+        return _truncate(prefix + "(empty file)")
+
+    line_breaks = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    output = []
+    output_size = 0
+    total_size = 0
+    output_lines = 0
+    line_number = 1
+    line_started = False
+    previous_cr = False
+
+    def emit(text):
+        nonlocal output_size, total_size
+        total_size += len(text)
+        remaining = MAX_TOOL_RESULT - output_size
+        if remaining > 0:
+            part = text[:remaining]
+            output.append(part)
+            output_size += len(part)
+
+    emit(prefix)
+
+    def begin_line():
+        nonlocal output_lines, line_started
+        if not line_started:
+            if output_lines:
+                emit("\n")
+            emit("%d\t" % line_number)
+            output_lines += 1
+            line_started = True
+
+    try:
+        with p.open("r", encoding=encoding, errors="strict", newline="") as f:
+            while line_number <= last_line:
+                chunk = f.read(READ_FILE_CHUNK_SIZE)
+                if not chunk:
+                    break
+                index = 0
+                while index < len(chunk):
+                    if previous_cr:
+                        previous_cr = False
+                        if chunk[index] == "\n":
+                            index += 1
+                            continue
+                    char = chunk[index]
+                    if char in line_breaks:
+                        if start <= line_number <= last_line:
+                            begin_line()
+                        line_number += 1
+                        line_started = False
+                        previous_cr = char == "\r"
+                        index += 1
+                        if line_number > last_line:
+                            break
+                        continue
+                    end = index + 1
+                    while end < len(chunk) and chunk[end] not in line_breaks:
+                        end += 1
+                    if start <= line_number <= last_line:
+                        begin_line()
+                        emit(chunk[index:end])
+                    index = end
+    except (OSError, UnicodeError) as e:
+        raise ToolError("cannot read %s: %s" % (p, e))
+
+    if not output_lines:
+        emit("(empty file)")
+    if total_size > MAX_TOOL_RESULT:
+        output.append("\n... [truncated %d chars]" % (total_size - MAX_TOOL_RESULT))
+    return "".join(output)
+
+
 def tool_read_file(ctx, path, start_line=None, end_line=None):
     p = _resolve(ctx, path)
     if not p.is_file():
         raise ToolError("no such file: %s" % path)
+    ranged = start_line is not None or end_line is not None
     try:
-        raw = p.read_bytes()
+        size = p.stat().st_size
     except OSError as e:
         raise ToolError("cannot read %s: %s" % (path, e))
-    if b"\x00" in raw[:8192]:
-        return ("%s looks like a binary file (%d bytes) — not read as text. "
+    if not ranged and size > MAX_READ_FILE_BYTES:
+        raise ToolError(
+            "%s is too large to read at once (%d bytes; limit %d). "
+            "Request start_line/end_line for a range or use grep to inspect it."
+            % (path, size, MAX_READ_FILE_BYTES)
+        )
+    actual_size, is_binary, utf8_valid = _inspect_read_file(
+        p, None if ranged else MAX_READ_FILE_BYTES
+    )
+    if is_binary:
+        mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        return ("%s looks like a binary file (%s, %d bytes) — not read as text. "
                 "Use run_shell (e.g. `file`, `xxd | head`) if you really need to inspect it."
-                % (path, len(raw)))
-    lines = raw.decode("utf-8", errors="replace").splitlines()
-    start = max(1, start_line or 1)
-    end = min(len(lines), end_line or len(lines))
-    if end - start + 1 > MAX_READ_LINES:
-        end = start + MAX_READ_LINES - 1
-    out = "\n".join("%d\t%s" % (i, lines[i - 1]) for i in range(start, end + 1))
-    return _truncate(out) or "(empty file)"
+                % (path, mime_type, actual_size))
+    encoding = "utf-8" if utf8_valid else "latin-1"
+    prefix = ""
+    if not utf8_valid:
+        prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
+    return _read_file_lines(p, encoding, start_line, end_line, prefix)
 
 
 def tool_write_file(ctx, path, content):

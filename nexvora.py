@@ -35,6 +35,7 @@ Scanner: https://github.com/loophalt/loophalt
 
 import argparse
 import codecs
+import difflib
 import json
 from datetime import datetime, timedelta
 import mimetypes
@@ -528,6 +529,52 @@ def tool_write_file(ctx, path, content):
     return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
 
 
+def _match_line_numbers(text, needle):
+    """1-based line numbers where needle starts, in order."""
+    numbers = []
+    start = 0
+    while True:
+        idx = text.find(needle, start)
+        if idx == -1:
+            return numbers
+        numbers.append(text.count("\n", 0, idx) + 1)
+        start = idx + max(len(needle), 1)
+
+
+def _closest_region_hint(text, old_text):
+    """Bounded hint naming the file region closest to old_text.
+
+    Compares the first non-empty line of old_text against each file line
+    (quick_ratio prefilter, then a full ratio on the best candidates) and
+    shows a five-line window with line numbers. Output stays small: at
+    most five lines, each truncated.
+    """
+    lines = text.splitlines()
+    if not lines:
+        return "The file is empty."
+    targets = [line.strip() for line in old_text.splitlines() if line.strip()]
+    target = targets[0] if targets else old_text.strip()
+    if not target:
+        return "old_text is empty."
+    scored = []
+    for i, line in enumerate(lines):
+        matcher = difflib.SequenceMatcher(None, line.strip(), target)
+        scored.append((matcher.quick_ratio(), i))
+    scored.sort(reverse=True)
+    best_ratio, best_idx = -1.0, scored[0][1]
+    for _, i in scored[:5]:
+        ratio = difflib.SequenceMatcher(
+            None, lines[i].strip(), target).ratio()
+        if ratio > best_ratio:
+            best_ratio, best_idx = ratio, i
+    start = max(0, best_idx - 2)
+    end = min(len(lines), best_idx + 3)
+    shown = ["%d: %s" % (n + 1, lines[n].strip()[:160])
+             for n in range(start, end)]
+    return ("Closest matching region (line %d):\n%s"
+            % (best_idx + 1, "\n".join(shown)))
+
+
 def tool_edit_file(ctx, path, old_text, new_text):
     p = _resolve(ctx, path)
     if not p.is_file():
@@ -535,9 +582,16 @@ def tool_edit_file(ctx, path, old_text, new_text):
     text = p.read_text(encoding="utf-8", errors="replace")
     count = text.count(old_text)
     if count == 0:
-        raise ToolError("old_text not found in %s" % path)
+        raise ToolError("old_text not found in %s. %s"
+                        % (path, _closest_region_hint(text, old_text)))
     if count > 1:
-        raise ToolError("old_text appears %d times in %s — include more context to make it unique" % (count, path))
+        numbers = _match_line_numbers(text, old_text)
+        shown = ", ".join(str(n) for n in numbers[:20])
+        if len(numbers) > 20:
+            shown += ", ... (%d total)" % len(numbers)
+        raise ToolError(
+            "old_text appears %d times in %s (lines %s) — "
+            "include more context to make it unique" % (count, path, shown))
     ctx.checkpoint(p)
     p.write_text(text.replace(old_text, new_text), encoding="utf-8")
     return "edited %s" % path

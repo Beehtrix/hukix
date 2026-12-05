@@ -12,6 +12,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -3357,6 +3358,234 @@ class TestPriorReadEnforcement(unittest.TestCase):
                                     "require_prior_read: expected a boolean"):
             la.load_config(self.root)
 
+
+class TestStaleWriteProtection(unittest.TestCase):
+    """Issue #102: content-aware stale-write detection on top of #23."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ctx = self.make_context()
+        self.path = self.root / "f.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_context(self, **kwargs):
+        return la.Context(self.root, auto_yes=True,
+                          print_fn=lambda text: None, **kwargs)
+
+    def tool(self, name, ctx=None, **args):
+        args.setdefault("path", "f.txt")
+        return la.run_tool(ctx or self.ctx, name, args)
+
+    def write(self, content="agent", ctx=None, **args):
+        return self.tool("write_file", ctx, content=content, **args)
+
+    def edit(self, old, new, ctx=None, **args):
+        return self.tool("edit_file", ctx, old_text=old, new_text=new, **args)
+
+    def seed(self, data=b"base"):
+        self.path.write_bytes(data)
+        self.tool("read_file")
+
+    def change_keeping_mtime(self, data):
+        before = self.path.stat()
+        self.path.write_bytes(data)
+        os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = self.path.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_size),
+                         (before.st_mtime_ns, before.st_size))
+
+    def assert_refused(self, result, reason, expected=None):
+        """Refused for ``reason``; file and checkpoint state untouched."""
+        self.assertTrue(result.startswith("error: refusing"), result)
+        self.assertIn(reason, result)
+        if expected is None:
+            self.assertFalse(self.path.exists())
+        else:
+            self.assertEqual(self.path.read_bytes(), expected)
+
+    def test_same_size_change_with_restored_mtime_is_refused(self):
+        self.seed()
+        self.change_keeping_mtime(b"user")
+        count, seq = len(self.ctx.checkpoints), self.ctx._file_checkpoint_seq
+        self.assert_refused(self.write(), "changed on disk", b"user")
+        self.assert_refused(self.edit("user", "x"), "changed on disk", b"user")
+        # staleness is reported even when old_text no longer matches
+        self.assert_refused(self.edit("base", "x"), "changed on disk", b"user")
+        self.assertEqual((len(self.ctx.checkpoints),
+                          self.ctx._file_checkpoint_seq), (count, seq))
+
+        self.tool("read_file")
+        self.assertTrue(self.write("first").startswith("wrote "))
+        self.assertTrue(self.write("second").startswith("wrote "))
+        self.assertEqual(self.edit("second", "third"), "edited f.txt")
+        self.assertEqual(self.edit("third", "fourth"), "edited f.txt")
+        self.assertEqual(self.path.read_bytes(), b"fourth")
+
+    def test_replacement_with_identical_content_is_refused(self):
+        self.seed()
+        before = self.path.stat()
+        other = self.root / "other.txt"
+        other.write_bytes(b"base")
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(other, self.path)
+        self.assert_refused(self.write(), "changed on disk", b"base")
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_deletion_is_refused_until_acknowledged_or_forced(self):
+        self.seed()
+        self.path.unlink()
+        self.assert_refused(self.write(), "deleted or replaced")
+        self.assert_refused(self.edit("base", "x"), "deleted or replaced")
+        self.assertEqual(self.ctx.checkpoints, [])
+        self.assertIn("no such file", self.tool("read_file"))
+        self.assertTrue(self.write("recreated").startswith("wrote "))
+
+        self.path.unlink()
+        self.assertTrue(self.write("forced", force=True).startswith("wrote "))
+        self.assertEqual(self.path.read_bytes(), b"forced")
+
+    def test_replacement_by_directory_keeps_refusing(self):
+        self.seed()
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIn("no such file", self.tool("read_file"))
+        self.assertIn("deleted or replaced", self.write())
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_force_overrides_staleness_but_not_prior_read(self):
+        self.seed()
+        self.path.write_bytes(b"external")
+        self.assertEqual(self.edit("external", "edited", force=True),
+                         "edited f.txt")
+        self.path.write_bytes(b"external again")
+        self.assertTrue(self.write("forced", force=True).startswith("wrote "))
+        self.assertEqual(self.path.read_bytes(), b"forced")
+
+        unread = self.make_context()
+        self.assert_refused(self.write(ctx=unread, force=True),
+                            "has not been read", b"forced")
+        self.assert_refused(self.edit("forced", "x", ctx=unread, force=True),
+                            "has not been read", b"forced")
+        self.assertEqual(unread.checkpoints, [])
+
+        specs = {spec["name"]: spec for spec in la.TOOL_SPECS}
+        for name in ("write_file", "edit_file"):
+            self.assertEqual(specs[name]["properties"]["force"]["type"],
+                             "boolean")
+            self.assertNotIn("force", specs[name]["required"])
+
+    def test_non_boolean_force_does_not_override(self):
+        self.seed()
+        self.path.write_bytes(b"user")
+        self.assert_refused(self.write(force="false"), "changed on disk",
+                            b"user")
+
+    def test_opt_out_disables_stale_checks(self):
+        ctx = self.make_context(require_prior_read=False)
+        self.path.write_bytes(b"base")
+        self.tool("read_file", ctx)
+        self.path.write_bytes(b"user")
+        self.assertTrue(self.write(ctx=ctx).startswith("wrote "))
+        self.path.unlink()
+        self.assertTrue(self.write(ctx=ctx).startswith("wrote "))
+
+    def test_path_aliases_share_one_version(self):
+        (self.root / "nested").mkdir()
+        self.path.write_bytes(b"base")
+        self.tool("read_file", path="nested/../f.txt")
+        self.change_keeping_mtime(b"user")
+        for alias in ("f.txt", "./f.txt", str(self.path)):
+            self.assert_refused(self.write(path=alias), "changed on disk",
+                                b"user")
+        self.assertEqual(len(self.ctx.read_registry), 1)
+
+    def test_contexts_are_isolated(self):
+        self.seed()
+        other = self.make_context()
+        self.tool("read_file", other)
+        self.assertTrue(self.write("theirs", ctx=other).startswith("wrote "))
+        self.assert_refused(self.write(), "changed on disk", b"theirs")
+
+    def test_ranged_read_of_oversized_file_tracks_whole_content(self):
+        data = b"first\n" + b"x" * 100000 + b"\nlast\n"
+        self.path.write_bytes(data)
+        with patch.object(la, "MAX_READ_FILE_BYTES", 16):
+            self.assertIn("too large", self.tool("read_file"))
+            self.assertEqual(self.ctx.read_registry, {})
+            out = self.tool("read_file", start_line=1, end_line=1)
+        self.assertEqual(out, "1\tfirst")
+        stamp = self.ctx.read_registry[self.ctx._registry_key(self.path)]
+        self.assertEqual(stamp[-1], hashlib.sha256(data).hexdigest())
+        self.change_keeping_mtime(data.replace(b"last", b"LAST"))
+        self.assert_refused(self.edit("first", "x"), "changed on disk",
+                            self.path.read_bytes())
+
+    def test_change_during_read_is_not_recorded_as_seen(self):
+        self.path.write_bytes(b"base")
+        real_read = la._read_file_lines
+
+        def read_then_change(*args, **kwargs):
+            result = real_read(*args, **kwargs)
+            self.change_keeping_mtime(b"user")
+            return result
+
+        with patch.object(la, "_read_file_lines", read_then_change):
+            self.assertEqual(self.tool("read_file"), "1\tbase")
+        self.assert_refused(self.write(), "changed on disk", b"user")
+
+    def test_binary_content_does_not_refresh_tracking(self):
+        self.seed()
+        self.path.write_bytes(b"\x00\x01\x02\x03")
+        self.assertIn("binary file", self.tool("read_file"))
+        self.assert_refused(self.write(), "changed on disk",
+                            b"\x00\x01\x02\x03")
+
+    def test_latin1_and_crlf_edits_keep_tracking_current(self):
+        self.seed(b"caf\xe9\r\none\r\n")
+        self.assertIn("edited f.txt", self.edit("one", "two"))
+        self.assertIn("edited f.txt", self.edit("two", "three"))
+        self.assertEqual(self.path.read_bytes(), b"caf\xe9\r\nthree\r\n")
+        # multi-line writes stay current on every platform's line endings
+        self.assertTrue(self.write("a\nb\n").startswith("wrote "))
+        self.assertTrue(self.write("c\nd\n").startswith("wrote "))
+
+    def test_undo_and_rewind_require_a_fresh_read(self):
+        self.seed(b"\xffbase")
+        checkpoint = self.ctx.snapshot_conversation([], "change")
+        self.write("one")
+        self.write("two")
+        self.ctx.undo_last()
+        self.assertEqual(self.path.read_bytes(), b"one")
+        self.assert_refused(self.write(), "has not been read", b"one")
+
+        self.ctx.rewind_to(checkpoint["id"], [])
+        self.assertEqual(self.path.read_bytes(), b"\xffbase")
+        self.assert_refused(self.write(), "has not been read", b"\xffbase")
+        self.tool("read_file")
+        self.assertTrue(self.write().startswith("wrote "))
+
+    def test_move_onto_previously_read_path_requires_a_new_read(self):
+        self.seed()
+        self.path.unlink()
+        (self.root / "g.txt").write_bytes(b"unread")
+        la.run_tool(self.ctx, "move_file", {"src": "g.txt", "dst": "f.txt"})
+        self.assert_refused(self.write(force=True), "has not been read",
+                            b"unread")
+
+    def test_agent_delete_and_move_do_not_leave_stale_entries(self):
+        self.seed()
+        self.tool("delete_file")
+        self.assertTrue(self.write("again").startswith("wrote "))
+
+        la.run_tool(self.ctx, "move_file", {"src": "f.txt", "dst": "g.txt"})
+        self.assertTrue(self.write("new").startswith("wrote "))
+
+        self.write("x", path="pkg/a.txt")
+        la.run_tool(self.ctx, "move_file", {"src": "pkg", "dst": "pkg2"})
+        self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
 
 
 if __name__ == "__main__":

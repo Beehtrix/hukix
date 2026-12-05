@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Stale-write protection (fixes #102). The prior-read registry now
+  stores a SHA-256 of the content read (hashed in bounded chunks) and
+  the file's device/inode next to mtime and size, so `edit_file` and
+  `write_file` also refuse same-size changes with a preserved mtime and
+  swapped-in replacements, and `write_file` no longer silently recreates
+  a file deleted since it was read. Both tools accept `force=true` to
+  override a changed (or, for `write_file`, deleted) file; it does not
+  waive the prior-read rule, and `"require_prior_read": false` still
+  disables all of these checks. This is a check-then-write guard, not a
+  lock: a change landing between the check and the write is still
+  overwritten. 16 new selftests (250 total).
 - `site_info` finally has selftest coverage (fixes #174). 7 new
   tests drive the real tool against stubbed homepage / sitemap.xml /
   robots.txt responses (no real HTTP): title, meta description,

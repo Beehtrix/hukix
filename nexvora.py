@@ -42,6 +42,8 @@ import base64
 import codecs
 import copy
 import difflib
+import hashlib
+import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -54,6 +56,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -211,10 +214,11 @@ TOOL_SPECS = [
     },
     {
         "name": "write_file",
-        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not.",
+        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "content": {"type": "string", "description": "Full file content"},
+            "force": {"type": "boolean", "description": "Overwrite even if the file changed or was deleted since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "content"],
     },
@@ -225,6 +229,7 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Path relative to the project root"},
             "old_text": {"type": "string", "description": "Exact text to replace"},
             "new_text": {"type": "string", "description": "Replacement text"},
+            "force": {"type": "boolean", "description": "Edit even if the file changed since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "old_text", "new_text"],
     },
@@ -531,11 +536,10 @@ class Context:
         # Prior-read enforcement (issue #23): edit_file / overwriting
         # write_file refuse files the agent has not read since they last
         # changed on disk. read_registry maps resolved path -> the
-        # (mtime_ns, size) stamp seen when the file was read (or written
-        # by the agent itself, which knows the content it wrote). A
-        # later change that bypasses read tracking — a shell command,
-        # another editor — moves the stamp, so the next edit is refused
-        # until the file is re-read, as far as mtime/size can detect it.
+        # (mtime_ns, size, device, inode, SHA-256) stamp of the content
+        # that was read (or written by the agent itself, which knows what
+        # it wrote). The hash catches edits that keep size and mtime; the
+        # device/inode pair catches a file swapped for another one.
         # Disable with "require_prior_read": false in .nexvora.json.
         self.require_prior_read = require_prior_read
         self.read_registry = {}
@@ -547,34 +551,78 @@ class Context:
         self._bg_task_seq = 0
 
     @staticmethod
-    def _file_stamp(path):
+    def _registry_key(path):
+        return os.path.normcase(str(Path(path).resolve()))
+
+    @staticmethod
+    def _file_stamp(path, digest=None):
+        """Version stamp of a regular file, or None if there is none.
+
+        Pass ``digest`` (a SHA-256 hex digest) when the content is already
+        known; otherwise the file is hashed in bounded chunks.
+        """
         try:
             st = Path(path).stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if digest is None:
+                hasher = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(READ_FILE_CHUNK_SIZE), b""):
+                        hasher.update(chunk)
+                digest = hasher.hexdigest()
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, digest)
 
-    def note_read(self, path):
-        """Record that the agent has seen this file's current content."""
-        stamp = self._file_stamp(path)
+    def note_read(self, path, stamp=None):
+        """Record the version of this file that the agent has seen."""
+        if stamp is None:
+            stamp = self._file_stamp(path)
         if stamp is not None:
-            self.read_registry[str(Path(path).resolve())] = stamp
+            self.read_registry[self._registry_key(path)] = stamp
 
-    def check_prior_read(self, path, display_path):
-        """Refuse to modify a file not read since it last changed."""
+    def forget_read(self, path):
+        """Drop tracking for a path and anything beneath it."""
+        key = self._registry_key(path)
+        prefix = os.path.join(key, "")
+        for seen in list(self.read_registry):
+            if seen == key or seen.startswith(prefix):
+                del self.read_registry[seen]
+
+    def check_prior_read(self, path, display_path, force=False):
+        """Refuse to modify a file not read since it last changed.
+
+        ``force`` overrides a changed or deleted file, never the
+        requirement to have read an existing file at all. This is a
+        check-then-write guard, not a lock: a change made by another
+        process between this check and the write is still overwritten.
+        """
         if not self.require_prior_read:
             return
-        seen = self.read_registry.get(str(Path(path).resolve()))
+        seen = self.read_registry.get(self._registry_key(path))
+        exists = Path(path).is_file()
         if seen is None:
+            if not exists:
+                return  # creating a new file
             raise ToolError(
                 "refusing to edit %s: it has not been read in this "
                 "session. Read it first (read_file) so the edit is based "
                 "on its actual content, then retry." % display_path)
+        if force is True:
+            return
+        if not exists:
+            raise ToolError(
+                "refusing to write %s: it was deleted or replaced since it "
+                "was last read. Run read_file on it to acknowledge the "
+                "change, then retry, or use write_file with force=true."
+                % display_path)
         if seen != self._file_stamp(path):
             raise ToolError(
                 "refusing to edit %s: it changed on disk since it was "
                 "last read (possibly via run_shell or another editor). "
-                "Re-read it (read_file), then retry." % display_path)
+                "Re-read it (read_file), then retry, or pass force=true "
+                "to override." % display_path)
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo).
@@ -652,7 +700,7 @@ class Context:
         p = Path(path)
         # Undo changes content outside read tracking: force a re-read
         # before the next edit of this file.
-        self.read_registry.pop(str(p.resolve()), None)
+        self.forget_read(p)
         if old is None:
             try:
                 p.unlink()
@@ -734,13 +782,30 @@ def _inspect_read_file(p, size_limit=None):
     return size, looks_binary, utf8_valid
 
 
-def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
+class _HashingReader(io.RawIOBase):
+    """Raw binary reader that hashes every byte passing through it."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.sha256 = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = self._raw.readinto(buffer)
+        if count:
+            self.sha256.update(memoryview(buffer)[:count])
+        return count
+
+
+def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
+    """Format a line range. If ``hasher`` (a list) is given, append the
+    SHA-256 of the whole file as seen by this same read."""
     start = max(1, start_line or 1)
     last_line = start + MAX_READ_LINES - 1
     if end_line:
         last_line = min(last_line, end_line)
-    if last_line < start:
-        return _truncate(prefix + "(empty file)")
 
     line_breaks = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
     output = []
@@ -772,8 +837,11 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
             line_started = True
 
     try:
-        with p.open("r", encoding=encoding, errors="strict", newline="") as f:
-            while line_number <= last_line:
+        with p.open("rb", buffering=0) as raw:
+            reader = _HashingReader(raw)
+            f = io.TextIOWrapper(io.BufferedReader(reader), encoding=encoding,
+                                 errors="strict", newline="")
+            while last_line >= start and line_number <= last_line:
                 chunk = f.read(READ_FILE_CHUNK_SIZE)
                 if not chunk:
                     break
@@ -802,6 +870,11 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
                         begin_line()
                         emit(chunk[index:end])
                     index = end
+            if hasher is not None:
+                # Hash the rest of the file in bounded chunks (undecoded).
+                while reader.read(READ_FILE_CHUNK_SIZE):
+                    pass
+                hasher.append(reader.sha256.hexdigest())
     except (OSError, UnicodeError) as e:
         raise ToolError("cannot read %s: %s" % (p, e))
 
@@ -815,6 +888,8 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
 def tool_read_file(ctx, path, start_line=None, end_line=None):
     p = _resolve(ctx, path)
     if not p.is_file():
+        if not p.exists():
+            ctx.forget_read(p)  # the agent has now seen that it is gone
         raise ToolError("no such file: %s" % path)
     ranged = start_line is not None or end_line is not None
     try:
@@ -839,10 +914,18 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     prefix = ""
     if not utf8_valid:
         prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
-    result = _read_file_lines(p, encoding, start_line, end_line, prefix)
+    # Stat before reading, so a change made during the read shows up as
+    # stale later; the digest comes from the bytes actually read.
+    try:
+        before = p.stat()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    digest = []
+    result = _read_file_lines(p, encoding, start_line, end_line, prefix, digest)
     # A ranged read still counts: it is the only way to inspect a file
     # over the size limit, and edit_file verifies old_text exactly.
-    ctx.note_read(p)
+    ctx.note_read(p, (before.st_mtime_ns, before.st_size, before.st_dev,
+                      before.st_ino, digest[0]))
     return result
 
 
@@ -883,16 +966,19 @@ def tool_read_many_files(ctx, files):
     return _truncate("\n\n".join(sections))
 
 
-def tool_write_file(ctx, path, content):
+def tool_write_file(ctx, path, content, force=False):
     p = _resolve(ctx, path)
-    if p.is_file():
-        # Overwriting an existing file is an edit: it needs a prior
-        # read. Creating a brand-new file is unaffected.
-        ctx.check_prior_read(p, path)
+    # Overwriting an existing file is an edit: it needs a prior read, and
+    # a file deleted since it was read is not silently recreated. Creating
+    # a brand-new file is unaffected.
+    ctx.check_prior_read(p, path, force)
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
-    ctx.note_read(p)  # the agent knows the content it just wrote
+    # Record what was written (write_text translates "\n" to os.linesep),
+    # not whatever may be on disk by now.
+    written = content.replace("\n", os.linesep).encode("utf-8")
+    ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(written).hexdigest()))
     return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
 
 
@@ -942,12 +1028,17 @@ def _closest_region_hint(text, old_text):
             % (best_idx + 1, "\n".join(shown)))
 
 
-def tool_edit_file(ctx, path, old_text, new_text):
+def tool_edit_file(ctx, path, old_text, new_text, force=False):
     p = _resolve(ctx, path)
     if not p.is_file():
+        if ctx.require_prior_read and ctx._registry_key(p) in ctx.read_registry:
+            raise ToolError(
+                "refusing to edit %s: it was deleted or replaced since it "
+                "was last read." % path)
         raise ToolError("no such file: %s" % path)
-    ctx.check_prior_read(p, path)
+    # Load first, check second: a change landing in between is then caught.
     raw = p.read_bytes()
+    ctx.check_prior_read(p, path, force)
     try:
         text = raw.decode("utf-8")
         encoding = "utf-8"
@@ -972,12 +1063,14 @@ def tool_edit_file(ctx, path, old_text, new_text):
             "include more context to make it unique" % (count, path, shown))
     ctx.checkpoint(p)
     try:
-        p.write_bytes(text.replace(old_text, new_text).encode(encoding))
+        data = text.replace(old_text, new_text).encode(encoding)
+        p.write_bytes(data)
     except UnicodeEncodeError:
         raise ToolError(
             "new_text contains characters that cannot be stored in %s, "
             "which is not UTF-8 (decoded as ISO-8859-1)" % path)
-    ctx.note_read(p)  # the agent knows the content it just produced
+    # the agent knows the content it just produced
+    ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(data).hexdigest()))
     if encoding == "latin-1":
         return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     return "edited %s" % path
@@ -997,6 +1090,7 @@ def tool_delete_file(ctx, path):
         p.unlink()
     except OSError as e:
         raise ToolError("cannot delete %s: %s" % (path, e))
+    ctx.forget_read(p)
     return "deleted %s (undo restores it)" % path
 
 
@@ -1021,6 +1115,9 @@ def tool_move_file(ctx, src, dst):
     except OSError as e:
         ctx.checkpoints.pop()
         raise ToolError("cannot move %s to %s: %s" % (src, dst, e))
+    # Neither path holds content the agent has read under that name now.
+    ctx.forget_read(src_p)
+    ctx.forget_read(dst_p)
     return "moved %s to %s (undo moves it back)" % (src, dst)
 
 

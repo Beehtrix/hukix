@@ -145,7 +145,11 @@ nothing — an automation is never fabricated.
 
 Sessions auto-save (`last`) and can be named; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
-model, shell allowlist prefixes and after-write hooks. Long sessions
+model, shell allowlist prefixes and after-write hooks. It also declares
+MCP servers (`mcp_servers`: command, env, and an optional per-call
+`timeout` in seconds, default 60); a crashed server is restarted once
+automatically, and a server that crashes again is marked down and its
+tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
 429/5xx.

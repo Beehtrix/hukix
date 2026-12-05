@@ -934,6 +934,105 @@ class TestMcp(unittest.TestCase):
             print_fn=self.out.append)
         self.assertEqual(servers, [])
 
+    def test_close_terminates_stub_server(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        srv = self.servers[0]
+        self.assertEqual(srv.close(), "terminated")
+        self.assertIsNotNone(srv.proc.poll())
+        self.assertEqual(srv.close(), "already exited")  # second close is a no-op
+
+    def test_close_kills_server_ignoring_sigterm(self):
+        stubborn = ("import signal, time\n"
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    "while True:\n"
+                    "    time.sleep(0.1)\n")
+        srv = la.McpServer("stubborn", [sys.executable, "-c", stubborn])
+        try:
+            self.assertIn(srv.close(), ("terminated", "killed"))
+            self.assertIsNotNone(srv.proc.poll())
+        finally:
+            try:
+                srv.proc.kill()
+            except Exception:
+                pass
+
+    def test_servers_start_in_own_process_group(self):
+        if not hasattr(os, "getpgid"):
+            self.skipTest("no process groups on this platform")
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        srv = self.servers[0]
+        self.assertEqual(os.getpgid(srv.proc.pid), srv.proc.pid)
+
+    def test_failed_connect_closes_process(self):
+        closed = []
+        orig_close = la.McpServer.close
+
+        def spy(self):
+            closed.append(self.name)
+            return orig_close(self)
+
+        with patch.object(la.McpServer, "close", spy):
+            servers = la.connect_mcp_servers(
+                {"mcp_servers": {"gone": {"command": [sys.executable, "-c",
+                                                       "import sys; sys.exit(0)"]}}},
+                print_fn=self.out.append)
+        self.assertEqual(servers, [])
+        self.assertEqual(closed, ["gone"])
+
+    def test_shutdown_reports_outcomes(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        outcomes = la.shutdown_mcp_servers(self.servers,
+                                           print_fn=self.out.append)
+        self.assertEqual(outcomes, [("fake", "terminated")])
+        self.assertTrue(any("shutdown terminated" in line for line in self.out))
+        self.assertIsNotNone(self.servers[0].proc.poll())
+
+    def test_no_orphan_after_subprocess_exit(self):
+        """A stub MCP server must not survive its parent (normal or error exit)."""
+        import time
+        root = str(Path(__file__).resolve().parent.parent)
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_mcp_server.py")
+        for mode, want_code in (("sys.exit(0)", 0),
+                                ("raise RuntimeError('boom')", 1)):
+            driver = (
+                "import sys, atexit\n"
+                "sys.path.insert(0, %r)\n"
+                "import nexvora as la\n"
+                "srv = la.McpServer('stub', [sys.executable, %r])\n"
+                "srv.connect()\n"
+                "print('PID', srv.proc.pid, flush=True)\n"
+                "atexit.register(la.shutdown_mcp_servers, [srv])\n"
+                "%s\n"
+            ) % (root, fake, mode)
+            proc = subprocess.Popen([sys.executable, "-c", driver],
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            pid = None
+            first = proc.stdout.readline()
+            if first.startswith("PID "):
+                pid = int(first.split()[1])
+            _, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, want_code,
+                             "driver %r exited %s, stderr: %s"
+                             % (mode, proc.returncode, err[-500:]))
+            self.assertIsNotNone(pid, "driver did not report a server PID")
+            if os.name != "posix":
+                continue
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("MCP server process %d survived its parent" % pid)
+
     def test_spec_schema_normalises_both_shapes(self):
         flat = {"properties": {"a": {}}, "required": ["a"]}
         nested = {"input_schema": {"properties": {"b": {}}, "required": []}}

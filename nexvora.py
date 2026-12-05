@@ -36,9 +36,11 @@ Scanner: https://github.com/loophalt/loophalt
 import argparse
 import codecs
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import mimetypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -71,6 +73,7 @@ MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
 MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
 READ_FILE_CHUNK_SIZE = 8192
+RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 
 
 class ToolError(Exception):
@@ -1729,11 +1732,63 @@ _PROVIDER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "Chrome/131.0.0.0 Safari/537.36")
 
 
+def _parse_retry_after(value, now=None):
+    """Retry-After header value -> seconds to wait, or None if unusable.
+
+    Accepts the delay-seconds form ("120") and the HTTP-date form.
+    Negative results clamp to 0.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return max(0.0, (when - now).total_seconds())
+
+
+def _retry_delay(attempt, retry_after=None, rand=None):
+    """Seconds to wait before retry `attempt` (0-based).
+
+    Exponential backoff (1s, 2s, 4s, ...) is raised to at least the
+    server's Retry-After when one was sent, capped at RETRY_MAX_DELAY,
+    with up to +25% random jitter so parallel retries do not synchronise.
+    Jitter only ever lengthens the wait, so a Retry-After minimum holds.
+    """
+    rand = rand or random.random
+    target = float(2 ** attempt)
+    if retry_after is not None:
+        target = max(target, float(retry_after))
+    target = min(target, RETRY_MAX_DELAY)
+    return min(RETRY_MAX_DELAY, target * (1.0 + 0.25 * rand()))
+
+
+def _retry_log(message):
+    """Retry diagnostics go to stderr only when NEXVORA_DEBUG is set."""
+    if os.environ.get("NEXVORA_DEBUG"):
+        print(message, file=sys.stderr)
+
+
 def _http_json(url, payload, headers, timeout=300, retries=3):
     """POST JSON with retry on transient failures (429 / 5xx / network).
 
-    Backoff: 1s, 2s, 4s between attempts. A 4xx other than 429 is a real
-    error (bad key, bad request) and is raised immediately.
+    Backoff: 1s, 2s, 4s between attempts, raised to the server's
+    Retry-After when present, capped at RETRY_MAX_DELAY, plus jitter.
+    Set NEXVORA_DEBUG to see each retry and its wait reason on stderr.
+    A 4xx other than 429 is a real error (bad key, bad request) and is
+    raised immediately.
     """
     last_err = None
     for attempt in range(retries + 1):
@@ -1741,6 +1796,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
             url, data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json",
                      "User-Agent": _PROVIDER_UA, **headers}, method="POST")
+        retry_after = None
+        reason = "network error"
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
@@ -1749,10 +1806,18 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
             if e.code != 429 and e.code < 500:
                 raise ToolError("provider HTTP %d: %s" % (e.code, body))
             last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
+            header = e.headers.get("Retry-After") if e.headers else None
+            retry_after = _parse_retry_after(header)
+            reason = "HTTP %d" % e.code
+            if retry_after is not None:
+                reason += ", Retry-After honoured"
         except urllib.error.URLError as e:
             last_err = ToolError("provider unreachable: %s" % e.reason)
         if attempt < retries:
-            time.sleep(2 ** attempt)
+            delay = _retry_delay(attempt, retry_after)
+            _retry_log("retry %d/%d after %.2fs (%s)"
+                       % (attempt + 1, retries, delay, reason))
+            time.sleep(delay)
     raise last_err
 
 

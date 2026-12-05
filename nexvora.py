@@ -116,6 +116,23 @@ TOOL_SPECS = [
         "required": ["path", "old_text", "new_text"],
     },
     {
+        "name": "delete_file",
+        "description": "Delete a file inside the project root. The file's content is snapshotted first, so /undo restores it. Directories are refused.",
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "move_file",
+        "description": "Move or rename a file or directory inside the project root. The move is recorded, so a single /undo moves it back. The destination must not already exist.",
+        "properties": {
+            "src": {"type": "string", "description": "Current path relative to the project root"},
+            "dst": {"type": "string", "description": "New path relative to the project root"},
+        },
+        "required": ["src", "dst"],
+    },
+    {
         "name": "list_files",
         "description": "List the files in a project directory (recursive, skipping .git, node_modules, __pycache__ and other noise). Defaults to the project root.",
         "properties": {
@@ -337,19 +354,29 @@ class Context:
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
         self.hooks = dict(hooks or {})
-        self.checkpoints = []  # [(path, old_content_or_None)] — /undo stack
+        self.checkpoints = []  # [(path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
         self.todos = []
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
 
     def checkpoint(self, path):
-        """Snapshot a file's current state before it is changed (for /undo)."""
+        """Snapshot a file's current state before it is changed (for /undo).
+
+        Snapshots are raw bytes, so undo restores the file exactly — text
+        and binary alike.
+        """
         p = Path(path)
         try:
-            old = p.read_text(encoding="utf-8") if p.is_file() else None
+            old = p.read_bytes() if p.is_file() else None
         except OSError:
             old = None
         self.checkpoints.append((str(p), old))
+        if len(self.checkpoints) > 100:
+            self.checkpoints = self.checkpoints[-100:]
+
+    def record_move(self, src, dst):
+        """Record a move so one /undo moves the file back (fixes #27)."""
+        self.checkpoints.append((str(dst), ("__moved_from__", str(src))))
         if len(self.checkpoints) > 100:
             self.checkpoints = self.checkpoints[-100:]
 
@@ -364,8 +391,19 @@ class Context:
             except OSError:
                 pass
             return "undid creation of %s (file removed)" % path
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            src = Path(old[1])
+            src.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(p), str(src))
+            except OSError as e:
+                return "could not undo move of %s: %s" % (path, e)
+            return "moved %s back to %s" % (path, old[1])
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(old, encoding="utf-8")
+        if isinstance(old, bytes):
+            p.write_bytes(old)
+        else:
+            p.write_text(old, encoding="utf-8")
         return "restored %s to its previous content" % path
 
 
@@ -610,6 +648,47 @@ def tool_edit_file(ctx, path, old_text, new_text):
     ctx.checkpoint(p)
     p.write_text(text.replace(old_text, new_text), encoding="utf-8")
     return "edited %s" % path
+
+
+def tool_delete_file(ctx, path):
+    """Delete a file inside the project root, snapshotted first so /undo restores it."""
+    p = _resolve(ctx, path)
+    if p == ctx.root:
+        raise ToolError("refusing to delete the project root")
+    if p.is_dir():
+        raise ToolError("delete_file only removes files, not directories: %s" % path)
+    if not p.is_file():
+        raise ToolError("no such file: %s" % path)
+    ctx.checkpoint(p)
+    try:
+        p.unlink()
+    except OSError as e:
+        raise ToolError("cannot delete %s: %s" % (path, e))
+    return "deleted %s (undo restores it)" % path
+
+
+def tool_move_file(ctx, src, dst):
+    """Move or rename a file or directory inside the project root; /undo moves it back."""
+    src_p = _resolve(ctx, src)
+    dst_p = _resolve(ctx, dst)
+    if src_p == ctx.root:
+        raise ToolError("refusing to move the project root")
+    if src_p == dst_p:
+        raise ToolError("source and destination are the same: %s" % src)
+    if not src_p.exists():
+        raise ToolError("no such file or directory: %s" % src)
+    if dst_p.exists():
+        raise ToolError("destination already exists: %s" % dst)
+    if src_p.is_dir() and src_p in dst_p.parents:
+        raise ToolError("cannot move a directory into itself: %s" % dst)
+    ctx.record_move(src_p, dst_p)
+    try:
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src_p), str(dst_p))
+    except OSError as e:
+        ctx.checkpoints.pop()
+        raise ToolError("cannot move %s to %s: %s" % (src, dst, e))
+    return "moved %s to %s (undo moves it back)" % (src, dst)
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
@@ -1751,6 +1830,8 @@ TOOL_FUNCS = {
     "read_file": tool_read_file,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
+    "delete_file": tool_delete_file,
+    "move_file": tool_move_file,
     "list_files": tool_list_files,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
@@ -1770,8 +1851,9 @@ TOOL_FUNCS = {
     "remove_automation": tool_remove_automation,
 }
 
-WRITE_TOOLS = {"write_file", "edit_file", "run_shell", "scaffold_project",
-               "make_audio", "make_video", "make_automation", "remove_automation"}
+WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "run_shell",
+               "scaffold_project", "make_audio", "make_video", "make_automation",
+               "remove_automation"}
 
 
 def _run_hook(ctx, hook_name):

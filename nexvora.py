@@ -44,6 +44,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1916,9 +1917,12 @@ class McpServer:
         self._id = 0
         full_env = dict(os.environ)
         full_env.update(env or {})
+        # Own process group: shutdown can signal the server and any
+        # children it spawned, without touching the agent itself.
         self.proc = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=full_env)
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=full_env,
+            start_new_session=True)
         self.tools = []
 
     def _send(self, payload):
@@ -1969,10 +1973,54 @@ class McpServer:
         return _truncate(text)
 
     def close(self):
-        try:
+        """Terminate the server process, escalating SIGTERM -> SIGKILL.
+
+        Returns a short outcome string ("terminated", "killed",
+        "already exited", or "failed: ...") so the shutdown can be
+        logged. Safe to call twice; a server that already exited is a
+        no-op.
+        """
+        proc = self.proc
+        if proc is None:
+            return "already exited"
+        if proc.poll() is None:
+            self._signal_group(signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+                self._close_pipes()
+                return "terminated"
+            except subprocess.TimeoutExpired:
+                pass
+            self._signal_group(signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+                self._close_pipes()
+                return "killed"
+            except subprocess.TimeoutExpired:
+                return "failed: server did not exit after SIGKILL"
+        self._close_pipes()
+        return "already exited"
+
+    def _signal_group(self, sig):
+        """Send a signal to the server's process group, or just the process."""
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(os.getpgid(self.proc.pid), sig)
+                return
+            except OSError:
+                pass
+        if sig == signal.SIGTERM:
             self.proc.terminate()
-        except Exception:
-            pass
+        else:
+            self.proc.kill()
+
+    def _close_pipes(self):
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
 
 
 def connect_mcp_servers(config, print_fn=print):
@@ -1987,11 +2035,14 @@ def connect_mcp_servers(config, print_fn=print):
         if not command:
             print_fn("MCP '%s': no command configured — skipped" % name)
             continue
+        server = None
         try:
             server = McpServer(name, command, (cfg or {}).get("env"))
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
+            if server is not None:
+                server.close()  # never leave a spawned child behind
             continue
         for tool in tools:
             schema = tool.get("inputSchema") or {}
@@ -2006,6 +2057,21 @@ def connect_mcp_servers(config, print_fn=print):
         servers.append(server)
         print_fn("MCP '%s': connected, %d tool(s)" % (name, len(tools)))
     return servers
+
+
+def shutdown_mcp_servers(servers, print_fn=None):
+    """Shut down every MCP server, escalating SIGTERM -> SIGKILL.
+
+    Returns [(name, outcome)] and, when print_fn is given, records each
+    server's shutdown outcome through it — the shutdown log for #103.
+    """
+    outcomes = []
+    for server in servers or []:
+        outcome = server.close()
+        outcomes.append((server.name, outcome))
+        if print_fn is not None:
+            print_fn("MCP '%s': shutdown %s" % (server.name, outcome))
+    return outcomes
 
 
 # --------------------------------------------------------------------------
@@ -3053,8 +3119,7 @@ def main(argv=None):
     mcp_servers = connect_mcp_servers(cfg)
     if mcp_servers:
         import atexit
-        for _srv in mcp_servers:
-            atexit.register(_srv.close)
+        atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)
 
     print("Nexvora %s — provider %s, model %s, project %s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,

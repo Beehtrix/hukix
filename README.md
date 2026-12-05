@@ -84,7 +84,9 @@ is substituted). Project memory is read from `NEXVORA.md` (or
 4. **Scans** — Loophalt checks the generated code; critical/high
    findings go back through the fix loop, never silently passed
 5. **SEO pass** — for site work it profiles first with `site_info`,
-   then builds to the checklist
+   then builds to the checklist; after the build `site_check` audits
+   the generated pages (titles, meta, H1, alt text, links, oversized
+   assets) and findings go back through the fix loop like scan findings
 
 ## Tools
 
@@ -97,6 +99,7 @@ is substituted). Project memory is read from `NEXVORA.md` (or
 | `read_url` | Fetch a web page as clean text |
 | `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY` |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
+| `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |

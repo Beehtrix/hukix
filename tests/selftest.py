@@ -847,6 +847,64 @@ class TestMcp(unittest.TestCase):
             self.assertIsInstance(props, dict)
             self.assertIsInstance(req, list)
 
+class TestSiteCheck(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-sitecheck-")
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=lambda text: None)
+        site = Path(self.tmp)
+        (site / "index.html").write_text(
+            "<html><head><title>Home</title>"
+            '<meta name="description" content="The home page.">'
+            "</head><body><h1>Welcome</h1>"
+            '<a href="about.html">About</a>'
+            '<img src="logo.png" alt="Logo"></body></html>')
+        (site / "about.html").write_text(
+            "<html><head></head><body><h1>About</h1><h1>Again</h1>"
+            '<a href="missing.html">Broken</a>'
+            '<img src="pic.png"></body></html>')
+        (site / "team.html").write_text(
+            "<html><head><title>Home</title>"
+            '<meta name="description" content="The team.">'
+            "</head><body><h1>Team</h1></body></html>")
+        big_css = "\n".join(".c%d { color: red; }" % i for i in range(6000))
+        (site / "big.css").write_text(big_css)
+        (site / "big.min.js").write_text("x" + "y" * 150000)
+        (site / "logo.png").write_bytes(b"\x89PNG")
+        (site / "pic.png").write_bytes(b"\x89PNG")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_finds_one_defect_of_each_kind(self):
+        findings = la.check_site(self.tmp)
+        self.assertEqual(len(findings), 7)
+        grouped = {(f["file"], f["check"]) for f in findings}
+        self.assertIn(("about.html", "title"), grouped)
+        self.assertIn(("about.html", "meta"), grouped)
+        self.assertIn(("about.html", "h1"), grouped)
+        self.assertIn(("about.html", "alt"), grouped)
+        self.assertIn(("about.html", "link"), grouped)
+        self.assertIn(("team.html", "title"), grouped)
+        self.assertIn(("big.css", "asset"), grouped)
+        self.assertFalse(any(f["file"] == "index.html" for f in findings))
+        self.assertFalse(any(f["file"] == "big.min.js" for f in findings))
+
+    def test_clean_site_reports_zero(self):
+        clean = Path(self.tmp) / "clean"
+        clean.mkdir()
+        (clean / "index.html").write_text(
+            "<html><head><title>Only</title>"
+            '<meta name="description" content="Fine.">'
+            "</head><body><h1>Only</h1></body></html>")
+        self.assertEqual(la.check_site(self.tmp, "clean"), [])
+
+    def test_tool_output(self):
+        out = la.run_tool(self.ctx, "site_check", {})
+        self.assertIn("7 finding(s)", out)
+        self.assertIn("[link]", out)
+        self.assertIn("missing.html", out)
+
 
 class TestSubAgents(unittest.TestCase):
     def setUp(self):

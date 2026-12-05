@@ -10,6 +10,13 @@
   binary files exactly too.
 - 6 new selftests (delete+undo, move+undo incl. directories, refusals,
   plan-mode block).
+- MCP resilience (#67): every MCP call has a configurable per-call
+  timeout (default 60s, set `timeout` per server in `.nexvora.json`);
+  a timeout returns a model-readable error naming the server and tool.
+  A crashed stdio server is restarted once automatically and the call
+  retried; a second crash marks the server down and withdraws its tools
+  with a user-visible note. Server stderr is captured to a per-server
+  temp log instead of the terminal. 4 new selftests (114 total).
 
 ## 0.10.7 — Mistral provider
 

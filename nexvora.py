@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import mimetypes
 import os
+import queue
 import random
 import re
 import shutil
@@ -48,6 +49,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1906,37 +1908,143 @@ def run_tool(ctx, name, args):
 #
 # Servers are declared in .nexvora.json:
 #   "mcp_servers": {"docs": {"command": ["npx", "-y", "some-mcp-server"],
-#                            "env": {"KEY": "value"}}}
+#                            "env": {"KEY": "value"},
+#                            "timeout": 30}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
+# "timeout" is the per-call limit in seconds (default 60); a call that
+# exceeds it fails with a model-readable error naming the server and
+# tool. A crashed server is restarted once automatically; if it crashes
+# again it is marked down and its tools are withdrawn. Server stderr
+# goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
 # --------------------------------------------------------------------------
 
 
+MCP_DEFAULT_TIMEOUT = 60  # seconds per MCP call
+
+
 class McpServer:
-    def __init__(self, name, command, env=None):
+    """One stdio MCP server: a child process speaking JSON-RPC 2.0.
+
+    Servers are fallible dependencies, so each call is bounded and a
+    crash is recoverable:
+    - Every _request() waits at most `timeout` seconds for the matching
+      response. A background reader thread feeds a queue, so the wait is
+      bounded even when the server hangs; a timeout raises ToolError
+      naming the server and the tool.
+    - If the server's stdout closes mid-call (crash), call() restarts
+      it once and retries the call. A second crash marks the server down
+      and withdraws its tools with a user-visible note.
+    - Server stderr goes to a per-server temp log (never the terminal,
+      never discarded); stderr_tail() reads its last lines, which the
+      down note includes.
+    """
+
+    def __init__(self, name, command, env=None, timeout=None, print_fn=None):
         self.name = name
-        self._id = 0
-        full_env = dict(os.environ)
-        full_env.update(env or {})
-        # Own process group: shutdown can signal the server and any
-        # children it spawned, without touching the agent itself.
-        self.proc = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=full_env,
-            start_new_session=True)
+        self.command = command
+        self.env = env
+        self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
+        self.print_fn = print_fn or print
         self.tools = []
+        self.down = False
+        self._restarts = 0
+        self._id = 0
+        self._stderr_path = os.path.join(
+            tempfile.gettempdir(), "nexvora-mcp-%s-stderr.log" % name)
+        self._start()
+
+    def _start(self):
+        full_env = dict(os.environ)
+        full_env.update(self.env or {})
+        self._stderr = open(self._stderr_path, "ab")
+        try:
+            # Own process group: shutdown can signal the server and any
+            # children it spawned, without touching the agent itself.
+            self.proc = subprocess.Popen(
+                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=self._stderr, text=True, bufsize=1, env=full_env,
+                start_new_session=True)
+        except Exception:
+            self._stderr.close()
+            raise
+        self._lines = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self):
+        try:
+            for line in self.proc.stdout:
+                self._lines.put(line)
+        except Exception:
+            pass
+        finally:
+            self._lines.put(None)  # EOF: the server closed stdout
+
+    def _terminate_proc(self):
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    # Signal the whole process group so children the
+                    # server spawned die with it (see _signal_group).
+                    self._signal_group(signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self._signal_group(signal.SIGKILL)
+                        proc.wait(timeout=5)
+            except Exception:
+                pass
+            for stream in (getattr(proc, "stdin", None),
+                           getattr(proc, "stdout", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        stderr = getattr(self, "_stderr", None)
+        if stderr is not None:
+            try:
+                stderr.close()
+            except Exception:
+                pass
+
+    def stderr_tail(self, lines=10):
+        try:
+            with open(self._stderr_path, "rb") as fh:
+                data = fh.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        tail = [ln for ln in data.splitlines() if ln.strip()]
+        return "\n".join(tail[-lines:])
 
     def _send(self, payload):
         self.proc.stdin.write(json.dumps(payload) + "\n")
         self.proc.stdin.flush()
 
-    def _request(self, method, params=None):
+    def _request(self, method, params=None, timeout=None, label="request"):
         self._id += 1
         rid = self._id
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method,
-                    "params": params or {}})
+        try:
+            self._send({"jsonrpc": "2.0", "id": rid, "method": method,
+                        "params": params or {}})
+        except (BrokenPipeError, ValueError):
+            raise ToolError("MCP server '%s' closed the connection" % self.name)
+        limit = timeout if timeout is not None else self.timeout
+        deadline = time.monotonic() + limit
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, limit, label))
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, limit, label))
+            if line is None:
                 raise ToolError("MCP server '%s' closed the connection" % self.name)
             try:
                 msg = json.loads(line)
@@ -1959,8 +2067,63 @@ class McpServer:
         self.tools = result.get("tools", [])
         return self.tools
 
+    def restart(self):
+        """Re-spawn a crashed server and re-run initialize + tools/list."""
+        self._terminate_proc()
+        self._start()
+        return self.connect()
+
+    def _withdraw(self, reason):
+        """Mark the server down and remove its tools from the registry."""
+        self.down = True
+        prefix = "mcp__%s__" % self.name
+        DYNAMIC_TOOLS[:] = [t for t in DYNAMIC_TOOLS
+                            if not t["name"].startswith(prefix)]
+        for key in [k for k in MCP_DISPATCH if k.startswith(prefix)]:
+            del MCP_DISPATCH[key]
+        note = ("MCP '%s' is down (%s) — its tools were withdrawn"
+                % (self.name, reason))
+        tail = self.stderr_tail()
+        if tail:
+            note += "\nLast stderr:\n%s" % tail
+        self.print_fn(note)
+
     def call(self, tool, args):
-        result = self._request("tools/call", {"name": tool, "arguments": args})
+        if self.down:
+            return ("error: MCP server '%s' is down — its tools were "
+                    "withdrawn" % self.name)
+        label = "tool '%s'" % tool
+        try:
+            result = self._request("tools/call",
+                                   {"name": tool, "arguments": args},
+                                   label=label)
+        except ToolError as e:
+            if "closed the connection" not in str(e):
+                raise
+            if self._restarts >= 1:
+                self._withdraw("crashed again after restart")
+                raise ToolError(
+                    "MCP server '%s' crashed again after restart; its tools "
+                    "were withdrawn" % self.name)
+            self._restarts += 1
+            try:
+                self.restart()
+            except Exception as restart_err:
+                self._withdraw("restart failed: %s" % restart_err)
+                raise ToolError(
+                    "MCP server '%s' crashed and restart failed (%s); its "
+                    "tools were withdrawn" % (self.name, restart_err))
+            try:
+                result = self._request("tools/call",
+                                       {"name": tool, "arguments": args},
+                                       label=label)
+            except ToolError as e2:
+                if "closed the connection" in str(e2):
+                    self._withdraw("crashed again after restart")
+                    raise ToolError(
+                        "MCP server '%s' crashed again after restart; its "
+                        "tools were withdrawn" % self.name)
+                raise
         parts = []
         for block in result.get("content", []):
             if block.get("type") == "text":
@@ -2021,13 +2184,22 @@ class McpServer:
                     stream.close()
             except Exception:
                 pass
+        # proc.stderr is None here (stderr goes to the temp log file),
+        # so close that file handle too.
+        stderr = getattr(self, "_stderr", None)
+        if stderr is not None:
+            try:
+                stderr.close()
+            except Exception:
+                pass
 
 
 def connect_mcp_servers(config, print_fn=print):
     """Spawn every configured MCP server and register its tools.
 
     Returns the list of live McpServer objects. A server that fails to
-    start is reported and skipped — it never blocks the session.
+    start is reported and skipped — it never blocks the session. Each
+    server takes an optional "timeout" (seconds per call, default 60).
     """
     servers = []
     for name, cfg in (config.get("mcp_servers") or {}).items():
@@ -2037,7 +2209,9 @@ def connect_mcp_servers(config, print_fn=print):
             continue
         server = None
         try:
-            server = McpServer(name, command, (cfg or {}).get("env"))
+            server = McpServer(name, command, (cfg or {}).get("env"),
+                               timeout=(cfg or {}).get("timeout"),
+                               print_fn=print_fn)
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))

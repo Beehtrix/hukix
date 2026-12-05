@@ -980,10 +980,12 @@ class TestMcp(unittest.TestCase):
         la.MCP_DISPATCH.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _config(self):
-        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+    def _fake(self):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "fake_mcp_server.py")
-        return {"mcp_servers": {"fake": {"command": [sys.executable, fake]}}}
+
+    def _config(self):
+        return {"mcp_servers": {"fake": {"command": [sys.executable, self._fake()]}}}
 
     def test_connect_registers_and_calls(self):
         self.servers = la.connect_mcp_servers(self._config(),
@@ -1116,6 +1118,53 @@ class TestMcp(unittest.TestCase):
             props, req = la._spec_schema(spec)
             self.assertIsInstance(props, dict)
             self.assertIsInstance(req, list)
+
+    def test_call_timeout_names_server_and_tool(self):
+        self.servers = la.connect_mcp_servers(
+            {"mcp_servers": {"fake": {"command": [sys.executable, self._fake()],
+                                      "timeout": 1}}},
+            print_fn=self.out.append)
+        result = la.run_tool(self.ctx, "mcp__fake__hang", {})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("fake", result)
+        self.assertIn("hang", result)
+
+    def test_crash_restarts_once_and_recovers(self):
+        marker = os.path.join(self.tmp, "died-once")
+        self.servers = la.connect_mcp_servers(
+            {"mcp_servers": {"fake": {
+                "command": [sys.executable, self._fake()],
+                "env": {"FAKE_MCP_DIE_ONCE_MARKER": marker}}}},
+            print_fn=self.out.append)
+        result = la.run_tool(self.ctx, "mcp__fake__die_once", {})
+        self.assertEqual(result, "recovered")
+        self.assertEqual(self.servers[0]._restarts, 1)
+        self.assertFalse(self.servers[0].down)
+        # the server is still usable after the restart
+        self.assertEqual(
+            la.run_tool(self.ctx, "mcp__fake__echo_upper", {"text": "ok"}),
+            "OK")
+
+    def test_repeated_crash_marks_server_down(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        result = la.run_tool(self.ctx, "mcp__fake__die", {})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("withdrawn", result)
+        server = self.servers[0]
+        self.assertTrue(server.down)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertNotIn("mcp__fake__echo_upper", names)
+        self.assertNotIn("mcp__fake__echo_upper", la.MCP_DISPATCH)
+        self.assertTrue(any("down" in line for line in self.out))
+
+    def test_stderr_captured_to_log(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        la.run_tool(self.ctx, "mcp__fake__grumble", {})
+        self.assertIn("grumble: something smelly happened",
+                      self.servers[0].stderr_tail())
+
 
 class TestSiteCheck(unittest.TestCase):
     def setUp(self):

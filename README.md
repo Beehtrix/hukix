@@ -92,7 +92,7 @@ is substituted). Project memory is read from `NEXVORA.md` (or
 
 | Tool | What it does |
 |---|---|
-| `read_file` / `write_file` / `edit_file` | File work, confined to the project root |
+| `read_file` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable |
 | `list_files` / `grep` | Project navigation and regex search |
 | `run_shell` | Shell commands — approval first unless allowed by config |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |

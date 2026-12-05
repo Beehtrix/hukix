@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- New tools: `delete_file` and `move_file` (fixes #27). Delete snapshots
+  the file first, so `/undo` restores it; move/rename works for files
+  and directories and a single `/undo` moves it back. Both refuse paths
+  outside the project root and are blocked in plan mode, like the other
+  write tools. Checkpoints now snapshot raw bytes, so undo restores
+  binary files exactly too.
+- 6 new selftests (delete+undo, move+undo incl. directories, refusals,
+  plan-mode block).
+
 ## 0.10.7 — Mistral provider
 
 - New provider: `--provider mistral` runs the agent on Mistral AI's

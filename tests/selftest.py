@@ -261,6 +261,79 @@ class ToolTest(unittest.TestCase):
     def test_unknown_tool(self):
         self.assertIn("unknown tool", la.run_tool(self.ctx, "nope", {}))
 
+    def test_delete_file_and_undo(self):
+        la.run_tool(self.ctx, "write_file", {"path": "gone.txt", "content": "keep me\n"})
+        out = la.run_tool(self.ctx, "delete_file", {"path": "gone.txt"})
+        self.assertIn("deleted gone.txt", out)
+        self.assertFalse((self.root / "gone.txt").exists())
+        msg = self.ctx.undo_last()
+        self.assertIn("restored", msg)
+        self.assertEqual((self.root / "gone.txt").read_text(), "keep me\n")
+
+    def test_delete_file_missing_and_directory(self):
+        self.assertIn("no such file",
+                      la.run_tool(self.ctx, "delete_file", {"path": "nope.txt"}))
+        (self.root / "adir").mkdir()
+        self.assertIn("not directories",
+                      la.run_tool(self.ctx, "delete_file", {"path": "adir"}))
+        self.assertIn("escapes the project root",
+                      la.run_tool(self.ctx, "delete_file", {"path": "../x.txt"}))
+
+    def test_move_file_and_undo(self):
+        la.run_tool(self.ctx, "write_file", {"path": "old.txt", "content": "data\n"})
+        out = la.run_tool(self.ctx, "move_file",
+                          {"src": "old.txt", "dst": "new/named.txt"})
+        self.assertIn("moved old.txt to new/named.txt", out)
+        self.assertFalse((self.root / "old.txt").exists())
+        self.assertEqual((self.root / "new/named.txt").read_text(), "data\n")
+        msg = self.ctx.undo_last()
+        self.assertIn("moved", msg)
+        self.assertIn("back to", msg)
+        self.assertEqual((self.root / "old.txt").read_text(), "data\n")
+        self.assertFalse((self.root / "new/named.txt").exists())
+
+    def test_move_file_directory_and_undo(self):
+        la.run_tool(self.ctx, "write_file", {"path": "pkg/a.py", "content": "x = 1\n"})
+        la.run_tool(self.ctx, "move_file", {"src": "pkg", "dst": "renamed"})
+        self.assertFalse((self.root / "pkg").exists())
+        self.assertEqual((self.root / "renamed/a.py").read_text(), "x = 1\n")
+        self.ctx.undo_last()
+        self.assertEqual((self.root / "pkg/a.py").read_text(), "x = 1\n")
+        self.assertFalse((self.root / "renamed").exists())
+
+    def test_move_file_refusals(self):
+        self.assertIn("no such file",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "nope.txt", "dst": "x.txt"}))
+        la.run_tool(self.ctx, "write_file", {"path": "a.txt", "content": ""})
+        la.run_tool(self.ctx, "write_file", {"path": "b.txt", "content": ""})
+        self.assertIn("already exists",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "a.txt", "dst": "b.txt"}))
+        self.assertIn("the same",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "a.txt", "dst": "a.txt"}))
+        self.assertIn("escapes the project root",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "a.txt", "dst": "../x.txt"}))
+        self.assertIn("escapes the project root",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "../a.txt", "dst": "x.txt"}))
+        (self.root / "d").mkdir()
+        self.assertIn("into itself",
+                      la.run_tool(self.ctx, "move_file",
+                                  {"src": "d", "dst": "d/inner"}))
+
+    def test_delete_and_move_blocked_in_plan_mode(self):
+        (self.root / "a.txt").write_text("x")
+        self.ctx.plan_mode = True
+        self.assertTrue(la.run_tool(self.ctx, "delete_file", {"path": "a.txt"})
+                        .startswith("error: plan mode is ON"))
+        self.assertTrue(la.run_tool(self.ctx, "move_file",
+                                    {"src": "a.txt", "dst": "b.txt"})
+                        .startswith("error: plan mode is ON"))
+        self.assertTrue((self.root / "a.txt").exists())
+
 
 class ProviderConvertTest(unittest.TestCase):
     MSGS = [

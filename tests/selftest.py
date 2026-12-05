@@ -4,8 +4,8 @@
 A scripted mock provider drives the real agent loop and the real tools:
 it writes an insecure file, scans it with a fake Loophalt scanner, fixes
 the finding with edit_file, re-scans clean, and finishes. Unit checks
-cover the path-escape guard, edit_file uniqueness, grep and shell
-approval.
+cover read_file guards, path escapes, edit_file uniqueness, grep and
+shell approval.
 
 Run: python3 -m unittest tests.selftest   (from the repo root)
   or: python3 tests/selftest.py
@@ -20,6 +20,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -139,6 +140,66 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "read_file", {"path": "a/b.py"})
         self.assertIn("1\tone", out)
         self.assertIn("2\ttwo", out)
+
+    def test_read_file_utf8_ranges_and_empty_file(self):
+        (self.root / "text.txt").write_text("first\ncafé\nlast\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "read_file", {
+            "path": "text.txt", "start_line": 2, "end_line": 2,
+        })
+        self.assertEqual(out, "2\tcafé")
+
+        (self.root / "empty.txt").write_bytes(b"")
+        self.assertEqual(la.run_tool(self.ctx, "read_file", {"path": "empty.txt"}), "(empty file)")
+
+    def test_read_file_size_limit_and_ranged_large_file(self):
+        with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
+            (self.root / "limit.txt").write_bytes(b"x" * 16)
+            allowed = la.run_tool(self.ctx, "read_file", {"path": "limit.txt"})
+            self.assertTrue(allowed.startswith("1\t"))
+
+            (self.root / "large.txt").write_bytes(b"first\n" + b"x" * 20)
+            refused = la.run_tool(self.ctx, "read_file", {"path": "large.txt"})
+            self.assertIn("too large to read at once", refused)
+            self.assertIn("start_line/end_line", refused)
+            ranged = la.run_tool(self.ctx, "read_file", {
+                "path": "large.txt", "start_line": 1, "end_line": 1,
+            })
+            self.assertEqual(ranged, "1\tfirst")
+
+    def test_read_file_detects_binary_and_reports_type_and_size(self):
+        (self.root / "binary.bin").write_bytes(b"a" * 8192 + b"\x00")
+        with patch.object(la, "MAX_READ_FILE_BYTES", 16, create=True):
+            result = la.run_tool(self.ctx, "read_file", {
+                "path": "binary.bin", "start_line": 1, "end_line": 1,
+            })
+        self.assertIn("binary file", result)
+        self.assertIn("application/octet-stream", result)
+        self.assertIn("8193 bytes", result)
+
+    def test_read_file_uses_and_reports_latin1_fallback(self):
+        (self.root / "latin1.txt").write_bytes(b"caf\xe9\n")
+        result = la.run_tool(self.ctx, "read_file", {"path": "latin1.txt"})
+        self.assertIn("ISO-8859-1 (Latin-1)", result)
+        self.assertIn("1\tcafé", result)
+
+    def test_read_file_bounds_long_lines_and_truncates_output(self):
+        (self.root / "long.txt").write_text("x" * 100000, encoding="utf-8")
+        with patch.object(la, "MAX_READ_FILE_BYTES", 8, create=True), \
+                patch.object(la, "READ_FILE_CHUNK_SIZE", 64, create=True), \
+                patch.object(la, "MAX_TOOL_RESULT", 32), \
+                patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+            result = la.run_tool(self.ctx, "read_file", {
+                "path": "long.txt", "start_line": 1, "end_line": 1,
+            })
+        self.assertTrue(result.startswith("1\t"))
+        self.assertIn("[truncated 99970 chars]", result)
+        self.assertLess(len(result), 100)
+
+    def test_read_file_respects_max_read_lines(self):
+        (self.root / "many.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        with patch.object(la, "MAX_READ_LINES", 2):
+            result = la.run_tool(self.ctx, "read_file", {"path": "many.txt"})
+        self.assertEqual(result, "1\tone\n2\ttwo")
 
     def test_edit_requires_unique_match(self):
         la.run_tool(self.ctx, "write_file", {"path": "x.py", "content": "dup\ndup\n"})

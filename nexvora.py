@@ -76,6 +76,7 @@ If a tool returns an error, read it and adapt — do not repeat the exact same f
 MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
 MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
+MAX_READ_MANY_FILES = 20  # files per read_many_files call
 READ_FILE_CHUNK_SIZE = 8192
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 
@@ -98,6 +99,20 @@ TOOL_SPECS = [
             "end_line": {"type": "integer", "description": "Last line to return (1-based)"},
         },
         "required": ["path"],
+    },
+    {
+        "name": "read_many_files",
+        "description": ("Read several files (each optionally a line range) in one call, "
+                        "instead of one read_file call per file. Returns the contents "
+                        "with line numbers, each file in its own clearly delimited "
+                        "section. Missing or unreadable files produce a per-file error "
+                        "section instead of failing the whole call. At most 20 files "
+                        "per call; the combined result respects the standard "
+                        "tool-result size bound."),
+        "properties": {
+            "files": {"type": "array", "description": "List of files to read; each has path (relative to the project root) and optional start_line/end_line (1-based)"},
+        },
+        "required": ["files"],
     },
     {
         "name": "write_file",
@@ -575,6 +590,43 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     if not utf8_valid:
         prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
     return _read_file_lines(p, encoding, start_line, end_line, prefix)
+
+
+def tool_read_many_files(ctx, files):
+    """Read several files (each optionally a line range) in one call.
+
+    `files` is a list of {"path": ..., "start_line": ..., "end_line": ...}.
+    Each file gets its own clearly delimited section; a missing,
+    unreadable or out-of-root file produces a per-file error section
+    instead of failing the whole call. The combined result respects
+    the standard tool-result size bound.
+    """
+    if not isinstance(files, list) or not files:
+        raise ToolError("read_many_files needs a non-empty list of files")
+    if len(files) > MAX_READ_MANY_FILES:
+        raise ToolError("too many files: %d given, at most %d per call"
+                        % (len(files), MAX_READ_MANY_FILES))
+    sections = []
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) \
+                or not entry["path"]:
+            sections.append("=== (invalid entry) ===\n"
+                            "error: each entry needs a path")
+            continue
+        path = entry["path"]
+        start_line = entry.get("start_line")
+        end_line = entry.get("end_line")
+        if (start_line is not None and not isinstance(start_line, int)) or \
+                (end_line is not None and not isinstance(end_line, int)):
+            sections.append("=== %s ===\n"
+                            "error: start_line/end_line must be integers" % path)
+            continue
+        try:
+            text = tool_read_file(ctx, path, start_line, end_line)
+        except ToolError as e:
+            text = "error: %s" % e
+        sections.append("=== %s ===\n%s" % (path, text))
+    return _truncate("\n\n".join(sections))
 
 
 def tool_write_file(ctx, path, content):
@@ -1831,6 +1883,7 @@ def design_automation(provider, ctx, instruction):
 
 TOOL_FUNCS = {
     "read_file": tool_read_file,
+    "read_many_files": tool_read_many_files,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,

@@ -3270,22 +3270,139 @@ def run_review(provider, ctx, base=""):
         ctx.plan_mode = was_plan
 
 
-def load_config(root):
-    """Read <root>/.nexvora.json if present. Unknown keys warn."""
-    p = Path(root) / ".nexvora.json"
-    if not p.is_file():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        print("warning: ignoring unreadable config %s: %s" % (p, e), file=sys.stderr)
-        return {}
+CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
+                    "ollama", "gemini", "moonshot", "groq", "openrouter",
+                    "mistral"}
+
+
+def _config_value_summary(value):
+    if isinstance(value, bool):
+        return "boolean %r" % value
+    if isinstance(value, str):
+        return "string %r" % value[:80]
+    if isinstance(value, int):
+        return "integer %r" % value
+    if isinstance(value, float):
+        return "number %r" % value
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    if value is None:
+        return "null"
+    return type(value).__name__
+
+
+def validate_config_data(data, path=".nexvora.json"):
+    """Validate parsed config data. Returns (warnings, errors)."""
+    warnings = []
+    errors = []
+
+    def error(key, expected, value):
+        errors.append("%s: %s: expected %s, got %s"
+                      % (path, key, expected, _config_value_summary(value)))
+
     if not isinstance(data, dict):
-        print("warning: ignoring config %s: top level must be an object" % p, file=sys.stderr)
-        return {}
+        return warnings, ["%s: expected a JSON object at the top level, got %s"
+                          % (path, _config_value_summary(data))]
+
     unknown = sorted(set(data) - CONFIG_KEYS)
     if unknown:
-        print("warning: unknown config key(s) in %s: %s" % (p, ", ".join(unknown)), file=sys.stderr)
+        warnings.append("%s: unknown config key(s): %s"
+                        % (path, ", ".join(unknown)))
+
+    if "provider" in data:
+        value = data["provider"]
+        if not isinstance(value, str) or value.lower() not in CONFIG_PROVIDERS:
+            error("provider",
+                  "one of %s" % ", ".join(sorted(CONFIG_PROVIDERS)), value)
+    if "model" in data:
+        value = data["model"]
+        if not isinstance(value, str) or not value.strip():
+            error("model", "a non-empty string", value)
+    for key in ("max_steps", "shell_timeout"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                error(key, "a positive integer", value)
+    if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
+        error("auto_yes", "a boolean", data["auto_yes"])
+    if "allow_shell" in data:
+        value = data["allow_shell"]
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) or not item.strip() for item in value):
+            error("allow_shell", "an array of non-empty strings", value)
+    if "hooks" in data:
+        value = data["hooks"]
+        if not isinstance(value, dict):
+            error("hooks", "an object mapping hook names to command strings",
+                  value)
+        else:
+            for name, command in value.items():
+                if not isinstance(command, str) or not command.strip():
+                    error("hooks.%s" % name, "a non-empty command string",
+                          command)
+    if "mcp_servers" in data:
+        value = data["mcp_servers"]
+        if not isinstance(value, dict):
+            error("mcp_servers",
+                  "an object mapping server names to server objects", value)
+        else:
+            for name, server in value.items():
+                prefix = "mcp_servers.%s" % name
+                if not isinstance(server, dict):
+                    error(prefix, "an object with command, env and timeout",
+                          server)
+                    continue
+                unknown_server = sorted(set(server) - {"command", "env", "timeout"})
+                if unknown_server:
+                    warnings.append("%s: %s: unknown key(s): %s"
+                                    % (path, prefix, ", ".join(unknown_server)))
+                command = server.get("command")
+                if not isinstance(command, list) or not command or any(
+                        not isinstance(item, str) or not item.strip()
+                        for item in command):
+                    error(prefix + ".command",
+                          "a non-empty array of command strings", command)
+                env = server.get("env", {})
+                if not isinstance(env, dict) or any(
+                        not isinstance(k, str) or not isinstance(v, str)
+                        for k, v in env.items()):
+                    error(prefix + ".env",
+                          "an object mapping names to string values", env)
+                if "timeout" in server:
+                    timeout = server["timeout"]
+                    if isinstance(timeout, bool) or not isinstance(
+                            timeout, (int, float)) or timeout <= 0:
+                        error(prefix + ".timeout", "a positive number", timeout)
+    return warnings, errors
+
+
+def _read_config_file(root):
+    p = Path(root) / ".nexvora.json"
+    if not p.is_file():
+        return p, {}, [], []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        return p, {}, [], ["%s: expected valid JSON: %s" % (p, e)]
+    except OSError as e:
+        return p, {}, [], ["%s: expected a readable JSON object: %s" % (p, e)]
+    warnings, errors = validate_config_data(data, p)
+    return p, data if isinstance(data, dict) else {}, warnings, errors
+
+
+def load_config(root):
+    """Read and validate <root>/.nexvora.json if present.
+
+    Unknown keys warn. Malformed values raise ToolError before any
+    provider or MCP startup can begin.
+    """
+    _, data, warnings, errors = _read_config_file(root)
+    for warning in warnings:
+        print("warning: %s" % warning, file=sys.stderr)
+    if errors:
+        raise ToolError("invalid config:\n" + "\n".join(errors))
     return {k: v for k, v in data.items() if k in CONFIG_KEYS}
 
 
@@ -3421,7 +3538,33 @@ def handle_repl_command(line, session):
     return False
 
 
+def validate_config(root):
+    """Validate .nexvora.json without starting a session."""
+    p, _, warnings, errors = _read_config_file(root)
+    for warning in warnings:
+        print("warning: %s" % warning, file=sys.stderr)
+    if errors:
+        for error in errors:
+            print("error: %s" % error, file=sys.stderr)
+        return 2
+    if not p.is_file():
+        print("No config file found at %s; defaults are valid." % p)
+    else:
+        print("Config is valid: %s" % p)
+    return 0
+
+
 def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["config", "validate"]:
+        validate_ap = argparse.ArgumentParser(
+            prog="nexvora config validate",
+            description="Validate .nexvora.json without starting a session.")
+        validate_ap.add_argument("--cwd", default=".",
+                                 help="project root (default: current directory)")
+        validate_ns = validate_ap.parse_args(args[2:])
+        return validate_config(validate_ns.cwd)
+
     ap = argparse.ArgumentParser(
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
@@ -3444,9 +3587,13 @@ def main(argv=None):
     ap.add_argument("--run-automations", action="store_true",
                     help="run every due automation once (meant for cron / Task Scheduler) and exit")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
-    ns = ap.parse_args(argv)
+    ns = ap.parse_args(args)
 
-    cfg = load_config(ns.cwd)
+    try:
+        cfg = load_config(ns.cwd)
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
     ctx = Context(ns.cwd,
                   auto_yes=ns.yes or bool(cfg.get("auto_yes")),
                   scanner=ns.scanner,

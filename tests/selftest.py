@@ -11,6 +11,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
   or: python3 tests/selftest.py
 """
 
+import contextlib
 import io
 import json
 import os
@@ -463,6 +464,108 @@ class TestReadManyFiles(unittest.TestCase):
         self.assertLessEqual(len(out), la.MAX_TOOL_RESULT + 64)
         self.assertIn("... [truncated", out)
 
+
+class TestReplCommands(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self.ctx.skills = {}
+        self.provider = ScriptedProvider([])
+        self.provider.model = "mock-model"
+        self.messages = [{"role": "user", "content": "hello"},
+                         {"role": "assistant", "content": "hi"}]
+        self.session = la.ReplSession(self.provider, self.ctx, self.messages,
+                                      la.build_system_prompt(self.ctx), {},
+                                      max_steps=40)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, line):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(line, self.session)
+        return result, out.getvalue()
+
+    def test_help_lists_all_commands_with_descriptions(self):
+        result, out = self._run("/help")
+        self.assertTrue(result)
+        for name, desc in la.REPL_COMMANDS:
+            self.assertIn(name, out)
+            self.assertIn(desc, out)
+
+    def test_help_lists_custom_commands(self):
+        self.session.commands = {"greet": "say hello to $ARGUMENTS"}
+        _, out = self._run("/help")
+        self.assertIn("Custom commands: /greet", out)
+
+    def test_every_listed_command_is_dispatched(self):
+        saved = []
+        with patch.object(la, "save_session",
+                          side_effect=lambda n, m, root=None: saved.append(n) or "saved"), \
+             patch.object(la, "load_session", return_value=None):
+            for name, _desc in la.REPL_COMMANDS:
+                bare = name.split(" ", 1)[0]
+                result, _ = self._run(bare)
+                self.assertIn(result, (True, "exit"),
+                              "%s must be handled by the dispatch" % bare)
+                if result == "exit":
+                    # /exit must save the session before ending it
+                    self.assertIn("last", saved)
+
+    def test_clear_resets_and_reapplies_memory(self):
+        self.assertNotIn("Test memory fact", self.session.system)
+        (self.root / "NEXVORA.md").write_text(
+            "Test memory fact: the bakery opens at 7am.\n", encoding="utf-8")
+        result, out = self._run("/clear")
+        self.assertTrue(result)
+        self.assertEqual(self.session.messages, [])
+        self.assertIn("Test memory fact", self.session.system)
+        self.assertIn("re-applied", out)
+
+    def test_model_shows_and_switches(self):
+        result, out = self._run("/model")
+        self.assertTrue(result)
+        self.assertIn("Provider mock, model mock-model", out)
+        result, out = self._run("/model other-model")
+        self.assertTrue(result)
+        self.assertEqual(self.provider.model, "other-model")
+        self.assertIn("Model switched to other-model", out)
+        _, out = self._run("/model")
+        self.assertIn("model other-model", out)
+
+    def test_unknown_slash_is_not_a_command(self):
+        result, _ = self._run("/bogus")
+        self.assertFalse(result)
+
+    def test_plain_text_is_not_a_command(self):
+        result, _ = self._run("write me a poem")
+        self.assertFalse(result)
+
+    def test_exit_and_quit_save_and_end_session(self):
+        saved = []
+        with patch.object(la, "save_session",
+                          side_effect=lambda n, m, root=None: saved.append((n, list(m))) or "saved"):
+            for line in ("/exit", "/quit"):
+                result, _ = self._run(line)
+                self.assertEqual(result, "exit")
+        self.assertEqual(len(saved), 2)
+        self.assertTrue(all(n == "last" for n, _ in saved))
+
+    def test_custom_command_expansion(self):
+        self.session.commands = {"greet": "say hello to $ARGUMENTS"}
+        result, out = self._run("/greet world")
+        self.assertEqual(result, "say hello to world")
+        self.assertIn("(custom command /greet)", out)
+
+    def test_plan_toggles(self):
+        self.assertFalse(self.ctx.plan_mode)
+        self._run("/plan")
+        self.assertTrue(self.ctx.plan_mode)
+        self._run("/plan")
+        self.assertFalse(self.ctx.plan_mode)
 
 class TestV03Features(unittest.TestCase):
     def setUp(self):

@@ -9,6 +9,15 @@
   or out-of-root files produce a per-file error section instead of
   failing the whole call. At most 20 files per call and the combined
   result respects the standard tool-result size bound. 7 new selftests.
+- REPL commands `/help`, `/clear` and `/model` completed (fixes #36).
+  `/help` now lists every command with a one-line description instead
+  of a terse one-liner; `/clear` resets the conversation and re-applies
+  the memory file and project skills, so edits made mid-session take
+  effect; `/model <name>` switches models for the rest of the session
+  (bare `/model` still just shows the current provider and model).
+  The slash-command handling moved out of `main()` into a testable
+  `handle_repl_command` dispatch, so the commands are covered by
+  selftests through the real dispatch path. 10 new selftests.
 - New tools: `delete_file` and `move_file` (fixes #27). Delete snapshots
   the file first, so `/undo` restores it; move/rename works for files
   and directories and a single `/undo` moves it back. Both refuse paths

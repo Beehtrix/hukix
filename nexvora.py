@@ -3289,6 +3289,138 @@ def load_config(root):
     return {k: v for k, v in data.items() if k in CONFIG_KEYS}
 
 
+# --------------------------------------------------------------------------
+# Interactive REPL commands
+# --------------------------------------------------------------------------
+
+REPL_COMMANDS = [
+    ("/help", "list all REPL commands with one-line descriptions"),
+    ("/clear", "forget the conversation (memory file and skills re-applied)"),
+    ("/model [name]", "show the current model, or switch to a named model"),
+    ("/plan", "toggle plan mode (read-only until a plan is approved)"),
+    ("/undo", "revert the last file change"),
+    ("/compact", "summarise old context into a short summary"),
+    ("/skills", "list project skills"),
+    ("/scan [path]", "run the Loophalt security scan on a path"),
+    ("/save [name]", "save the session (default name: last)"),
+    ("/resume [name]", "resume a saved session (default name: last)"),
+    ("/exit", "save the session and quit (also /quit)"),
+]
+
+
+def build_system_prompt(ctx):
+    """SYSTEM_PROMPT plus the project memory file and skills catalogue.
+
+    Built once at startup and rebuilt by /clear, so a cleared
+    conversation picks up memory or skills edited mid-session.
+    """
+    system = SYSTEM_PROMPT
+    mem_name, mem_text = load_memory(ctx.root)
+    if mem_text:
+        system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
+    system += skills_catalogue(ctx.skills)
+    return system
+
+
+class ReplSession:
+    """Mutable state for one interactive REPL session."""
+
+    def __init__(self, provider, ctx, messages, system, commands, max_steps):
+        self.provider = provider
+        self.ctx = ctx
+        self.messages = messages
+        self.system = system
+        self.commands = commands
+        self.max_steps = max_steps
+
+
+def handle_repl_command(line, session):
+    """Handle one slash command from the interactive REPL.
+
+    Returns "exit" when the session should end (already saved),
+    a string when the line was a custom command expanded to a prompt
+    for the agent, True when the line was a command (keep looping),
+    and False when the line is not a command and should go to the
+    agent unchanged.
+    """
+    ctx = session.ctx
+    if line in ("/exit", "/quit"):
+        save_session("last", session.messages, root=ctx.root)
+        return "exit"
+    if line == "/help":
+        for name, desc in REPL_COMMANDS:
+            print("%-16s %s" % (name, desc))
+        if session.commands:
+            print("Custom commands: %s"
+                  % ", ".join("/" + c for c in sorted(session.commands)))
+        return True
+    if line == "/skills":
+        if ctx.skills:
+            for name in sorted(ctx.skills):
+                print("- %s: %s" % (name, ctx.skills[name]["description"]
+                                    or "(no description)"))
+        else:
+            print("No project skills (.nexvora/skills/) in this project.")
+        return True
+    if line == "/plan":
+        ctx.plan_mode = not ctx.plan_mode
+        print("Plan mode %s." % ("ON — I can only look, not touch" if ctx.plan_mode
+                                 else "OFF — writes unlocked"))
+        return True
+    if line == "/undo":
+        print(ctx.undo_last())
+        return True
+    if line == "/compact":
+        before = len(session.messages)
+        if _compact_context(session.provider, session.system,
+                            session.messages, budget=0):
+            print("Compacted %d messages into a summary (%d remain)."
+                  % (before, len(session.messages)))
+        else:
+            print("Nothing to compact yet.")
+        return True
+    if line == "/clear":
+        session.messages.clear()
+        ctx.skills = load_skills(ctx.root)
+        session.commands = load_commands(ctx.root)
+        session.system = build_system_prompt(ctx)
+        print("Conversation cleared (memory file and skills re-applied).")
+        return True
+    if line == "/model" or line.startswith("/model "):
+        name = line[6:].strip()
+        if not name:
+            print("Provider %s, model %s"
+                  % (session.provider.name, session.provider.model))
+        else:
+            session.provider.model = name
+            print("Model switched to %s (provider %s) for the rest of "
+                  "this session." % (name, session.provider.name))
+        return True
+    if line == "/save" or line.startswith("/save "):
+        print("Saved to %s" % save_session(line[5:].strip() or "last",
+                                           session.messages, root=ctx.root))
+        return True
+    if line == "/resume" or line.startswith("/resume "):
+        loaded = load_session(line[7:].strip() or "last")
+        if loaded is None:
+            print("No such saved session.")
+        else:
+            session.messages[:] = loaded
+            print("Resumed (%d messages)." % len(session.messages))
+        return True
+    if line == "/scan" or line.startswith("/scan "):
+        target = line[5:].strip() or "."
+        print(run_tool(ctx, "loophalt_scan", {"path": target}))
+        return True
+    if line.startswith("/"):
+        name = line[1:].split(" ", 1)[0]
+        if name in session.commands:
+            _, _, rest = line[1:].partition(" ")
+            print("(custom command /%s)" % name)
+            return session.commands[name].replace("$ARGUMENTS", rest.strip())
+    return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="nexvora",
@@ -3335,13 +3467,10 @@ def main(argv=None):
         print("error: %s" % e, file=sys.stderr)
         return 2
 
-    mem_name, mem_text = load_memory(ctx.root)
-    system = SYSTEM_PROMPT
-    if mem_text:
-        system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
     commands = load_commands(ctx.root)
     ctx.skills = load_skills(ctx.root)
-    system += skills_catalogue(ctx.skills)
+    mem_name, _mem_text = load_memory(ctx.root)
+    system = build_system_prompt(ctx)
 
     mcp_servers = connect_mcp_servers(cfg)
     if mcp_servers:
@@ -3401,6 +3530,7 @@ def main(argv=None):
             return 1
         return 0
 
+    session = ReplSession(provider, ctx, messages, system, commands, max_steps)
     print("Interactive session. /help for commands.")
     while True:
         try:
@@ -3410,69 +3540,17 @@ def main(argv=None):
             return 0
         if not line:
             continue
-        if line in ("/exit", "/quit"):
-            save_session("last", messages, root=ctx.root)
+        result = handle_repl_command(line, session)
+        if result == "exit":
             return 0
-        if line == "/help":
-            print("Commands: /plan (toggle plan mode) · /undo (revert last file change) · "
-                  "/compact (summarise old context) · /skills (list project skills) · "
-                  "/scan [path] · /clear (forget conversation) · /model · "
-                  "/save [name] · /resume [name] · /exit")
-            if commands:
-                print("Custom commands: %s" % ", ".join("/" + c for c in sorted(commands)))
+        if result is True:
             continue
-        if line == "/skills":
-            if ctx.skills:
-                for name in sorted(ctx.skills):
-                    print("- %s: %s" % (name, ctx.skills[name]["description"] or "(no description)"))
-            else:
-                print("No project skills (.nexvora/skills/) in this project.")
-            continue
-        if line == "/plan":
-            ctx.plan_mode = not ctx.plan_mode
-            print("Plan mode %s." % ("ON — I can only look, not touch" if ctx.plan_mode
-                                     else "OFF — writes unlocked"))
-            continue
-        if line == "/undo":
-            print(ctx.undo_last())
-            continue
-        if line == "/compact":
-            before = len(messages)
-            if _compact_context(provider, system, messages, budget=0):
-                print("Compacted %d messages into a summary (%d remain)."
-                      % (before, len(messages)))
-            else:
-                print("Nothing to compact yet.")
-            continue
-        if line == "/clear":
-            messages = []
-            print("Conversation cleared.")
-            continue
-        if line == "/model":
-            print("Provider %s, model %s" % (provider.name, provider.model))
-            continue
-        if line == "/save" or line.startswith("/save "):
-            print("Saved to %s" % save_session(line[5:].strip() or "last", messages, root=ctx.root))
-            continue
-        if line == "/resume" or line.startswith("/resume "):
-            loaded = load_session(line[7:].strip() or "last")
-            if loaded is None:
-                print("No such saved session.")
-            else:
-                messages = loaded
-                print("Resumed (%d messages)." % len(messages))
-            continue
-        if line == "/scan" or line.startswith("/scan "):
-            target = line[5:].strip() or "."
-            print(run_tool(ctx, "loophalt_scan", {"path": target}))
-            continue
-        if line.startswith("/") and line[1:].split(" ", 1)[0] in commands:
-            name, _, rest = line[1:].partition(" ")
-            line = commands[name].replace("$ARGUMENTS", rest.strip())
-            print("(custom command /%s)" % name)
+        if isinstance(result, str):
+            line = result
         try:
-            agent_turn(provider, ctx, messages, line, max_steps=max_steps, system=system)
-            save_session("last", messages, root=ctx.root)
+            agent_turn(session.provider, ctx, session.messages, line,
+                       max_steps=session.max_steps, system=session.system)
+            save_session("last", session.messages, root=ctx.root)
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

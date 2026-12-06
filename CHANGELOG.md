@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New tool: `read_many_files` (fixes #24). Reads several files — each
+  optionally a line range — in one call, so exploring a feature spread
+  over many files no longer burns one step of the turn budget per file.
+  Each file gets its own clearly delimited section; missing, unreadable
+  or out-of-root files produce a per-file error section instead of
+  failing the whole call. At most 20 files per call and the combined
+  result respects the standard tool-result size bound. 7 new selftests.
 - New tools: `delete_file` and `move_file` (fixes #27). Delete snapshots
   the file first, so `/undo` restores it; move/rename works for files
   and directories and a single `/undo` moves it back. Both refuse paths

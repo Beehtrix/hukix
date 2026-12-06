@@ -388,6 +388,82 @@ class ProviderConvertTest(unittest.TestCase):
                     os.environ[k] = v
 
 
+class TestReadManyFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        (self.root / "a.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        (self.root / "b.py").write_text("one\ntwo\nthree\nfour\nfive\n",
+                                        encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_registered_in_specs_and_funcs(self):
+        self.assertIn("read_many_files", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("read_many_files", names)
+
+    def test_mixed_existing_and_missing(self):
+        out = la.run_tool(self.ctx, "read_many_files", {"files": [
+            {"path": "a.py"},
+            {"path": "missing.py"},
+            {"path": "b.py"},
+        ]})
+        self.assertIn("=== a.py ===", out)
+        self.assertIn("alpha", out)
+        self.assertIn("=== missing.py ===", out)
+        self.assertIn("error: no such file: missing.py", out)
+        self.assertIn("=== b.py ===", out)
+        self.assertIn("five", out)
+
+    def test_line_ranges(self):
+        out = la.run_tool(self.ctx, "read_many_files", {"files": [
+            {"path": "b.py", "start_line": 2, "end_line": 3},
+        ]})
+        self.assertIn("two", out)
+        self.assertIn("three", out)
+        self.assertNotIn("one", out)
+        self.assertNotIn("five", out)
+
+    def test_path_escape_is_per_file_error(self):
+        out = la.run_tool(self.ctx, "read_many_files", {"files": [
+            {"path": "../secret.txt"},
+            {"path": "a.py"},
+        ]})
+        self.assertIn("error: path escapes the project root", out)
+        self.assertIn("alpha", out)
+
+    def test_invalid_entries_are_per_file_errors(self):
+        out = la.run_tool(self.ctx, "read_many_files", {"files": [
+            {"path": "a.py"},
+            {"no_path": "x"},
+            {"path": "b.py", "start_line": "two"},
+        ]})
+        self.assertIn("alpha", out)
+        self.assertIn("error: each entry needs a path", out)
+        self.assertIn("error: start_line/end_line must be integers", out)
+
+    def test_empty_and_oversized_requests_rejected(self):
+        out = la.run_tool(self.ctx, "read_many_files", {"files": []})
+        self.assertIn("error: read_many_files needs a non-empty list", out)
+        many = [{"path": "a.py"}] * 21
+        out = la.run_tool(self.ctx, "read_many_files", {"files": many})
+        self.assertIn("error: too many files", out)
+
+    def test_combined_result_respects_size_bound(self):
+        for name in ("big1.txt", "big2.txt", "big3.txt"):
+            (self.root / name).write_text(("x" * 200 + "\n") * 200,
+                                          encoding="utf-8")
+        out = la.run_tool(self.ctx, "read_many_files", {"files": [
+            {"path": "big1.txt"}, {"path": "big2.txt"}, {"path": "big3.txt"},
+        ]})
+        self.assertLessEqual(len(out), la.MAX_TOOL_RESULT + 64)
+        self.assertIn("... [truncated", out)
+
+
 class TestV03Features(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

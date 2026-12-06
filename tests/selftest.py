@@ -771,9 +771,11 @@ class _StubProvider:
     def __init__(self, fail=False):
         self.fail = fail
         self.calls = 0
+        self.prompts = []
 
     def chat(self, system, messages):
         self.calls += 1
+        self.prompts.append((system, [dict(m) for m in messages]))
         if self.fail:
             raise RuntimeError("summariser down")
         return {"text": "SUMMARY: task in progress; a.py created; 1 error fixed.",
@@ -809,6 +811,22 @@ class TestCompaction(unittest.TestCase):
         msgs = _long_transcript()
         stub = _StubProvider()
         la._compact_context(stub, "sys", msgs, budget=100, keep_tail=9)
+        for i, m in enumerate(msgs):
+            if m["role"] == "tool":
+                prev = msgs[i - 1]
+                self.assertTrue(
+                    prev.get("tool_calls") or prev["role"] == "tool",
+                    "orphan tool result at %d" % i)
+
+    def test_focus_reaches_summariser_and_pairing_stays_valid(self):
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        self.assertTrue(la._compact_context(
+            stub, "sys", msgs, budget=100, keep_tail=9,
+            focus="keep the API design decisions"))
+        prompt = stub.prompts[0][1][0]["content"]
+        self.assertIn("Focus instructions: keep the API design decisions",
+                      prompt)
         for i, m in enumerate(msgs):
             if m["role"] == "tool":
                 prev = msgs[i - 1]

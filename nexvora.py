@@ -2964,7 +2964,7 @@ _COMPACT_SYSTEM = (
 
 
 def _compact_context(provider, system, messages, budget=150000,
-                     keep_head=2, keep_tail=10):
+                     keep_head=2, keep_tail=10, focus=""):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
 
@@ -2988,6 +2988,10 @@ def _compact_context(provider, system, messages, budget=150000,
     if not middle:
         return False
     digest = _message_digest(middle)
+    focus = (focus or "").strip()
+    if focus:
+        digest = ("Focus instructions: %s\n\nTranscript excerpt:\n%s"
+                  % (focus, digest))
     try:
         resp = provider.chat(_COMPACT_SYSTEM,
                              [{"role": "user", "content": digest}])
@@ -3299,7 +3303,7 @@ REPL_COMMANDS = [
     ("/model [name]", "show the current model, or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
-    ("/compact", "summarise old context into a short summary"),
+    ("/compact [focus]", "summarise old context into a short summary"),
     ("/skills", "list project skills"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -3370,12 +3374,18 @@ def handle_repl_command(line, session):
     if line == "/undo":
         print(ctx.undo_last())
         return True
-    if line == "/compact":
-        before = len(session.messages)
+    if line == "/compact" or line.startswith("/compact "):
+        focus = line[len("/compact"):].strip()
+        before_messages = len(session.messages)
+        before_tokens = _estimate_tokens(session.messages)
         if _compact_context(session.provider, session.system,
-                            session.messages, budget=0):
-            print("Compacted %d messages into a summary (%d remain)."
-                  % (before, len(session.messages)))
+                            session.messages, budget=0, focus=focus):
+            saved_messages = before_messages - len(session.messages)
+            saved_tokens = max(0, before_tokens
+                               - _estimate_tokens(session.messages))
+            print("Compacted context (%d messages remain; saved %d "
+                  "messages and about %d tokens)."
+                  % (len(session.messages), saved_messages, saved_tokens))
         else:
             print("Nothing to compact yet.")
         return True

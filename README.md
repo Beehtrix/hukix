@@ -64,6 +64,8 @@ nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --automate "check PRs every 15m"      # design + save an automation (see below)
 nexvora --run-automations                     # run every due automation once (for cron)
+nexvora --system-prompt "You are terse." "..."       # replace the built-in system prompt
+nexvora --append-system-prompt-file extra.md "..."   # append after the memory file
 ```
 
 Inside a session: `/help` lists every command with a one-line
@@ -76,6 +78,12 @@ Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
 and positional `$1`..`$9` are substituted; quoted text stays one
 argument). Project memory is read from `NEXVORA.md` (or
 `AGENTS.md` / `CLAUDE.md`) and injected into every session.
+`--system-prompt` / `--system-prompt-file` replace the built-in base
+prompt, and `--append-system-prompt` / `--append-system-prompt-file`
+append extra instructions; the effective prompt is always composed in
+the order base, project memory, skills catalogue, appended text.
+Set `NEXVORA_DEBUG=1` to print the effective system prompt to stderr
+at startup and after `/clear`, for reproducibility.
 
 ## What it does on a build
 

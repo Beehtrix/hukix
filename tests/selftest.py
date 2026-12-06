@@ -31,6 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import nexvora as la
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 
 class ScriptedProvider:
     """Returns a fixed script of responses, one per chat() call."""
@@ -1175,6 +1177,41 @@ class TestSkills(unittest.TestCase):
         cat = la.skills_catalogue(la.load_skills(self.tmp))
         self.assertIn("- seo-audit: Audit a site's SEO", cat)
         self.assertEqual(la.skills_catalogue({}), "")
+
+    def test_shipped_examples_load(self):
+        # The worked examples from docs/writing-skills.md ship in the
+        # repo's own .nexvora/skills/ and must parse through the real
+        # loader, with a one-line description each (the description is
+        # the trigger the model matches on — see the guide).
+        skills = la.load_skills(REPO_ROOT)
+        self.assertIn("release-notes", skills)
+        self.assertIn("test-writing", skills)
+        for name in ("release-notes", "test-writing"):
+            desc = skills[name]["description"]
+            self.assertTrue(desc, name)
+            self.assertNotIn("\n", desc, name)
+            self.assertLessEqual(len(desc), 120, name)
+        self.assertIn("CHANGELOG", skills["release-notes"]["body"])
+        self.assertIn("ScriptedProvider", skills["test-writing"]["body"])
+
+    def test_shipped_examples_usable_via_use_skill(self):
+        ctx = la.Context(self.tmp, print_fn=lambda s: None)
+        ctx.skills = la.load_skills(REPO_ROOT)
+        out = la.run_tool(ctx, "use_skill", {"name": "release-notes"})
+        self.assertIn("git log", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "test-writing"})
+        self.assertIn("tests/selftest.py", out)
+
+    def test_guide_exists_and_matches_examples(self):
+        guide = REPO_ROOT / "docs" / "writing-skills.md"
+        self.assertTrue(guide.is_file())
+        text = guide.read_text(encoding="utf-8")
+        lowered = text.lower()
+        for needle in ("release-notes", "test-writing", "frontmatter",
+                       "slash command", "common mistakes", "16,000"):
+            self.assertIn(needle, lowered, needle)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/writing-skills.md", readme)
 
 
 class TestStreaming(unittest.TestCase):

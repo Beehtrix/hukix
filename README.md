@@ -76,7 +76,12 @@ the current model and `/model <name>` switches models mid-session;
 project skills, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
 and positional `$1`..`$9` are substituted; quoted text stays one
-argument). Project memory is read from `NEXVORA.md` (or
+argument). Project skills live in `.nexvora/skills/` — to write your
+own, see [docs/writing-skills.md](docs/writing-skills.md), which
+explains the SKILL.md format, when the model loads a skill versus when
+you run a slash command, how to test a skill locally, and common
+mistakes; two worked examples (`release-notes`, `test-writing`) ship
+in the repo. Project memory is read from `NEXVORA.md` (or
 `AGENTS.md` / `CLAUDE.md`) and injected into every session.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Skill-authoring guide (fixes #78). `docs/writing-skills.md` explains
+  the SKILL.md format (frontmatter fields, folder vs flat layouts,
+  supporting files), when the model loads a skill vs when the user runs
+  a slash command, how to test a skill locally, and common mistakes
+  (oversized descriptions, missing triggers). Two complete worked
+  examples ship in the repo — `release-notes` and `test-writing` under
+  `.nexvora/skills/` — and are exercised by selftests; the README links
+  the guide from the skills section. 3 new selftests.
 - New tool: `read_many_files` (fixes #24). Reads several files — each
   optionally a line range — in one call, so exploring a feature spread
   over many files no longer burns one step of the turn budget per file.

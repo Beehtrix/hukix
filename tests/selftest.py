@@ -669,6 +669,17 @@ class TestV03Features(unittest.TestCase):
         cmds = la.load_commands(self.tmp)
         self.assertIn("review", cmds)
 
+    def test_command_argument_substitution(self):
+        expanded = la.expand_command_arguments(
+            "Fix $1 in $2. All: $ARGUMENTS", '"login page" auth')
+        self.assertEqual(
+            expanded,
+            'Fix login page in auth. All: "login page" auth')
+        with self.assertRaisesRegex(la.ToolError, r"references \$2"):
+            la.expand_command_arguments("Fix $1 and $2", "only")
+        with self.assertRaisesRegex(la.ToolError, "could not parse"):
+            la.expand_command_arguments("Fix $1", '"unterminated')
+
     def test_context_guard_trims(self):
         msgs = [{"role": "user", "content": "hi"},
                 {"role": "tool", "tool_call_id": "1", "name": "read_file",

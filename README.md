@@ -73,7 +73,8 @@ the current model and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
 project skills, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
-is substituted). Project memory is read from `NEXVORA.md` (or
+and positional `$1`..`$9` are substituted; quoted text stays one
+argument). Project memory is read from `NEXVORA.md` (or
 `AGENTS.md` / `CLAUDE.md`) and injected into every session.
 
 ## What it does on a build

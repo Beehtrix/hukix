@@ -44,6 +44,7 @@ import os
 import queue
 import random
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -3137,7 +3138,7 @@ def latest_session_for_root(root):
 
 def load_commands(root):
     """Custom slash commands: .nexvora/commands/<name>.md — body is the prompt
-    template; $ARGUMENTS is replaced with whatever follows the command."""
+    template; $ARGUMENTS and $1..$9 are replaced from the invocation."""
     cmds = {}
     d = Path(root) / ".nexvora" / "commands"
     if d.is_dir():
@@ -3147,6 +3148,34 @@ def load_commands(root):
             except OSError:
                 continue
     return cmds
+
+
+def expand_command_arguments(template, arguments_text):
+    """Expand $ARGUMENTS and $1..$9 in a custom command template.
+
+    Positional arguments are shell-split, so quoted text stays one
+    argument. A template that references a missing positional argument
+    raises ToolError instead of producing a broken prompt.
+    """
+    arguments_text = (arguments_text or "").strip()
+    try:
+        args = shlex.split(arguments_text)
+    except ValueError as e:
+        raise ToolError("could not parse command arguments: %s" % e)
+    refs = [int(m.group(1)) for m in
+            re.finditer(r"\$([1-9])(?![0-9])", template)]
+    required = max(refs, default=0)
+    if len(args) < required:
+        raise ToolError(
+            "command references $%d but only %d argument(s) were given"
+            % (required, len(args)))
+
+    def replace(match):
+        if match.group(1) is None:
+            return arguments_text
+        return args[int(match.group(1)) - 1]
+
+    return re.sub(r"\$ARGUMENTS\b|\$([1-9])(?![0-9])", replace, template)
 
 
 def _parse_skill(text):
@@ -3426,8 +3455,14 @@ def handle_repl_command(line, session):
         name = line[1:].split(" ", 1)[0]
         if name in session.commands:
             _, _, rest = line[1:].partition(" ")
+            try:
+                expanded = expand_command_arguments(
+                    session.commands[name], rest)
+            except ToolError as e:
+                print("error: %s" % e)
+                return True
             print("(custom command /%s)" % name)
-            return session.commands[name].replace("$ARGUMENTS", rest.strip())
+            return expanded
     return False
 
 

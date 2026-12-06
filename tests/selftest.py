@@ -813,6 +813,137 @@ class TestV03Features(unittest.TestCase):
                 os.environ.pop("HOME", None)
 
 
+class TestSystemPromptFlags(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _ctx(self, **kw):
+        ctx = la.Context(self.tmp, auto_yes=True, print_fn=lambda *a: None, **kw)
+        ctx.skills = {}
+        return ctx
+
+    def _write_memory(self, text="Memory fact: the bakery opens at 7am.\n"):
+        (self.root / "NEXVORA.md").write_text(text, encoding="utf-8")
+
+    def test_default_is_builtin(self):
+        self.assertEqual(la.build_system_prompt(self._ctx()), la.SYSTEM_PROMPT)
+
+    def test_default_with_memory_order(self):
+        self._write_memory()
+        system = la.build_system_prompt(self._ctx())
+        self.assertTrue(system.startswith(la.SYSTEM_PROMPT))
+        self.assertLess(system.index(la.SYSTEM_PROMPT[:40]),
+                        system.index("Memory fact"))
+
+    def test_replace_inline(self):
+        self._write_memory()
+        system = la.build_system_prompt(
+            self._ctx(system_prompt="Custom base prompt."))
+        self.assertTrue(system.startswith("Custom base prompt."))
+        self.assertNotIn(la.SYSTEM_PROMPT[:40], system)
+        self.assertLess(system.index("Custom base prompt."),
+                        system.index("Memory fact"))
+
+    def test_replace_file(self):
+        (self.root / "base.md").write_text("Base from file.\n", encoding="utf-8")
+        text = la._load_prompt_override(None, "base.md", self.tmp,
+                                        "--system-prompt")
+        self.assertEqual(text, "Base from file.\n")
+        system = la.build_system_prompt(self._ctx(system_prompt=text))
+        self.assertTrue(system.startswith("Base from file."))
+
+    def test_append_after_memory(self):
+        self._write_memory()
+        system = la.build_system_prompt(
+            self._ctx(append_system_prompt="Appended instruction."))
+        self.assertTrue(system.startswith(la.SYSTEM_PROMPT))
+        self.assertLess(system.index("Memory fact"),
+                        system.index("Appended instruction."))
+
+    def test_append_file(self):
+        (self.root / "extra.md").write_text("Extra from file.\n",
+                                            encoding="utf-8")
+        text = la._load_prompt_override(None, "extra.md", self.tmp,
+                                        "--append-system-prompt")
+        system = la.build_system_prompt(
+            self._ctx(append_system_prompt=text))
+        self.assertIn("Extra from file.", system)
+
+    def test_replace_and_append_with_memory_order(self):
+        self._write_memory()
+        system = la.build_system_prompt(self._ctx(
+            system_prompt="Replacement base.",
+            append_system_prompt="Final appended words."))
+        self.assertLess(system.index("Replacement base."),
+                        system.index("Memory fact"))
+        self.assertLess(system.index("Memory fact"),
+                        system.index("Final appended words."))
+
+    def test_inline_and_file_conflict_raises(self):
+        with self.assertRaises(la.ToolError):
+            la._load_prompt_override("inline", "x.md", self.tmp,
+                                     "--system-prompt")
+
+    def test_missing_file_raises_and_main_returns_2(self):
+        with self.assertRaises(la.ToolError):
+            la._load_prompt_override(None, "missing.md", self.tmp,
+                                     "--system-prompt")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["--cwd", self.tmp,
+                          "--system-prompt-file", "missing.md", "hi"])
+        self.assertEqual(rc, 2)
+        self.assertIn("could not read", err.getvalue())
+
+    def test_cli_rejects_inline_and_file_together(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                la.main(["--cwd", self.tmp, "--system-prompt", "x",
+                         "--system-prompt-file", "y.md", "hi"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_debug_output_shows_effective_prompt(self):
+        old = os.environ.pop("NEXVORA_DEBUG", None)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                la._debug_system_prompt("hello prompt")
+            self.assertEqual(err.getvalue(), "")
+            os.environ["NEXVORA_DEBUG"] = "1"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                la._debug_system_prompt("hello prompt")
+            self.assertIn("effective system prompt", err.getvalue())
+            self.assertIn("hello prompt", err.getvalue())
+        finally:
+            if old is not None:
+                os.environ["NEXVORA_DEBUG"] = old
+            else:
+                os.environ.pop("NEXVORA_DEBUG", None)
+
+    def test_clear_preserves_overrides(self):
+        ctx = self._ctx(append_system_prompt="Keep me after clear.")
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {},
+                                 max_steps=40)
+        self._write_memory("Fresh memory after clear.\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/clear", session)
+        self.assertTrue(result)
+        self.assertIn("Keep me after clear.", session.system)
+        self.assertIn("Fresh memory after clear.", session.system)
+        self.assertLess(session.system.index("Fresh memory after clear."),
+                        session.system.index("Keep me after clear."))
+
+
 class _StubProvider:
     """Minimal provider stub for compaction tests."""
     name = "stub"

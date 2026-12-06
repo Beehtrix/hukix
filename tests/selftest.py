@@ -658,6 +658,45 @@ class TestV03Features(unittest.TestCase):
         self.assertEqual(cfg.get("provider"), "ollama")
         self.assertNotIn("bogus", cfg)
 
+    def test_config_validation_rejects_malformed_shapes(self):
+        path = Path(self.tmp) / ".nexvora.json"
+        cases = [
+            ({"max_steps": "many"}, "max_steps: expected a positive integer"),
+            ({"provider": "bogus"}, "provider: expected one of"),
+            ({"max_steps": -1}, "max_steps: expected a positive integer"),
+            ({"mcp_servers": {"docs": {"command": "npx"}}},
+             "mcp_servers.docs.command: expected a non-empty array"),
+        ]
+        for data, message in cases:
+            with self.subTest(data=data):
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaisesRegex(la.ToolError, message):
+                    la.load_config(self.tmp)
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaisesRegex(la.ToolError, "expected valid JSON"):
+            la.load_config(self.tmp)
+
+    def test_config_validate_command(self):
+        path = Path(self.tmp) / ".nexvora.json"
+        path.write_text(json.dumps({"provider": "ollama", "max_steps": 5}),
+                        encoding="utf-8")
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = la.main(["config", "validate", "--cwd", self.tmp])
+        self.assertEqual(rc, 0)
+        self.assertIn("Config is valid", out.getvalue())
+
+        path.write_text(json.dumps({"provider": "bogus"}), encoding="utf-8")
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            rc = la.main(["config", "validate", "--cwd", self.tmp])
+        self.assertEqual(rc, 2)
+        self.assertIn("provider: expected one of", err.getvalue())
+
+        with patch.object(la, "make_provider",
+                          side_effect=AssertionError("provider started")), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            rc = la.main(["--cwd", self.tmp, "hello"])
+        self.assertEqual(rc, 2)
+
     def test_memory_and_commands(self):
         (Path(self.tmp) / "NEXVORA.md").write_text("Project rules here", encoding="utf-8")
         name, text = la.load_memory(self.tmp)

@@ -150,7 +150,9 @@ nothing — an automation is never fabricated.
 
 Sessions auto-save (`last`) and can be named; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
-model, shell allowlist prefixes and after-write hooks. It also declares
+model, shell allowlist prefixes and after-write hooks. Run
+`nexvora config validate` to check that file without starting a
+session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: command, env, and an optional per-call
 `timeout` in seconds, default 60); a crashed server is restarted once
 automatically, and a server that crashes again is marked down and its

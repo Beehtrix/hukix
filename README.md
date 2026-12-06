@@ -22,8 +22,8 @@ via Ollama with no key at all.
 ## Install
 
 ```bash
-git clone https://github.com/loophalt/nexvora
-cd nexvora
+git clone https://github.com/loophalt/hukix
+cd hukix
 pip install .
 ```
 

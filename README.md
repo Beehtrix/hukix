@@ -66,8 +66,12 @@ nexvora --automate "check PRs every 15m"      # design + save an automation (see
 nexvora --run-automations                     # run every due automation once (for cron)
 ```
 
-Inside a session: `/help` lists the commands — `/plan`, `/scan`,
-`/undo` (checkpoint rollback), `/save` / `/resume`, `/model`, `/clear`.
+Inside a session: `/help` lists every command with a one-line
+description — `/plan`, `/scan`, `/undo` (checkpoint rollback),
+`/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
+the current model and `/model <name>` switches models mid-session;
+`/clear` forgets the conversation and re-applies the memory file and
+project skills, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
 is substituted). Project memory is read from `NEXVORA.md` (or
 `AGENTS.md` / `CLAUDE.md`) and injected into every session.

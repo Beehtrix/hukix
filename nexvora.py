@@ -26,6 +26,8 @@ Usage:
   nexvora                             # interactive session
   nexvora "add a login form"          # one-shot task
   nexvora --yes "..."                 # auto-approve shell commands
+  nexvora --system-prompt "You are terse." "..."      # replace the base prompt
+  nexvora --append-system-prompt-file extra.md "..."  # extend it (after memory)
   nexvora --automate "check PRs every 15m"   # design + save an automation
   nexvora --run-automations                  # run due automations (for cron)
 
@@ -363,7 +365,8 @@ TOOL_SPECS = [
 class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
-                 depth=0, provider=None):
+                 depth=0, provider=None, system_prompt=None,
+                 append_system_prompt=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -377,6 +380,10 @@ class Context:
         self.todos = []
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
+        # --system-prompt / --append-system-prompt overrides (None = default);
+        # composed by build_system_prompt, preserved across /clear.
+        self.system_prompt = system_prompt
+        self.append_system_prompt = append_system_prompt
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo).
@@ -3458,17 +3465,59 @@ REPL_COMMANDS = [
 ]
 
 
+def _load_prompt_override(inline, file_path, root, flag):
+    """Resolve one --*-system-prompt flag pair to text (or None).
+
+    Inline text and the -file variant are mutually exclusive (argparse
+    enforces it for the CLI; this check keeps direct callers honest).
+    A relative file path is resolved against the project root.
+    """
+    if inline is not None and file_path is not None:
+        raise ToolError("use either %s or %s-file, not both" % (flag, flag))
+    if file_path is None:
+        return inline
+    p = Path(file_path)
+    if not p.is_absolute():
+        p = Path(root).resolve() / p
+    try:
+        return p.read_text(encoding="utf-8")
+    except OSError as e:
+        raise ToolError("could not read %s-file %s: %s" % (flag, file_path, e))
+
+
+def _debug_system_prompt(system):
+    """Show the effective system prompt on stderr when NEXVORA_DEBUG is set,
+    so a run can be reproduced exactly (same switch as retry diagnostics)."""
+    if os.environ.get("NEXVORA_DEBUG"):
+        print("--- effective system prompt ---\n%s\n--- end system prompt ---"
+              % system, file=sys.stderr)
+
+
 def build_system_prompt(ctx):
-    """SYSTEM_PROMPT plus the project memory file and skills catalogue.
+    """Compose the effective system prompt in a documented order:
+
+    1. Base prompt: the --system-prompt replacement when given, else
+       the built-in SYSTEM_PROMPT.
+    2. Project memory file (NEXVORA.md / AGENTS.md / CLAUDE.md), when
+       present.
+    3. Skills catalogue.
+    4. The --append-system-prompt text, when given — always after the
+       memory file, so appended instructions can build on it.
 
     Built once at startup and rebuilt by /clear, so a cleared
-    conversation picks up memory or skills edited mid-session.
+    conversation picks up memory or skills edited mid-session. The
+    --system-prompt / --append-system-prompt overrides live on the
+    Context, so /clear re-applies them unchanged.
     """
-    system = SYSTEM_PROMPT
+    base = getattr(ctx, "system_prompt", None)
+    system = base if base is not None else SYSTEM_PROMPT
     mem_name, mem_text = load_memory(ctx.root)
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
-    system += skills_catalogue(ctx.skills)
+    system += skills_catalogue(getattr(ctx, "skills", {}) or {})
+    append = getattr(ctx, "append_system_prompt", None)
+    if append:
+        system += "\n\nAdditional instructions:\n%s" % append
     return system
 
 
@@ -3540,6 +3589,7 @@ def handle_repl_command(line, session):
         ctx.skills = load_skills(ctx.root)
         session.commands = load_commands(ctx.root)
         session.system = build_system_prompt(ctx)
+        _debug_system_prompt(session.system)
         print("Conversation cleared (memory file and skills re-applied).")
         return True
     if line == "/model" or line.startswith("/model "):
@@ -3625,6 +3675,16 @@ def main(argv=None):
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
+    sp_group = ap.add_mutually_exclusive_group()
+    sp_group.add_argument("--system-prompt", default=None, metavar="TEXT",
+                          help="replace the built-in system prompt with TEXT (project memory, skills and any appended prompt still follow it)")
+    sp_group.add_argument("--system-prompt-file", default=None, metavar="PATH",
+                          help="replace the built-in system prompt with the contents of PATH")
+    append_group = ap.add_mutually_exclusive_group()
+    append_group.add_argument("--append-system-prompt", default=None, metavar="TEXT",
+                              help="append TEXT after the project memory file and skills catalogue")
+    append_group.add_argument("--append-system-prompt-file", default=None, metavar="PATH",
+                              help="append the contents of PATH after the project memory file and skills catalogue")
     ap.add_argument("--review", nargs="?", const="", default=None,
                     help="review the current diff (optionally against a base ref, e.g. --review main) and exit")
     ap.add_argument("--automate", default=None, metavar="INSTRUCTION",
@@ -3639,13 +3699,24 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+    try:
+        system_prompt = _load_prompt_override(
+            ns.system_prompt, ns.system_prompt_file, ns.cwd, "--system-prompt")
+        append_system_prompt = _load_prompt_override(
+            ns.append_system_prompt, ns.append_system_prompt_file, ns.cwd,
+            "--append-system-prompt")
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
     ctx = Context(ns.cwd,
                   auto_yes=ns.yes or bool(cfg.get("auto_yes")),
                   scanner=ns.scanner,
                   shell_timeout=ns.shell_timeout or int(cfg.get("shell_timeout") or 300),
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
-                  hooks=cfg.get("hooks") or {})
+                  hooks=cfg.get("hooks") or {},
+                  system_prompt=system_prompt,
+                  append_system_prompt=append_system_prompt)
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
@@ -3663,6 +3734,7 @@ def main(argv=None):
     ctx.skills = load_skills(ctx.root)
     mem_name, _mem_text = load_memory(ctx.root)
     system = build_system_prompt(ctx)
+    _debug_system_prompt(system)
 
     mcp_servers = connect_mcp_servers(cfg)
     if mcp_servers:

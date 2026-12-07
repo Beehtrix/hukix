@@ -211,7 +211,7 @@ TOOL_SPECS = [
     },
     {
         "name": "write_file",
-        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed.",
+        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "content": {"type": "string", "description": "Full file content"},
@@ -220,7 +220,7 @@ TOOL_SPECS = [
     },
     {
         "name": "edit_file",
-        "description": "Replace one exact occurrence of old_text with new_text in a file. old_text must appear exactly once; include enough surrounding context to make it unique.",
+        "description": "Replace one exact occurrence of old_text with new_text in a file. old_text must appear exactly once; include enough surrounding context to make it unique. The file must have been read in this session since it last changed on disk (prior-read rule) — read_file it first.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "old_text": {"type": "string", "description": "Exact text to replace"},
@@ -486,7 +486,7 @@ class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
                  depth=0, provider=None, system_prompt=None,
-                 append_system_prompt=None):
+                 append_system_prompt=None, require_prior_read=True):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -510,6 +510,47 @@ class Context:
         # composed by build_system_prompt, preserved across /clear.
         self.system_prompt = system_prompt
         self.append_system_prompt = append_system_prompt
+        # Prior-read enforcement (issue #23): edit_file / overwriting
+        # write_file refuse files the agent has not read since they last
+        # changed on disk. read_registry maps resolved path -> the
+        # (mtime_ns, size) stamp seen when the file was read (or written
+        # by the agent itself, which knows the content it wrote). A
+        # later change that bypasses read tracking — a shell command,
+        # another editor — moves the stamp, so the next edit is refused
+        # until the file is re-read, as far as mtime/size can detect it.
+        # Disable with "require_prior_read": false in .nexvora.json.
+        self.require_prior_read = require_prior_read
+        self.read_registry = {}
+
+    @staticmethod
+    def _file_stamp(path):
+        try:
+            st = Path(path).stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def note_read(self, path):
+        """Record that the agent has seen this file's current content."""
+        stamp = self._file_stamp(path)
+        if stamp is not None:
+            self.read_registry[str(Path(path).resolve())] = stamp
+
+    def check_prior_read(self, path, display_path):
+        """Refuse to modify a file not read since it last changed."""
+        if not self.require_prior_read:
+            return
+        seen = self.read_registry.get(str(Path(path).resolve()))
+        if seen is None:
+            raise ToolError(
+                "refusing to edit %s: it has not been read in this "
+                "session. Read it first (read_file) so the edit is based "
+                "on its actual content, then retry." % display_path)
+        if seen != self._file_stamp(path):
+            raise ToolError(
+                "refusing to edit %s: it changed on disk since it was "
+                "last read (possibly via run_shell or another editor). "
+                "Re-read it (read_file), then retry." % display_path)
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo).
@@ -585,6 +626,9 @@ class Context:
             return "nothing to undo"
         _seq, path, old = self.checkpoints.pop()
         p = Path(path)
+        # Undo changes content outside read tracking: force a re-read
+        # before the next edit of this file.
+        self.read_registry.pop(str(p.resolve()), None)
         if old is None:
             try:
                 p.unlink()
@@ -771,7 +815,11 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     prefix = ""
     if not utf8_valid:
         prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
-    return _read_file_lines(p, encoding, start_line, end_line, prefix)
+    result = _read_file_lines(p, encoding, start_line, end_line, prefix)
+    # A ranged read still counts: it is the only way to inspect a file
+    # over the size limit, and edit_file verifies old_text exactly.
+    ctx.note_read(p)
+    return result
 
 
 def tool_read_many_files(ctx, files):
@@ -813,9 +861,14 @@ def tool_read_many_files(ctx, files):
 
 def tool_write_file(ctx, path, content):
     p = _resolve(ctx, path)
+    if p.is_file():
+        # Overwriting an existing file is an edit: it needs a prior
+        # read. Creating a brand-new file is unaffected.
+        ctx.check_prior_read(p, path)
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content, encoding="utf-8")
+    ctx.note_read(p)  # the agent knows the content it just wrote
     return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
 
 
@@ -869,6 +922,7 @@ def tool_edit_file(ctx, path, old_text, new_text):
     p = _resolve(ctx, path)
     if not p.is_file():
         raise ToolError("no such file: %s" % path)
+    ctx.check_prior_read(p, path)
     raw = p.read_bytes()
     try:
         text = raw.decode("utf-8")
@@ -899,6 +953,7 @@ def tool_edit_file(ctx, path, old_text, new_text):
         raise ToolError(
             "new_text contains characters that cannot be stored in %s, "
             "which is not UTF-8 (decoded as ISO-8859-1)" % path)
+    ctx.note_read(p)  # the agent knows the content it just produced
     if encoding == "latin-1":
         return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     return "edited %s" % path
@@ -1325,6 +1380,7 @@ def tool_scaffold_project(ctx, template, name, directory=None):
         dest.write_text(content.replace("{{NAME}}", name).replace("{{NAME_SLUG}}", _slugify(name)),
                         encoding="utf-8")
         written.append(str(dest.relative_to(ctx.root)))
+        ctx.note_read(dest)  # scaffolded content is known to the agent
     return "Scaffolded %s project %r in %s:\n%s" % (
         template, name, target.relative_to(ctx.root), "\n".join("  " + w for w in written))
 
@@ -1927,7 +1983,8 @@ def _run_child_agent(ctx, task, steps, index=None):
                     input_fn=ctx.input_fn, print_fn=child_print,
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
-                    depth=ctx.depth + 1, provider=provider)
+                    depth=ctx.depth + 1, provider=provider,
+                    require_prior_read=ctx.require_prior_read)
     system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
               "sub-task. Work only on that sub-task, use tools as needed, and "
               "finish with a concise summary of what you found or did — that "
@@ -3757,7 +3814,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
-               "allow_shell", "hooks", "mcp_servers"}
+               "allow_shell", "hooks", "mcp_servers", "require_prior_read"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -4159,6 +4216,9 @@ def validate_config_data(data, path=".nexvora.json"):
                 error(key, "a positive integer", value)
     if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
         error("auto_yes", "a boolean", data["auto_yes"])
+    if ("require_prior_read" in data
+            and not isinstance(data["require_prior_read"], bool)):
+        error("require_prior_read", "a boolean", data["require_prior_read"])
     if "allow_shell" in data:
         value = data["allow_shell"]
         if not isinstance(value, list) or any(
@@ -4627,7 +4687,8 @@ def main(argv=None):
                   allow_shell=cfg.get("allow_shell") or [],
                   hooks=cfg.get("hooks") or {},
                   system_prompt=system_prompt,
-                  append_system_prompt=append_system_prompt)
+                  append_system_prompt=append_system_prompt,
+                  require_prior_read=cfg.get("require_prior_read", True))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)

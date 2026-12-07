@@ -1,8 +1,8 @@
-# Nexvora
+# Hukix
 
 **One prompt in — a complete, working, SEO-ready website or app out.**
 
-Nexvora is a terminal coding agent (Claude Code-style) built around one
+Hukix is a terminal coding agent (Claude Code-style) built around one
 headline job: give it a single prompt and it plans the project, picks a
 scaffold, writes the files, runs the build, fixes its own errors, scans
 the result with [Loophalt](https://github.com/loophalt/loophalt) — the

@@ -68,6 +68,10 @@ nexvora --system-prompt "You are terse." "..."       # replace the built-in syst
 nexvora --append-system-prompt-file extra.md "..."   # append after the memory file
 ```
 
+Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
+130 interrupted) and `--json` output are documented in
+[docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
+
 Inside a session: `/help` lists every command with a one-line
 description — `/plan`, `/scan`, `/undo` (checkpoint rollback),
 `/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
@@ -188,7 +192,7 @@ of dropping messages, and provider calls retry with backoff on
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 169 tests, no network or API key —
+python3 -m unittest tests.selftest   # 177 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

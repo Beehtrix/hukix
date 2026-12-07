@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A non-JSON 200 response from a provider no longer crashes the session
+  (fixes #133). `_http_json` raised the raw `json.JSONDecodeError`
+  from a bare `json.loads`, so an HTML error page from a proxy killed
+  the REPL with a traceback and aborted a whole `--run-automations`
+  run. It now raises a clean `ToolError` ("provider returned invalid
+  JSON"), which the REPL and one-shot mode already handle, and
+  `run_due_automations` also records any unexpected per-job exception
+  as an error instead of aborting the remaining due jobs; the failed
+  job's `last_run` is still stamped. 3 new selftests (166 total).
 - Skill-authoring guide (fixes #78). `docs/writing-skills.md` explains
   the SKILL.md format (frontmatter fields, folder vs flat layouts,
   supporting files), when the model loads a skill vs when the user runs

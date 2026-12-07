@@ -188,7 +188,7 @@ of dropping messages, and provider calls retry with backoff on
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 161 tests, no network or API key —
+python3 -m unittest tests.selftest   # 166 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

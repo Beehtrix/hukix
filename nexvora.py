@@ -3823,7 +3823,7 @@ def main(argv=None):
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "ollama", "gemini", "moonshot", "groq", "openrouter", "mistral"], default=None)
+    ap.add_argument("--provider", choices=sorted(CONFIG_PROVIDERS), default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Background shell commands (fixes #17). `run_shell` accepts
+  `run_in_background` and returns a task id at once instead of blocking
+  the turn, so a dev server, long build or test watcher no longer stalls
+  the agent; new tools `task_output` (incremental reads via a character
+  offset, reports the exit code when finished) and `task_stop` (kills
+  the task's process group, returns its final output) manage it. Tasks
+  still running when the session ends are killed and their final output
+  is summarised into the saved session transcript, so the work is never
+  lost silently. 5 new selftests (224 total).
 - The context guard budget follows the provider (fixes #135). The
   150k budget was hard-coded in `_guard_context`, `_compact_context` and
   `agent_turn`, so small-window models such as Ollama's qwen2.5-coder

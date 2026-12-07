@@ -196,6 +196,17 @@ python3 -m unittest tests.selftest   # 170 tests, no network or API key —
                                      # real loop and tools end to end
 ```
 
+### Continuous integration
+
+`.github/workflows/selftest.yml` runs the full selftest on every push
+to `main` and on every pull request, on Python 3.9 (oldest supported)
+and 3.14 (current) on Linux. The suite needs no network, API key, or
+third-party packages, so the workflow installs nothing and caches
+nothing; a run takes about a minute. To make failures block merge, a
+maintainer enables both matrix checks as required status checks: repo
+Settings → Branches → branch protection for `main` → Require status
+checks → `selftest (3.9)` and `selftest (3.14)`.
+
 ## Roadmap
 
 - Dataset mining from verified merged PRs → LoRA fine-tune of an

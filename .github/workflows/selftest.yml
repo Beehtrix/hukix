@@ -1,0 +1,32 @@
+# Runs the full selftest on every push to main and on every pull request.
+# The suite needs no network, API key, or third-party packages, so this
+# workflow installs nothing and caches nothing — a run takes about a
+# minute. See the "Continuous integration" note in the README.
+name: selftest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported Python (see requires-python in pyproject.toml)
+        # and the current release, on Linux.
+        python-version: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run selftest
+        run: python3 -m unittest tests.selftest

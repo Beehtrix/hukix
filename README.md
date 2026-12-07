@@ -111,7 +111,7 @@ at startup and after `/clear`, for reproducibility.
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files |
-| `list_files` / `grep` | Project navigation and regex search |
+| `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `run_shell` | Shell commands — approval first unless allowed by config |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |

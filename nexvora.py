@@ -78,6 +78,12 @@ TURN_COMPLETED = "completed"
 TURN_STEP_CAP = "step_cap"
 TURN_PROVIDER_ERROR = "provider_error"
 TURN_INTERRUPTED = "interrupted"
+TURN_MALFORMED_CALL = "malformed_call"
+
+# Requeries: how many times a turn re-asks the model after a tool call
+# whose arguments were not valid JSON. The model gets a targeted correction
+# each time; once the cap is spent the turn fails with TURN_MALFORMED_CALL.
+MAX_REQUERIES = 2
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -2725,6 +2731,22 @@ _PROVIDER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "Chrome/131.0.0.0 Safari/537.36")
 
 
+def _decode_call_args(raw):
+    """Decode a tool call's JSON arguments. Returns (args, error).
+
+    ``error`` is None when the arguments are a JSON object; otherwise it
+    describes what was wrong, and ``args`` is an empty dict placeholder that
+    must not be executed.
+    """
+    try:
+        args = json.loads(raw or "{}")
+    except json.JSONDecodeError as e:
+        return {}, "not valid JSON (%s)" % e.msg
+    if not isinstance(args, dict):
+        return {}, "expected a JSON object, got %s" % type(args).__name__
+    return args, None
+
+
 def _parse_retry_after(value, now=None):
     """Retry-After header value -> seconds to wait, or None if unusable.
 
@@ -3003,8 +3025,18 @@ class AnthropicProvider:
             if block.get("type") == "text":
                 text += block.get("text", "")
             elif block.get("type") == "tool_use":
-                calls.append({"id": block["id"], "name": block["name"],
-                              "args": block.get("input") or {}})
+                # the API hands input over already parsed; anything that is
+                # not an object is malformed and must not be executed
+                raw_input = block.get("input")
+                if raw_input is None:
+                    raw_input = {}
+                call = {"id": block["id"], "name": block["name"],
+                        "args": raw_input if isinstance(raw_input, dict) else {}}
+                if not isinstance(raw_input, dict):
+                    call["args_error"] = ("expected a JSON object, got %s"
+                                          % type(raw_input).__name__)
+                    call["args_raw"] = json.dumps(raw_input)
+                calls.append(call)
         usage = data.get("usage") or {}
         return {"text": text, "tool_calls": calls,
                 "usage": {"input": usage.get("input_tokens", 0),
@@ -3041,11 +3073,12 @@ class AnthropicProvider:
                     cur["args_str"] += d.get("partial_json", "")
             elif kind == "content_block_stop":
                 if cur is not None:
-                    try:
-                        args = json.loads(cur["args_str"] or "{}")
-                    except json.JSONDecodeError:
-                        args = {}
-                    calls.append({"id": cur["id"], "name": cur["name"], "args": args})
+                    args, err = _decode_call_args(cur["args_str"])
+                    call = {"id": cur["id"], "name": cur["name"], "args": args}
+                    if err:
+                        call["args_error"] = err
+                        call["args_raw"] = cur["args_str"]
+                    calls.append(call)
                     cur = None
             elif kind == "message_delta":
                 u = ev.get("usage") or {}
@@ -3106,11 +3139,12 @@ class OpenAIProvider:
         calls = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            calls.append({"id": tc.get("id", ""), "name": fn.get("name", ""), "args": args})
+            args, err = _decode_call_args(fn.get("arguments"))
+            call = {"id": tc.get("id", ""), "name": fn.get("name", ""), "args": args}
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = fn.get("arguments") or ""
+            calls.append(call)
         usage = data.get("usage") or {}
         return {"text": msg.get("content") or "", "tool_calls": calls,
                 "usage": {"input": usage.get("prompt_tokens", 0),
@@ -3151,11 +3185,12 @@ class OpenAIProvider:
         calls = []
         for idx in sorted(pending):
             slot = pending[idx]
-            try:
-                args = json.loads(slot["args_str"] or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            calls.append({"id": slot["id"], "name": slot["name"], "args": args})
+            args, err = _decode_call_args(slot["args_str"])
+            call = {"id": slot["id"], "name": slot["name"], "args": args}
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = slot["args_str"]
+            calls.append(call)
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
@@ -3539,16 +3574,49 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     return True
 
 
+def _expected_params(name):
+    """Human-readable parameter list for a tool, from its spec, or None."""
+    for t in all_tool_specs():
+        if t.get("name") == name:
+            props, required = _spec_schema(t)
+            if not props:
+                return "no parameters"
+            parts = []
+            for p in props:
+                parts.append("%s (required)" % p if p in required else p)
+            return ", ".join(parts)
+    return None
+
+
+def _malformed_call_message(tc):
+    """Targeted correction sent back to the model for an unparseable call."""
+    raw = (tc.get("args_raw") or "")
+    if len(raw) > 300:
+        raw = raw[:300] + "..."
+    params = _expected_params(tc["name"])
+    if params:
+        expected = ("Expected: a JSON object with the parameters %s."
+                    % params)
+    else:
+        expected = "Expected: a JSON object matching the tool's parameter schema."
+    return ("error: malformed tool call for %s: its arguments were %s. "
+            "%s Received: %r. Re-issue the call with valid JSON arguments."
+            % (tc["name"], tc["args_error"], expected, raw))
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
     Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
     the agent finishes its turn normally, "step_cap" when it stops after
-    ``max_steps`` without finishing. Provider failures raise (ToolError or
+    ``max_steps`` without finishing, "malformed_call" when tool calls stay
+    unparseable after MAX_REQUERIES requeries (``ctx.last_turn_requeries``
+    counts the requeries made this turn). Provider failures raise (ToolError or
     the provider's own exception) and leave the outcome unset.
     """
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
+    ctx.last_turn_requeries = 0
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
@@ -3593,11 +3661,31 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
             final_text = resp["text"]
         if not resp["tool_calls"]:
             break
+        malformed = []
         for tc in resp["tool_calls"]:
-            ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-            result = run_tool(ctx, tc["name"], tc["args"])
+            if tc.get("args_error"):
+                # Unparseable call: not a tool execution error. Do not run
+                # it; tell the model exactly what was wrong and requery.
+                malformed.append(tc)
+                result = _malformed_call_message(tc)
+                debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
+            else:
+                ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+                result = run_tool(ctx, tc["name"], tc["args"])
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
+        if malformed:
+            if ctx.last_turn_requeries >= MAX_REQUERIES:
+                ctx.last_turn_outcome = TURN_MALFORMED_CALL
+                ctx.print_fn("(stopped: %d malformed tool call(s) after %d requeries)"
+                             % (len(malformed), MAX_REQUERIES))
+                break
+            ctx.last_turn_requeries += 1
+            debug_log("requery", "%d/%d after %s" % (
+                ctx.last_turn_requeries, MAX_REQUERIES,
+                ", ".join(tc["name"] for tc in malformed)))
+            ctx.print_fn("  (requery %d/%d: malformed tool call)"
+                         % (ctx.last_turn_requeries, MAX_REQUERIES))
     else:
         ctx.last_turn_outcome = TURN_STEP_CAP
         ctx.print_fn("(stopped after %d steps)" % max_steps)
@@ -4403,6 +4491,8 @@ def main(argv=None):
             outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if outcome == TURN_STEP_CAP:
                 exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_MALFORMED_CALL:
+                exit_code = EXIT_PROVIDER_ERROR
             save_session("last", messages, root=ctx.root)
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
@@ -4418,10 +4508,14 @@ def main(argv=None):
             print("error: %s" % e, file=sys.stderr)
         if json_mode:
             print(json.dumps({"outcome": outcome, "exit_code": exit_code,
-                              "text": final_text}))
+                              "text": final_text,
+                              "requeries": getattr(ctx, "last_turn_requeries", 0)}))
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing"
                   % max_steps, file=sys.stderr)
+        elif outcome == TURN_MALFORMED_CALL:
+            print("error: model kept emitting malformed tool calls after %d requeries"
+                  % MAX_REQUERIES, file=sys.stderr)
         return exit_code
 
     session = ReplSession(provider, ctx, messages, system, commands, max_steps)

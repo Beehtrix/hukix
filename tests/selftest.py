@@ -2799,5 +2799,80 @@ class TestOneShotExitCodes(unittest.TestCase):
         self.assertEqual(ctx2.last_turn_outcome, "step_cap")
 
 
+
+class _GarbageThenValidProvider:
+    """Scripted provider: each step is a list of tool calls. Records the
+    messages it was sent so tests can check the correction it received."""
+    name = "mock"
+    model = "mock-1"
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+        self.seen = []
+
+    def chat(self, system, messages):
+        self.seen.append([m.get("content") for m in messages
+                          if m.get("role") == "tool"])
+        if not self.steps:
+            return {"text": "done", "tool_calls": []}
+        return {"text": "", "tool_calls": self.steps.pop(0)}
+
+
+def _garbage_call(cid):
+    return {"id": cid, "name": "read_file", "args": {},
+            "args_error": "not valid JSON (Expecting ',' delimiter)",
+            "args_raw": '{"path": "hello.txt"'}
+
+
+class TestMalformedToolCallRequery(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hi there\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unparseable_args_are_classified(self):
+        args, err = la._decode_call_args('{"path": "x"')
+        self.assertEqual(args, {})
+        self.assertIn("not valid JSON", err)
+        self.assertEqual(la._decode_call_args('["a"]')[1],
+                         "expected a JSON object, got list")
+        self.assertEqual(la._decode_call_args('{"path": "x"}'), ({"path": "x"}, None))
+
+    def test_garbage_once_then_valid_call_recovers(self):
+        provider = _GarbageThenValidProvider([
+            [_garbage_call("c1")],
+            [call("c2", "read_file", {"path": "hello.txt"})],
+        ])
+        ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        messages = []
+        final = la.agent_turn(provider, ctx, messages, "read it")
+        # the garbage call must not run with {} (base executed read_file({}))
+        first_result = [m["content"] for m in messages if m.get("role") == "tool"][0]
+        self.assertIn("malformed tool call for read_file", first_result)
+        self.assertNotIn("hi there", first_result)
+        self.assertEqual(final, "done")
+        self.assertEqual(ctx.last_turn_outcome, "completed")
+        self.assertEqual(ctx.last_turn_requeries, 1)
+        # the model was told what was wrong, not handed a generic error
+        correction = provider.seen[1][0]
+        self.assertIn("malformed tool call for read_file", correction)
+        self.assertIn("not valid JSON", correction)
+        self.assertIn("path (required)", correction)
+        self.assertNotIn("hi there", correction)
+
+    def test_requery_cap_fails_turn(self):
+        provider = _GarbageThenValidProvider([
+            [_garbage_call("c1")], [_garbage_call("c2")], [_garbage_call("c3")],
+        ])
+        ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.agent_turn(provider, ctx, [], "read it")
+        self.assertEqual(ctx.last_turn_outcome, "malformed_call")
+        self.assertEqual(ctx.last_turn_requeries, la.MAX_REQUERIES)
+        self.assertEqual(len(provider.seen), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

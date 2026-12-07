@@ -269,11 +269,29 @@ TOOL_SPECS = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file).",
+        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop.",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run"},
+            "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id immediately (default false)"},
         },
         "required": ["command"],
+    },
+    {
+        "name": "task_output",
+        "description": "Read a background shell task's captured output (combined stdout+stderr). Pass the offset from a previous call to read only new output; the reply reports the new offset. A finished task reports its exit code.",
+        "properties": {
+            "task_id": {"type": "string", "description": "Background task id from run_shell, e.g. 'bg-1'"},
+            "offset": {"type": "integer", "description": "Character offset to read from (default 0)"},
+        },
+        "required": ["task_id"],
+    },
+    {
+        "name": "task_stop",
+        "description": "Stop a running background shell task (kills its process group) and return its final output.",
+        "properties": {
+            "task_id": {"type": "string", "description": "Background task id from run_shell, e.g. 'bg-1'"},
+        },
+        "required": ["task_id"],
     },
     {
         "name": "scaffold_project",
@@ -521,6 +539,12 @@ class Context:
         # Disable with "require_prior_read": false in .nexvora.json.
         self.require_prior_read = require_prior_read
         self.read_registry = {}
+        # Background shell tasks (issue #17): run_shell with
+        # run_in_background stores the live Popen here, keyed by task
+        # id ("bg-1", "bg-2", ...). finish_background_tasks kills any
+        # still running when the session ends.
+        self.background_tasks = {}
+        self._bg_task_seq = 0
 
     @staticmethod
     def _file_stamp(path):
@@ -1872,7 +1896,7 @@ def _shell_allowlisted(command, allow_shell):
             and not _shell_has_chaining(command))
 
 
-def tool_run_shell(ctx, command):
+def tool_run_shell(ctx, command, run_in_background=False):
     allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
         ctx.print_fn("[shell] %s" % command)
@@ -1884,6 +1908,8 @@ def tool_run_shell(ctx, command):
             return "user declined to run this command"
     if allowed and not ctx.auto_yes:
         ctx.print_fn("[shell · allowlisted] %s" % command)
+    if run_in_background:
+        return _bg_start(ctx, command)
     try:
         proc = subprocess.run(command, shell=True, cwd=str(ctx.root),
                               capture_output=True, text=True, timeout=ctx.shell_timeout)
@@ -1891,6 +1917,183 @@ def tool_run_shell(ctx, command):
         raise ToolError("command timed out after %ds" % ctx.shell_timeout)
     out = (proc.stdout or "") + (proc.stderr or "")
     return _truncate("exit code %d\n%s" % (proc.returncode, out.strip() or "(no output)"))
+
+
+# --------------------------------------------------------------------------
+# Background shell tasks (issue #17)
+#
+# run_shell with run_in_background starts the command in its own
+# process group with stdout+stderr captured to a per-task temp file and
+# returns a task id at once, so a dev server, long build or test watcher
+# never blocks the turn. task_output reads the captured output
+# incrementally (pass back the offset it returns); task_stop kills the
+# task. finish_background_tasks kills anything still running when the
+# session ends and appends a summary of each task's final output to the
+# session transcript, so a background task's work is never lost
+# silently. A finished task's output file is removed once summarised.
+# --------------------------------------------------------------------------
+
+
+def _bg_kill(proc):
+    """Terminate a background process (whole group on POSIX), escalating
+    to SIGKILL when it does not die promptly. Never raises."""
+    try:
+        if os.name == "nt":
+            proc.terminate()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _bg_start(ctx, command):
+    ctx._bg_task_seq += 1
+    task_id = "bg-%d" % ctx._bg_task_seq
+    fd, outfile = tempfile.mkstemp(prefix="nexvora-bg-", suffix=".log")
+    fh = os.fdopen(fd, "wb")
+    try:
+        kwargs = {"shell": True, "cwd": str(ctx.root),
+                  "stdout": fh, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(command, **kwargs)
+    except Exception:
+        fh.close()
+        try:
+            os.unlink(outfile)
+        except OSError:
+            pass
+        raise
+    fh.close()
+    ctx.background_tasks[task_id] = {
+        "id": task_id, "command": command, "proc": proc,
+        "outfile": outfile, "status": "running", "exit_code": None,
+        "output_read": False,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    ctx.print_fn("[shell · background %s] %s" % (task_id, command))
+    return ("started background task %s: %s\n"
+            "Use task_output with task_id %s to read its output, "
+            "task_stop to stop it." % (task_id, command, task_id))
+
+
+def _bg_refresh(task):
+    """Fold a finished process into the task record (idempotent)."""
+    if task["status"] == "running" and task["proc"].poll() is not None:
+        task["status"] = "finished"
+        task["exit_code"] = task["proc"].returncode
+    return task
+
+
+def _bg_read_output(task):
+    try:
+        return Path(task["outfile"]).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _bg_get(ctx, task_id):
+    task = ctx.background_tasks.get(task_id)
+    if task is None:
+        raise ToolError("no background task %r" % (task_id,))
+    return task
+
+
+def tool_task_output(ctx, task_id, offset=0):
+    task = _bg_refresh(_bg_get(ctx, task_id))
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        raise ToolError("task_output offset must be an integer")
+    text = _bg_read_output(task)
+    if offset < 0:
+        offset = 0
+    chunk = text[offset:]
+    if task["status"] == "finished":
+        task["output_read"] = True
+    status = task["status"]
+    if status == "finished":
+        status += " (exit code %d)" % task["exit_code"]
+    header = ("task %s (%s): %s\noutput (chars %d..%d of %d):"
+              % (task_id, task["command"], status,
+                 offset, offset + len(chunk), len(text)))
+    return _truncate(header + "\n" + (chunk or "(no new output)"))
+
+
+def tool_task_stop(ctx, task_id):
+    task = _bg_refresh(_bg_get(ctx, task_id))
+    if task["status"] != "running":
+        return ("task %s (%s) already %s (exit code %s)"
+                % (task_id, task["command"], task["status"],
+                   task["exit_code"]))
+    _bg_kill(task["proc"])
+    task["status"] = "stopped"
+    task["exit_code"] = task["proc"].returncode
+    task["output_read"] = True
+    tail = _bg_read_output(task)[-2000:]
+    return ("stopped task %s (%s); exit code %s\nfinal output:\n%s"
+            % (task_id, task["command"], task["exit_code"],
+               tail or "(no output)"))
+
+
+def finish_background_tasks(ctx, messages=None):
+    """Kill every still-running background task and summarise each
+    task's final output. When `messages` is given, the summary is
+    appended to the session transcript as an assistant message, so the
+    work is preserved; otherwise the tasks are just stopped. Returns
+    the summary text (\"\" when there were no tasks)."""
+    if not ctx.background_tasks:
+        return ""
+    lines = ["[background tasks finished at session end]"]
+    for task_id in sorted(ctx.background_tasks,
+                          key=lambda t: int(t.split("-")[1])):
+        task = _bg_refresh(ctx.background_tasks[task_id])
+        if task["status"] == "running":
+            _bg_kill(task["proc"])
+            task["status"] = "killed"
+            task["exit_code"] = task["proc"].returncode
+        if task["status"] == "finished" and task["output_read"]:
+            continue  # the model already read this one's final output
+        tail = _bg_read_output(task)[-2000:]
+        lines.append("- %s (%s): %s (exit code %s)"
+                     % (task_id, task["command"], task["status"],
+                        task["exit_code"]))
+        lines.append("  final output:\n%s" % (tail or "  (no output)"))
+        try:
+            os.unlink(task["outfile"])
+        except OSError:
+            pass
+        task["output_read"] = True
+    summary = "\n".join(lines)
+    if messages is not None and len(lines) > 1:
+        messages.append({"role": "assistant", "content": summary})
+    return summary if len(lines) > 1 else ""
 
 
 def _find_scanner(ctx):
@@ -1990,8 +2193,13 @@ def _run_child_agent(ctx, task, steps, index=None):
               "finish with a concise summary of what you found or did — that "
               "summary is all the main agent will see.")
     child_messages = []
-    return agent_turn(provider, child, child_messages, task,
-                      max_steps=steps, system=system)
+    try:
+        return agent_turn(provider, child, child_messages, task,
+                          max_steps=steps, system=system)
+    finally:
+        # A child's background tasks die with the child, not with the
+        # parent session (issue #17).
+        finish_background_tasks(child)
 
 
 def tool_spawn_agent(ctx, task, max_steps=20):
@@ -2348,6 +2556,9 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
             # One job's unexpected failure must not abort the run:
             # record it like any other per-job error and keep going.
             status, summary = "error", "unexpected error: %s" % e
+        finally:
+            # A job's background tasks die with the job (issue #17).
+            finish_background_tasks(ctx)
         stamp = now.isoformat(timespec="seconds")
         spec["last_run"] = stamp
         _save_automation(ctx, spec)
@@ -2406,6 +2617,8 @@ TOOL_FUNCS = {
     "list_files": tool_list_files,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
+    "task_output": tool_task_output,
+    "task_stop": tool_task_stop,
     "scaffold_project": tool_scaffold_project,
     "read_url": tool_read_url,
     "web_search": tool_web_search,
@@ -4397,6 +4610,9 @@ def handle_repl_command(line, session):
     """
     ctx = session.ctx
     if line in ("/exit", "/quit"):
+        # Background tasks die with the session; their final output is
+        # summarised into the transcript before it is saved (#17).
+        finish_background_tasks(ctx, session.messages)
         save_session("last", session.messages, root=ctx.root,
                      checkpoints=ctx.conversation_checkpoints,
                      file_checkpoints=ctx.checkpoints)
@@ -4785,12 +5001,14 @@ def main(argv=None):
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
+            finish_background_tasks(ctx, messages)
             save_session("last", messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints)
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
+            finish_background_tasks(ctx, messages)
             print("\n(interrupted)", file=sys.stderr)
         except ToolError as e:
             outcome = TURN_PROVIDER_ERROR
@@ -4819,6 +5037,7 @@ def main(argv=None):
             line = input("\nnexvora%s> " % (" [plan]" if ctx.plan_mode else "")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
+            finish_background_tasks(ctx)
             return 0
         if not line:
             continue

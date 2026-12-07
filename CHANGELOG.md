@@ -11,6 +11,13 @@
   `run_due_automations` also records any unexpected per-job exception
   as an error instead of aborting the remaining due jobs; the failed
   job's `last_run` is still stamped. 3 new selftests (166 total).
+- VS Code extension provider list now covers every CLI provider (fixes
+  #138). The `nexvora.provider` setting enum was missing moonshot, groq,
+  openrouter and mistral, so users on those providers could not select
+  them in VS Code and the extension silently launched with the agent
+  default. The enum now lists all ten CLI providers plus the empty
+  default, and a new selftest fails if the enum and `CONFIG_PROVIDERS`
+  ever drift apart again. 1 new selftest (169 total).
 - Skill-authoring guide (fixes #78). `docs/writing-skills.md` explains
   the SKILL.md format (frontmatter fields, folder vs flat layouts,
   supporting files), when the model loads a skill vs when the user runs

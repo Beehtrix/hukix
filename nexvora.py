@@ -221,9 +221,14 @@ TOOL_SPECS = [
     },
     {
         "name": "list_files",
-        "description": "List the files in a project directory (recursive, skipping .git, node_modules, __pycache__ and other noise). Defaults to the project root.",
+        "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
+                        "__pycache__ and other noise). Respects .gitignore by default. "
+                        "Accepts an optional glob pattern (e.g. src/**/*.py) matched against "
+                        "project-relative paths; include_ignored lists ignored files too."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
+            "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
+            "include_ignored": {"type": "boolean", "description": "Also list files matched by .gitignore (default false)"},
         },
         "required": [],
     },
@@ -862,19 +867,151 @@ def tool_move_file(ctx, src, dst):
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
+_LIST_FILES_CAP = 500
 
-def tool_list_files(ctx, path="."):
+
+def _glob_to_regex(pat):
+    """Translate one glob segment pattern to regex (`**` crosses directories)."""
+    out = []
+    i, n = 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if pat[i:i + 2] == "**":
+                if pat[i + 2:i + 3] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = pat.find("]", i)
+            if j == -1:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                out.append(pat[i:j + 1])
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
+
+
+def _gitignore_rules(root):
+    """Parse the project-root .gitignore into (negated, dir_only, regex) rules.
+
+    Supports blank lines, `#` comments, `!` negation, trailing `/`
+    (directory-only), a leading `/` or any `/` inside the pattern (anchored
+    to the root), and `*` / `?` / `**` globs. A pattern without a slash
+    matches that name at any depth. Only the root .gitignore is read.
+    Returns [] when there is no .gitignore.
+    """
+    rules = []
+    try:
+        lines = (Path(root) / ".gitignore").read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rules
+    for raw in lines:
+        line = raw.rstrip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:]
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line[:-1]
+        if not line:
+            continue
+        anchored = "/" in line
+        body = _glob_to_regex(line)
+        if anchored:
+            # A directory-only pattern matches a directory itself or
+            # something under it; a file with exactly that name is kept,
+            # which is why files get the stricter rx_file variant.
+            rx = re.compile("^" + body + r"(/.*)?$")
+            rx_file = re.compile("^" + body + (r"(/.*)$" if dir_only else r"(/.*)?$"))
+        else:
+            rx = re.compile(r"(^|/)" + body + r"(/.*)?$")
+            rx_file = re.compile(r"(^|/)" + body + (r"(/.*)$" if dir_only else r"(/.*)?$"))
+        rules.append((negated, rx, rx_file))
+    return rules
+
+
+def _is_ignored(rel_posix, is_dir, rules):
+    """True when a project-relative path is ignored; last matching rule wins."""
+    ignored = False
+    for negated, rx, rx_file in rules:
+        if (rx if is_dir else rx_file).search(rel_posix):
+            ignored = not negated
+    return ignored
+
+
+def _glob_match(pattern_rx, rel_posix, base_rel_posix):
+    """True when a compiled glob matches a project-relative path.
+
+    The pattern is tried against the project-relative path and, when the
+    listing is rooted at a subdirectory, against the path relative to that
+    directory too, so `list_files(path="src", pattern="*.py")` finds
+    `src/a.py` instead of requiring `src/*.py`. `**` crosses directories
+    and also matches zero directories, so `src/**/*.py` matches both
+    `src/a.py` and `src/deep/c.py`.
+    """
+    if pattern_rx.match(rel_posix):
+        return True
+    if base_rel_posix and base_rel_posix != ".":
+        prefix = base_rel_posix + "/"
+        if rel_posix.startswith(prefix):
+            return bool(pattern_rx.match(rel_posix[len(prefix):]))
+    return False
+
+
+def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
+    """List files under a project directory (recursive).
+
+    `pattern` is a glob matched against project-relative paths (e.g.
+    `src/**/*.py`); `.gitignore` rules are respected by default, and
+    `include_ignored` lists ignored files too. Output is sorted and
+    capped at _LIST_FILES_CAP files with a truncation notice.
+    """
     base = _resolve(ctx, path)
     if not base.is_dir():
         raise ToolError("not a directory: %s" % path)
+    rules = [] if include_ignored else _gitignore_rules(ctx.root)
+    base_rel = base.relative_to(ctx.root).as_posix()
+    pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
+                  if pattern else None)
     out = []
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
         for fn in sorted(filenames):
-            out.append(str((Path(dirpath) / fn).relative_to(ctx.root)))
-            if len(out) >= 500:
-                out.append("... [listing capped at 500 files]")
-                return "\n".join(out)
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            if pattern_rx and not _glob_match(pattern_rx, rel, base_rel):
+                continue
+            out.append(rel)
+    out.sort()
+    if len(out) > _LIST_FILES_CAP:
+        out = out[:_LIST_FILES_CAP]
+        out.append("... [listing capped at %d files]" % _LIST_FILES_CAP)
     return "\n".join(out) or "(no files)"
 
 
@@ -3163,7 +3300,10 @@ def _describe_call(name, args):
     if name == "loophalt_scan":
         return "loophalt scan %s" % args.get("path", ".")
     if name == "list_files":
-        return "list %s" % args.get("path", ".")
+        desc = "list %s" % args.get("path", ".")
+        if args.get("pattern"):
+            desc += " %s" % args["pattern"]
+        return desc
     return name
 
 

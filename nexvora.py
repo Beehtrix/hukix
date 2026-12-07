@@ -38,7 +38,9 @@ Scanner: https://github.com/loophalt/loophalt
 """
 
 import argparse
+import base64
 import codecs
+import copy
 import difflib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -494,7 +496,13 @@ class Context:
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
         self.hooks = dict(hooks or {})
-        self.checkpoints = []  # [(path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
+        self.checkpoints = []  # [(seq, path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
+        self._file_checkpoint_seq = 0
+        # Conversation checkpoints (fixes #10): one snapshot per user turn,
+        # pairing the message state with the file-checkpoint seq at that
+        # moment, so /rewind can restore both sides together.
+        self.conversation_checkpoints = []
+        self._conversation_checkpoint_seq = 0
         self.todos = []
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
@@ -514,20 +522,68 @@ class Context:
             old = p.read_bytes() if p.is_file() else None
         except OSError:
             old = None
-        self.checkpoints.append((str(p), old))
+        self._record_file_checkpoint(str(p), old)
+
+    def _record_file_checkpoint(self, path, old):
+        self._file_checkpoint_seq += 1
+        self.checkpoints.append((self._file_checkpoint_seq, path, old))
         if len(self.checkpoints) > 100:
             self.checkpoints = self.checkpoints[-100:]
 
     def record_move(self, src, dst):
         """Record a move so one /undo moves the file back (fixes #27)."""
-        self.checkpoints.append((str(dst), ("__moved_from__", str(src))))
-        if len(self.checkpoints) > 100:
-            self.checkpoints = self.checkpoints[-100:]
+        self._record_file_checkpoint(str(dst), ("__moved_from__", str(src)))
+
+    def snapshot_conversation(self, messages, label=""):
+        """Snapshot (messages + file-snapshot id) before a user turn (#10).
+
+        The file side is identified by the current file-checkpoint seq:
+        rewinding undoes every file checkpoint recorded after it, in
+        reverse order, which restores each touched file to the state it
+        had when this snapshot was taken.
+        """
+        self._conversation_checkpoint_seq += 1
+        checkpoint = {
+            "id": self._conversation_checkpoint_seq,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "label": " ".join(str(label or "").split())[:120],
+            "messages": copy.deepcopy(messages),
+            "file_snapshot_id": self._file_checkpoint_seq,
+        }
+        self.conversation_checkpoints.append(checkpoint)
+        if len(self.conversation_checkpoints) > 50:
+            self.conversation_checkpoints = self.conversation_checkpoints[-50:]
+        return checkpoint
+
+    def rewind_to(self, checkpoint_id, messages):
+        """Restore messages and files to a conversation checkpoint (#10).
+
+        File checkpoints recorded after the snapshot are undone newest
+        first; ``messages`` is replaced in place with the snapshot copy.
+        Checkpoints after the target belong to the abandoned branch and
+        are dropped. Returns {"checkpoint": cp, "undone": [messages]}.
+        """
+        target = None
+        for checkpoint in self.conversation_checkpoints:
+            if checkpoint.get("id") == checkpoint_id:
+                target = checkpoint
+                break
+        if target is None:
+            raise ToolError("no conversation checkpoint %r" % (checkpoint_id,))
+        undone = []
+        while (self.checkpoints
+               and self.checkpoints[-1][0] > target.get("file_snapshot_id", 0)):
+            undone.append(self.undo_last())
+        messages[:] = copy.deepcopy(target.get("messages") or [])
+        self.conversation_checkpoints = [
+            c for c in self.conversation_checkpoints
+            if c.get("id", 0) <= checkpoint_id]
+        return {"checkpoint": target, "undone": undone}
 
     def undo_last(self):
         if not self.checkpoints:
             return "nothing to undo"
-        path, old = self.checkpoints.pop()
+        _seq, path, old = self.checkpoints.pop()
         p = Path(path)
         if old is None:
             try:
@@ -3617,6 +3673,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
+    # Conversation checkpoint for this turn (fixes #10): snapshot the
+    # message state and file-checkpoint seq before the turn starts, so
+    # /rewind can undo the whole turn, files included.
+    snapshot = getattr(ctx, "snapshot_conversation", None)
+    if snapshot is not None:
+        snapshot(messages, user_text)
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
@@ -3765,26 +3827,85 @@ def _session_dir():
     return d
 
 
-def save_session(name, messages, root=None):
+def _serialize_file_checkpoints(checkpoints):
+    """File-checkpoint stack -> JSON-safe list (old bytes as base64)."""
+    out = []
+    for seq, path, old in checkpoints or []:
+        entry = {"seq": seq, "path": path, "old_b64": None,
+                 "moved_from": None}
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            entry["moved_from"] = old[1]
+        elif old is not None:
+            raw = old if isinstance(old, bytes) else str(old).encode("utf-8")
+            entry["old_b64"] = base64.b64encode(raw).decode("ascii")
+        out.append(entry)
+    return out
+
+
+def _deserialize_file_checkpoints(entries):
+    out = []
+    for entry in entries or []:
+        if not isinstance(entry, dict) or "path" not in entry:
+            continue
+        if entry.get("moved_from"):
+            old = ("__moved_from__", entry["moved_from"])
+        elif entry.get("old_b64") is not None:
+            try:
+                old = base64.b64decode(entry["old_b64"])
+            except (ValueError, TypeError):
+                continue
+        else:
+            old = None
+        out.append((int(entry.get("seq") or 0), entry["path"], old))
+    return out
+
+
+def save_session(name, messages, root=None, checkpoints=None,
+                 file_checkpoints=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     payload = {"version": VERSION, "messages": messages,
                "root": str(Path(root).resolve()) if root else None,
-               "saved_at": datetime.now().isoformat(timespec="seconds")}
+               "saved_at": datetime.now().isoformat(timespec="seconds"),
+               "checkpoints": copy.deepcopy(checkpoints or []),
+               "file_checkpoints": _serialize_file_checkpoints(
+                   file_checkpoints)}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
 
 
-def load_session(name):
+def load_session_data(name):
+    """Full saved-session payload (messages, checkpoints, ...), or None."""
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data.get("messages") or []
     except (OSError, json.JSONDecodeError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def load_session(name):
+    data = load_session_data(name)
+    if data is None:
+        return None
+    return data.get("messages") or []
+
+
+def restore_session_checkpoints(ctx, data):
+    """Load conversation + file checkpoints from a session payload (#10)."""
+    if not data:
+        return
+    ctx.conversation_checkpoints = copy.deepcopy(data.get("checkpoints") or [])
+    ctx._conversation_checkpoint_seq = max(
+        [c.get("id", 0) for c in ctx.conversation_checkpoints
+         if isinstance(c, dict)] or [0])
+    ctx.checkpoints = _deserialize_file_checkpoints(
+        data.get("file_checkpoints"))
+    ctx._file_checkpoint_seq = max(
+        [seq for seq, _path, _old in ctx.checkpoints] or [0])
 
 
 def latest_session_for_root(root):
@@ -4127,6 +4248,7 @@ REPL_COMMANDS = [
     ("/model [name]", "show the current model, or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
+    ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context into a short summary"),
     ("/skills", "list project skills"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
@@ -4215,7 +4337,9 @@ def handle_repl_command(line, session):
     """
     ctx = session.ctx
     if line in ("/exit", "/quit"):
-        save_session("last", session.messages, root=ctx.root)
+        save_session("last", session.messages, root=ctx.root,
+                     checkpoints=ctx.conversation_checkpoints,
+                     file_checkpoints=ctx.checkpoints)
         return "exit"
     if line == "/help":
         for name, desc in REPL_COMMANDS:
@@ -4240,6 +4364,33 @@ def handle_repl_command(line, session):
     if line == "/undo":
         print(ctx.undo_last())
         return True
+    if line == "/rewind" or line.startswith("/rewind "):
+        arg = line[len("/rewind"):].strip()
+        if not arg:
+            if not ctx.conversation_checkpoints:
+                print("No conversation checkpoints yet.")
+            for checkpoint in ctx.conversation_checkpoints:
+                print("%d  %s  %d messages  %s"
+                      % (checkpoint.get("id"),
+                         checkpoint.get("created_at", ""),
+                         len(checkpoint.get("messages") or []),
+                         checkpoint.get("label", "")))
+            return True
+        try:
+            checkpoint_id = int(arg)
+        except ValueError:
+            print("error: /rewind needs a checkpoint id (see /rewind)")
+            return True
+        try:
+            result = ctx.rewind_to(checkpoint_id, session.messages)
+        except ToolError as e:
+            print("error: %s" % e)
+            return True
+        for note in result["undone"]:
+            print(note)
+        print("Rewound to checkpoint %d (%d messages)."
+              % (checkpoint_id, len(session.messages)))
+        return True
     if line == "/compact" or line.startswith("/compact "):
         focus = line[len("/compact"):].strip()
         before_messages = len(session.messages)
@@ -4257,6 +4408,7 @@ def handle_repl_command(line, session):
         return True
     if line == "/clear":
         session.messages.clear()
+        ctx.conversation_checkpoints = []
         ctx.skills = load_skills(ctx.root)
         session.commands = load_commands(ctx.root)
         session.system = build_system_prompt(ctx)
@@ -4274,15 +4426,18 @@ def handle_repl_command(line, session):
                   "this session." % (name, session.provider.name))
         return True
     if line == "/save" or line.startswith("/save "):
-        print("Saved to %s" % save_session(line[5:].strip() or "last",
-                                           session.messages, root=ctx.root))
+        print("Saved to %s" % save_session(
+            line[5:].strip() or "last", session.messages, root=ctx.root,
+            checkpoints=ctx.conversation_checkpoints,
+            file_checkpoints=ctx.checkpoints))
         return True
     if line == "/resume" or line.startswith("/resume "):
-        loaded = load_session(line[7:].strip() or "last")
-        if loaded is None:
+        data = load_session_data(line[7:].strip() or "last")
+        if data is None:
             print("No such saved session.")
         else:
-            session.messages[:] = loaded
+            session.messages[:] = data.get("messages") or []
+            restore_session_checkpoints(ctx, data)
             print("Resumed (%d messages)." % len(session.messages))
         return True
     if line == "/scan" or line.startswith("/scan "):
@@ -4302,6 +4457,67 @@ def handle_repl_command(line, session):
             print("(custom command /%s)" % name)
             return expanded
     return False
+
+
+def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
+               print_fn=None):
+    """--rewind flow (fixes #10): list checkpoints, restore both sides.
+
+    Restoring writes the rewound state to a NEW session file
+    (fork-<id>-<timestamp>) and leaves the original session untouched,
+    so forking is: rewind, then continue with --resume <fork name>.
+    File changes made after the checkpoint are undone on disk.
+    Returns a process exit code.
+    """
+    print_fn = print_fn or print
+    input_fn = input_fn or input
+    data = load_session_data(session_name)
+    if data is None:
+        print_fn("error: no saved session named %r" % (session_name or "last"))
+        return 2
+    checkpoints = data.get("checkpoints") or []
+    if not checkpoints:
+        print_fn("No conversation checkpoints in session %r."
+                 % (session_name or "last"))
+        return 0
+    for checkpoint in checkpoints:
+        print_fn("%d  %s  %d messages  %s"
+                 % (checkpoint.get("id"), checkpoint.get("created_at", ""),
+                    len(checkpoint.get("messages") or []),
+                    checkpoint.get("label", "")))
+    arg = str(checkpoint_arg or "").strip()
+    if not arg:
+        try:
+            arg = str(input_fn(
+                "Rewind to checkpoint id (blank to cancel): ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            arg = ""
+        if not arg:
+            print_fn("Rewind cancelled.")
+            return 0
+    try:
+        checkpoint_id = int(arg)
+    except ValueError:
+        print_fn("error: --rewind needs a checkpoint id from the list above")
+        return 2
+    messages = copy.deepcopy(data.get("messages") or [])
+    restore_session_checkpoints(ctx, data)
+    try:
+        result = ctx.rewind_to(checkpoint_id, messages)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    for note in result["undone"]:
+        print_fn(note)
+    fork_name = "fork-%d-%s" % (
+        checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"))
+    path = save_session(fork_name, messages, root=ctx.root,
+                        checkpoints=ctx.conversation_checkpoints,
+                        file_checkpoints=ctx.checkpoints)
+    print_fn("Rewound to checkpoint %d (%d messages). Fork saved to %s; "
+             "continue with --resume %s (original session untouched)."
+             % (checkpoint_id, len(messages), path, fork_name))
+    return 0
 
 
 def validate_config(root):
@@ -4351,6 +4567,8 @@ def main(argv=None):
     resume_group = ap.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
     resume_group.add_argument("--continue", dest="continue_session", action="store_true", help="resume the most recent session for this project directory")
+    ap.add_argument("--rewind", nargs="?", const="", default=None, metavar="ID",
+                    help="list conversation checkpoints in the saved session (--resume NAME, default: last), restore messages and files to checkpoint ID, save the result as a new fork session and exit")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
@@ -4416,6 +4634,17 @@ def main(argv=None):
         sys.stdout.flush()
     ctx.stream_fn = (lambda chunk: None) if json_mode else _stdout_stream
     max_steps = ns.max_steps or int(cfg.get("max_steps") or 40)
+    if ns.rewind is not None:
+        # No provider needed: rewinding is a local restore + fork.
+        if ns.prompt:
+            print("error: --rewind does not take a prompt", file=sys.stderr)
+            return 2
+        session_name = ns.resume or "last"
+        if ns.continue_session:
+            found = latest_session_for_root(ctx.root)
+            if found is not None:
+                session_name = found[0]
+        return run_rewind(ctx, session_name, ns.rewind)
     try:
         provider = make_provider(ns.provider or cfg.get("provider"),
                                  ns.model or cfg.get("model"))
@@ -4465,11 +4694,12 @@ def main(argv=None):
                                    " ".join(r["summary"].split())[:200]))
         return 0
     if ns.resume is not None:
-        loaded = load_session(ns.resume or "last")
-        if loaded is None:
+        data = load_session_data(ns.resume or "last")
+        if data is None:
             print("error: no saved session named %r" % (ns.resume or "last"), file=sys.stderr)
             return 2
-        messages = loaded
+        messages = data.get("messages") or []
+        restore_session_checkpoints(ctx, data)
         print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)))
     if ns.continue_session:
         found = latest_session_for_root(ctx.root)
@@ -4477,6 +4707,7 @@ def main(argv=None):
             print("No prior session for this project — starting fresh.")
         else:
             name, messages = found
+            restore_session_checkpoints(ctx, load_session_data(name))
             print("Resumed session %r (%d messages)." % (name, len(messages)))
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
@@ -4493,7 +4724,9 @@ def main(argv=None):
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
-            save_session("last", messages, root=ctx.root)
+            save_session("last", messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints)
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
@@ -4538,7 +4771,9 @@ def main(argv=None):
         try:
             agent_turn(session.provider, ctx, session.messages, line,
                        max_steps=session.max_steps, system=session.system)
-            save_session("last", session.messages, root=ctx.root)
+            save_session("last", session.messages, root=ctx.root,
+                         checkpoints=ctx.conversation_checkpoints,
+                         file_checkpoints=ctx.checkpoints)
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

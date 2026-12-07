@@ -7,6 +7,7 @@ nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
 nexvora --resume my-session                   # pick a saved session back up
+nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 nexvora --json "add a login form"             # one-shot with JSON output (below)
 nexvora --review [base]                       # review the current diff and exit
 nexvora --automate "check PRs every 15m"      # design + save an automation
@@ -15,6 +16,18 @@ nexvora config validate                       # check .nexvora.json without star
 ```
 
 Run `nexvora --help` for the full flag list.
+
+## Conversation checkpoints
+
+Every user turn snapshots the message state together with the file
+state, and the snapshots are saved with the session. `/rewind` in the
+REPL lists them and `/rewind <id>` restores messages and files to
+that point. `nexvora --rewind` does the same from the shell for the
+saved session (`--resume NAME` picks another one, default `last`):
+it lists the checkpoints, prompts for an id when none is given,
+undoes the file changes made after it, and saves the rewound state
+as a new `fork-<id>-<timestamp>` session — continue from there with
+`--resume fork-<id>-<timestamp>`. The original session is untouched.
 
 ## Exit codes (one-shot mode)
 

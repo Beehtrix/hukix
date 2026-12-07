@@ -564,8 +564,8 @@ class TestReplCommands(unittest.TestCase):
     def test_every_listed_command_is_dispatched(self):
         saved = []
         with patch.object(la, "save_session",
-                          side_effect=lambda n, m, root=None: saved.append(n) or "saved"), \
-             patch.object(la, "load_session", return_value=None):
+                          side_effect=lambda n, m, root=None, **kw: saved.append(n) or "saved"), \
+             patch.object(la, "load_session_data", return_value=None):
             for name, _desc in la.REPL_COMMANDS:
                 bare = name.split(" ", 1)[0]
                 result, _ = self._run(bare)
@@ -607,7 +607,7 @@ class TestReplCommands(unittest.TestCase):
     def test_exit_and_quit_save_and_end_session(self):
         saved = []
         with patch.object(la, "save_session",
-                          side_effect=lambda n, m, root=None: saved.append((n, list(m))) or "saved"):
+                          side_effect=lambda n, m, root=None, **kw: saved.append((n, list(m))) or "saved"):
             for line in ("/exit", "/quit"):
                 result, _ = self._run(line)
                 self.assertEqual(result, "exit")
@@ -2872,6 +2872,125 @@ class TestMalformedToolCallRequery(unittest.TestCase):
         self.assertEqual(ctx.last_turn_outcome, "malformed_call")
         self.assertEqual(ctx.last_turn_requeries, la.MAX_REQUERIES)
         self.assertEqual(len(provider.seen), 3)
+
+
+
+class TestConversationCheckpoints(unittest.TestCase):
+    """Conversation checkpoints (fixes #10): snapshot per user turn,
+    rewind restores messages and files together, --rewind forks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+        self.ctx.skills = {}
+        self.old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+
+    def tearDown(self):
+        if self.old_home is not None:
+            os.environ["HOME"] = self.old_home
+        else:
+            os.environ.pop("HOME", None)
+        self.tmp.cleanup()
+
+    def test_rewind_restores_messages_and_files(self):
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": "hi"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.txt", "content": "new"})
+        messages.append({"role": "user", "content": "change a"})
+        result = self.ctx.rewind_to(checkpoint["id"], messages)
+        self.assertEqual(messages, [{"role": "user", "content": "hello"},
+                                    {"role": "assistant", "content": "hi"}])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertEqual(len(result["undone"]), 2)
+        with self.assertRaises(la.ToolError):
+            self.ctx.rewind_to(999, messages)
+
+    def test_agent_turn_snapshots_each_turn(self):
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []},
+                                     {"text": "again", "tool_calls": []}])
+        messages = []
+        la.agent_turn(provider, self.ctx, messages, "first task")
+        la.agent_turn(provider, self.ctx, messages, "second task")
+        checkpoints = self.ctx.conversation_checkpoints
+        self.assertEqual([c["label"] for c in checkpoints],
+                         ["first task", "second task"])
+        self.assertEqual(checkpoints[0]["messages"], [])
+        self.assertEqual(len(checkpoints[1]["messages"]), 2)
+
+    def test_checkpoints_survive_session_roundtrip(self):
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        messages.append({"role": "user", "content": "change a"})
+        la.save_session("work", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints)
+        data = la.load_session_data("work")
+        self.assertEqual(data["checkpoints"][0]["label"], "change a")
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx2, data)
+        restored = list(data["messages"])
+        ctx2.rewind_to(checkpoint["id"], restored)
+        self.assertEqual(restored, [{"role": "user", "content": "hello"}])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+
+    def test_run_rewind_lists_restores_and_forks(self):
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        messages.append({"role": "user", "content": "change a"})
+        la.save_session("last", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints)
+        out = []
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        rc = la.run_rewind(ctx2, "last", str(checkpoint["id"]),
+                           print_fn=out.append)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("change a" in line for line in out))
+        self.assertTrue(any("--resume fork-" in line for line in out))
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        forks = list((self.root / ".nexvora" / "sessions").glob("fork-*.json"))
+        self.assertEqual(len(forks), 1)
+        fork_data = json.loads(forks[0].read_text(encoding="utf-8"))
+        self.assertEqual(fork_data["messages"],
+                         [{"role": "user", "content": "hello"}])
+        # The original session file is untouched by the fork.
+        self.assertEqual(len(la.load_session("last")), 2)
+
+    def test_repl_rewind_lists_and_restores(self):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        messages = [{"role": "user", "content": "hello"}]
+        checkpoint = self.ctx.snapshot_conversation(messages, "next")
+        messages.append({"role": "user", "content": "next"})
+        session = la.ReplSession(provider, self.ctx, messages,
+                                 la.build_system_prompt(self.ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/rewind", session))
+            self.assertTrue(la.handle_repl_command(
+                "/rewind %d" % checkpoint["id"], session))
+        self.assertIn("next", out.getvalue())
+        self.assertIn("Rewound to checkpoint", out.getvalue())
+        self.assertEqual(messages, [{"role": "user", "content": "hello"}])
 
 
 if __name__ == "__main__":

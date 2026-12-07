@@ -958,6 +958,80 @@ class TestV03Features(unittest.TestCase):
                 os.environ.pop("HOME", None)
 
 
+class TestListFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              input_fn=lambda prompt="": "y",
+                              print_fn=lambda *a: None)
+        for rel in ["src/a.py", "src/b.txt", "src/deep/c.py", "other.py",
+                    "a.log", "important.log", "generated/out.js", "docs/notes.tmp"]:
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x", encoding="utf-8")
+        (self.root / ".gitignore").write_text(
+            "*.log\ngenerated/\n!important.log\ndocs/*.tmp\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _list(self, **kwargs):
+        out = la.run_tool(self.ctx, "list_files", kwargs)
+        return out.splitlines() if out != "(no files)" else []
+
+    def test_glob_pattern_filters(self):
+        self.assertEqual(self._list(pattern="src/**/*.py"),
+                         ["src/a.py", "src/deep/c.py"])
+        self.assertEqual(self._list(pattern="**/*.py"),
+                         ["other.py", "src/a.py", "src/deep/c.py"])
+        # A bare *.py does not cross directories.
+        self.assertEqual(self._list(pattern="*.py"), ["other.py"])
+        self.assertEqual(self._list(pattern="src/*.txt"), ["src/b.txt"])
+
+    def test_pattern_relative_to_listed_directory(self):
+        self.assertEqual(self._list(path="src", pattern="*.py"), ["src/a.py"])
+        self.assertEqual(self._list(path="src"), ["src/a.py", "src/b.txt", "src/deep/c.py"])
+
+    def test_gitignore_respected_by_default(self):
+        out = self._list()
+        self.assertIn("other.py", out)
+        self.assertIn("src/a.py", out)
+        self.assertIn("important.log", out)  # negated back in
+        self.assertNotIn("a.log", out)
+        self.assertNotIn("generated/out.js", out)
+        self.assertNotIn("docs/notes.tmp", out)
+
+    def test_include_ignored_overrides_gitignore(self):
+        out = self._list(include_ignored=True)
+        self.assertIn("a.log", out)
+        self.assertIn("generated/out.js", out)
+        self.assertIn("docs/notes.tmp", out)
+        self.assertIn("important.log", out)
+
+    def test_dir_only_pattern_keeps_same_named_file(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text("build/\n", encoding="utf-8")
+            (Path(tmp) / "build").write_text("a file, not a dir", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {})
+            self.assertIn("build", out.splitlines())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_output_sorted_and_capped(self):
+        for name in ["z.py", "a.py", "m.py"]:
+            (self.root / name).write_text("x", encoding="utf-8")
+        out = self._list()
+        self.assertEqual(out, sorted(out))
+        for i in range(505):
+            (self.root / ("f%03d.py" % i)).write_text("x", encoding="utf-8")
+        out = self._list()
+        self.assertEqual(out[-1], "... [listing capped at 500 files]")
+        self.assertEqual(len(out), 501)
+
+
 class TestSystemPromptFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

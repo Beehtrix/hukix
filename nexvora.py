@@ -2169,6 +2169,7 @@ def _run_hook(ctx, hook_name):
 
 
 def run_tool(ctx, name, args):
+    debug_log("tool", _describe_call(name, args or {}))
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -2613,9 +2614,90 @@ def _retry_delay(attempt, retry_after=None, rand=None):
 
 
 def _retry_log(message):
-    """Retry diagnostics go to stderr only when NEXVORA_DEBUG is set."""
+    """Retry diagnostics: stderr when NEXVORA_DEBUG is set, plus the debug log."""
     if os.environ.get("NEXVORA_DEBUG"):
         print(message, file=sys.stderr)
+    debug_log("retry", message)
+
+
+# --------------------------------------------------------------------------
+# Debug logging (--debug-file / --verbose)
+# --------------------------------------------------------------------------
+# One timestamped, secret-redacted line per event: provider requests and
+# responses, retries, tool dispatch and compaction. Logging never changes
+# run behaviour and never raises: a logging failure is silently dropped.
+# Without --debug-file and without --verbose, debug_log is a no-op.
+
+_DEBUG_FH = None
+_DEBUG_VERBOSE = False
+
+
+def _redact_secrets(text):
+    """Replace secret values in a log line with [redacted].
+
+    Values of environment variables whose names look secret (KEY, TOKEN,
+    SECRET, PASSWORD) are replaced, as are Authorization header values and
+    Bearer tokens, so a debug log can be pasted into a bug report.
+    """
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if value and len(value) >= 8 and any(
+                word in upper for word in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            text = text.replace(value, "[redacted]")
+    text = re.sub(r"(Authorization:\s*)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(Bearer\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    return text
+
+
+def set_debug_sink(path=None, verbose=False):
+    """Route debug events to a file (appended) and/or stderr.
+
+    Returns True when a file sink was opened. A file that cannot be
+    opened warns on stderr and leaves stderr-only logging in place.
+    """
+    global _DEBUG_FH, _DEBUG_VERBOSE
+    close_debug_sink()
+    _DEBUG_VERBOSE = bool(verbose)
+    if path:
+        try:
+            _DEBUG_FH = open(path, "a", encoding="utf-8")
+        except OSError as e:
+            print("warning: cannot open --debug-file %s: %s" % (path, e),
+                  file=sys.stderr)
+            _DEBUG_FH = None
+    return _DEBUG_FH is not None
+
+
+def close_debug_sink():
+    """Close the debug file sink, if one is open (a no-op otherwise)."""
+    global _DEBUG_FH
+    if _DEBUG_FH is not None:
+        try:
+            _DEBUG_FH.close()
+        except OSError:
+            pass
+        _DEBUG_FH = None
+
+
+def debug_log(event, detail=""):
+    """Write one timestamped, secret-redacted debug line.
+
+    Goes to the --debug-file sink when one is open, and to stderr when
+    --verbose was given. Does nothing when neither is configured.
+    """
+    if _DEBUG_FH is None and not _DEBUG_VERBOSE:
+        return
+    line = "%s %s%s" % (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        event, (" " + detail) if detail else "")
+    line = _redact_secrets(line)
+    try:
+        if _DEBUG_FH is not None:
+            _DEBUG_FH.write(line + "\n")
+            _DEBUG_FH.flush()
+        if _DEBUG_VERBOSE:
+            print(line, file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _http_json(url, payload, headers, timeout=300, retries=3):
@@ -2628,6 +2710,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     raised immediately.
     """
     last_err = None
+    debug_log("provider request", "POST %s headers=%s"
+              % (url, ",".join(sorted(headers))))
     for attempt in range(retries + 1):
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
@@ -2638,24 +2722,29 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 try:
-                    return json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(resp.read().decode("utf-8"))
                 except (json.JSONDecodeError, UnicodeDecodeError) as e:
                     # A 200 with a non-JSON body (e.g. an HTML error page
                     # from a proxy) is a provider error, not a crash:
                     # retrying cannot help, so fail cleanly at once.
                     raise ToolError(
                         "provider returned invalid JSON: %s" % e)
+                debug_log("provider response", "ok")
+                return data
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:600]
             if e.code != 429 and e.code < 500:
+                debug_log("provider response", "error HTTP %d" % e.code)
                 raise ToolError("provider HTTP %d: %s" % (e.code, body))
             last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
+            debug_log("provider response", "error HTTP %d" % e.code)
             header = e.headers.get("Retry-After") if e.headers else None
             retry_after = _parse_retry_after(header)
             reason = "HTTP %d" % e.code
             if retry_after is not None:
                 reason += ", Retry-After honoured"
         except urllib.error.URLError as e:
+            debug_log("provider response", "error unreachable")
             last_err = ToolError("provider unreachable: %s" % e.reason)
         if attempt < retries:
             delay = _retry_delay(attempt, retry_after)
@@ -3287,6 +3376,8 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
         "content": ("[context compacted — summary of %d earlier messages]\n%s"
                     % (len(middle), summary)),
     }] + tail
+    debug_log("compaction", "summarised %d messages into %d chars"
+              % (len(middle), len(summary)))
     return True
 
 
@@ -3970,8 +4061,13 @@ def main(argv=None):
                     help="design one automation from a plain instruction using the model, save it, print the spec and exit")
     ap.add_argument("--run-automations", action="store_true",
                     help="run every due automation once (meant for cron / Task Scheduler) and exit")
+    ap.add_argument("--debug-file", default=None, metavar="PATH",
+                    help="append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to PATH; secrets are redacted")
+    ap.add_argument("--verbose", action="store_true",
+                    help="write debug events to stderr (see --debug-file)")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
     ns = ap.parse_args(args)
+    set_debug_sink(ns.debug_file, ns.verbose)
 
     try:
         cfg = load_config(ns.cwd)

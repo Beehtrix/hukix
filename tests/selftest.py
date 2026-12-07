@@ -1032,6 +1032,66 @@ class TestListFiles(unittest.TestCase):
         self.assertEqual(len(out), 501)
 
 
+class TestMemoryImports(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_import_replaces_line_with_file_content(self):
+        (self.root / "style.md").write_text("Write terse code.", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text(
+            "Project rules\n@style.md\nEnd.", encoding="utf-8")
+        name, text = la.load_memory(self.tmp)
+        self.assertEqual(name, "NEXVORA.md")
+        self.assertIn("Write terse code.", text)
+        self.assertNotIn("@style.md", text)
+        self.assertIn("Project rules", text)
+
+    def test_import_resolves_relative_to_memory_file(self):
+        sub = self.root / "docs"
+        sub.mkdir()
+        (sub / "details.md").write_text("Nested detail.", encoding="utf-8")
+        out = la.expand_memory_imports("@docs/details.md", self.tmp)
+        self.assertIn("Nested detail.", out)
+        self.assertNotIn("@docs", out)
+
+    def test_nested_imports_expand(self):
+        (self.root / "inner.md").write_text("Inner text.", encoding="utf-8")
+        (self.root / "outer.md").write_text(
+            "Outer start\n@inner.md\nOuter end.", encoding="utf-8")
+        out = la.expand_memory_imports("@outer.md", self.tmp)
+        self.assertIn("Outer start", out)
+        self.assertIn("Inner text.", out)
+        self.assertIn("Outer end", out)
+
+    def test_cycle_is_reported_not_recursed(self):
+        (self.root / "a.md").write_text("A\n@b.md", encoding="utf-8")
+        (self.root / "b.md").write_text("B\n@a.md", encoding="utf-8")
+        out = la.expand_memory_imports("@a.md", self.tmp)
+        self.assertIn("A", out)
+        self.assertIn("B", out)
+        self.assertIn("cycle detected", out)
+
+    def test_self_import_is_a_cycle(self):
+        (self.root / "NEXVORA.md").write_text("@NEXVORA.md\nRules.", encoding="utf-8")
+        _, text = la.load_memory(self.tmp)
+        self.assertIn("cycle detected", text)
+        self.assertIn("Rules.", text)
+
+    def test_missing_file_warns_instead_of_crashing(self):
+        out = la.expand_memory_imports("Before\n@no-such-file.md\nAfter", self.tmp)
+        self.assertIn("Before", out)
+        self.assertIn("After", out)
+        self.assertIn("missing file", out)
+
+    def test_non_import_at_lines_are_untouched(self):
+        text = "@decorator\ndef f(): pass\nPing @someone about this"
+        out = la.expand_memory_imports(text, self.tmp)
+        self.assertEqual(out, text)
+
 class TestSystemPromptFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

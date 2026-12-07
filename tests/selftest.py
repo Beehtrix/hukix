@@ -219,6 +219,34 @@ class ToolTest(unittest.TestCase):
         self.assertIn("ISO-8859-1 (Latin-1)", result)
         self.assertIn("1\tcafé", result)
 
+    def test_edit_preserves_latin1_bytes_outside_edit(self):
+        (self.root / "latin.txt").write_bytes(b"caf\xe9 au lait\nsecond line\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "latin.txt", "old_text": "second line",
+                           "new_text": "SECOND LINE"})
+        self.assertIn("edited latin.txt", out)
+        self.assertEqual((self.root / "latin.txt").read_bytes(),
+                         b"caf\xe9 au lait\nSECOND LINE\n")
+
+    def test_edit_preserves_utf8_multibyte_outside_edit(self):
+        (self.root / "utf8.txt").write_text("café au lait\nsecond line\n",
+                                           encoding="utf-8")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "utf8.txt", "old_text": "second line",
+                           "new_text": "SECOND LINE"})
+        self.assertIn("edited utf8.txt", out)
+        self.assertEqual((self.root / "utf8.txt").read_bytes(),
+                         "café au lait\nSECOND LINE\n".encode("utf-8"))
+
+    def test_edit_latin1_file_rejects_unencodable_new_text(self):
+        (self.root / "latin.txt").write_bytes(b"caf\xe9\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "latin.txt", "old_text": "caf",
+                           "new_text": "café \u20ac"})
+        self.assertIn("error:", out)
+        self.assertIn("ISO-8859-1", out)
+        self.assertEqual((self.root / "latin.txt").read_bytes(), b"caf\xe9\n")
+
     def test_read_file_bounds_long_lines_and_truncates_output(self):
         (self.root / "long.txt").write_text("x" * 100000, encoding="utf-8")
         with patch.object(la, "MAX_READ_FILE_BYTES", 8, create=True), \
@@ -683,6 +711,59 @@ class TestV03Features(unittest.TestCase):
         self.assertIn("allowed-ran", out)
         self.assertEqual(asked, [])
 
+    def test_shell_allowlist_chained_command_prompts(self):
+        answers = iter(["n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "echo hello; echo pwned"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_pipe_and_and_prompts(self):
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["pytest"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "pytest --version && rm -rf /tmp/x"})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "pytest --version | tee out.txt"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_longer_word_prompts(self):
+        answers = iter(["n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["pytest"])
+        out = la.run_tool(ctx, "run_shell", {"command": "pytestx --version"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_substitution_prompts(self):
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell", {"command": "echo $(id)"})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell", {"command": "echo `id`"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_quoted_separator_stays_approved(self):
+        asked = []
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: asked.append(1) or "n",
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell", {"command": 'echo "a;b"'})
+        self.assertIn("a;b", out)
+        self.assertEqual(asked, [])
+
     def test_config_roundtrip(self):
         (Path(self.tmp) / ".nexvora.json").write_text(
             json.dumps({"provider": "ollama", "bogus": 1}), encoding="utf-8")
@@ -757,6 +838,38 @@ class TestV03Features(unittest.TestCase):
                  "content": "x" * 900000}]
         la._guard_context(msgs, budget=1000)
         self.assertIn("trimmed", msgs[1]["content"])
+
+    def test_context_budget_follows_provider(self):
+        # ~40k estimated tokens: over the 24k local budget, under the 150k default.
+        def run_turn(provider):
+            # Drive the real agent_turn; record what the provider is sent.
+            seen = []
+            def fake_chat(system, messages):
+                seen.append([dict(m) for m in messages])
+                return {"text": "done", "tool_calls": []}
+            provider.chat = fake_chat
+            tmp = tempfile.mkdtemp(prefix="nexvora-budget-")
+            try:
+                ctx = la.Context(tmp, print_fn=lambda s: None)
+                msgs = [{"role": "user", "content": "hi"},
+                        {"role": "tool", "tool_call_id": "1", "name": "read_file",
+                         "content": "x" * 160000}]
+                la.agent_turn(provider, ctx, msgs, "continue", system="sys")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            return seen[0]
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEXVORA_CONTEXT_BUDGET", None)
+            self.assertLess(la._context_budget(la.make_provider("ollama")),
+                            la.DEFAULT_CONTEXT_BUDGET)
+            self.assertEqual(la._context_budget(None), la.DEFAULT_CONTEXT_BUDGET)
+            # Local provider: agent_turn trims the old tool result before the call.
+            sent = run_turn(la.make_provider("ollama"))
+            self.assertIn("trimmed", sent[1]["content"])
+            # Default budget: the same transcript reaches the provider untouched.
+            sent = run_turn(ScriptedProvider([]))
+            self.assertEqual(len(sent[1]["content"]), 160000)
 
     def test_session_roundtrip(self):
         msgs = [{"role": "user", "content": "hello"}]
@@ -844,6 +957,140 @@ class TestV03Features(unittest.TestCase):
             else:
                 os.environ.pop("HOME", None)
 
+
+class TestListFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              input_fn=lambda prompt="": "y",
+                              print_fn=lambda *a: None)
+        for rel in ["src/a.py", "src/b.txt", "src/deep/c.py", "other.py",
+                    "a.log", "important.log", "generated/out.js", "docs/notes.tmp"]:
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x", encoding="utf-8")
+        (self.root / ".gitignore").write_text(
+            "*.log\ngenerated/\n!important.log\ndocs/*.tmp\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _list(self, **kwargs):
+        out = la.run_tool(self.ctx, "list_files", kwargs)
+        return out.splitlines() if out != "(no files)" else []
+
+    def test_glob_pattern_filters(self):
+        self.assertEqual(self._list(pattern="src/**/*.py"),
+                         ["src/a.py", "src/deep/c.py"])
+        self.assertEqual(self._list(pattern="**/*.py"),
+                         ["other.py", "src/a.py", "src/deep/c.py"])
+        # A bare *.py does not cross directories.
+        self.assertEqual(self._list(pattern="*.py"), ["other.py"])
+        self.assertEqual(self._list(pattern="src/*.txt"), ["src/b.txt"])
+
+    def test_pattern_relative_to_listed_directory(self):
+        self.assertEqual(self._list(path="src", pattern="*.py"), ["src/a.py"])
+        self.assertEqual(self._list(path="src"), ["src/a.py", "src/b.txt", "src/deep/c.py"])
+
+    def test_gitignore_respected_by_default(self):
+        out = self._list()
+        self.assertIn("other.py", out)
+        self.assertIn("src/a.py", out)
+        self.assertIn("important.log", out)  # negated back in
+        self.assertNotIn("a.log", out)
+        self.assertNotIn("generated/out.js", out)
+        self.assertNotIn("docs/notes.tmp", out)
+
+    def test_include_ignored_overrides_gitignore(self):
+        out = self._list(include_ignored=True)
+        self.assertIn("a.log", out)
+        self.assertIn("generated/out.js", out)
+        self.assertIn("docs/notes.tmp", out)
+        self.assertIn("important.log", out)
+
+    def test_dir_only_pattern_keeps_same_named_file(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text("build/\n", encoding="utf-8")
+            (Path(tmp) / "build").write_text("a file, not a dir", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {})
+            self.assertIn("build", out.splitlines())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_output_sorted_and_capped(self):
+        for name in ["z.py", "a.py", "m.py"]:
+            (self.root / name).write_text("x", encoding="utf-8")
+        out = self._list()
+        self.assertEqual(out, sorted(out))
+        for i in range(505):
+            (self.root / ("f%03d.py" % i)).write_text("x", encoding="utf-8")
+        out = self._list()
+        self.assertEqual(out[-1], "... [listing capped at 500 files]")
+        self.assertEqual(len(out), 501)
+
+
+class TestMemoryImports(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_import_replaces_line_with_file_content(self):
+        (self.root / "style.md").write_text("Write terse code.", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text(
+            "Project rules\n@style.md\nEnd.", encoding="utf-8")
+        name, text = la.load_memory(self.tmp)
+        self.assertEqual(name, "NEXVORA.md")
+        self.assertIn("Write terse code.", text)
+        self.assertNotIn("@style.md", text)
+        self.assertIn("Project rules", text)
+
+    def test_import_resolves_relative_to_memory_file(self):
+        sub = self.root / "docs"
+        sub.mkdir()
+        (sub / "details.md").write_text("Nested detail.", encoding="utf-8")
+        out = la.expand_memory_imports("@docs/details.md", self.tmp)
+        self.assertIn("Nested detail.", out)
+        self.assertNotIn("@docs", out)
+
+    def test_nested_imports_expand(self):
+        (self.root / "inner.md").write_text("Inner text.", encoding="utf-8")
+        (self.root / "outer.md").write_text(
+            "Outer start\n@inner.md\nOuter end.", encoding="utf-8")
+        out = la.expand_memory_imports("@outer.md", self.tmp)
+        self.assertIn("Outer start", out)
+        self.assertIn("Inner text.", out)
+        self.assertIn("Outer end", out)
+
+    def test_cycle_is_reported_not_recursed(self):
+        (self.root / "a.md").write_text("A\n@b.md", encoding="utf-8")
+        (self.root / "b.md").write_text("B\n@a.md", encoding="utf-8")
+        out = la.expand_memory_imports("@a.md", self.tmp)
+        self.assertIn("A", out)
+        self.assertIn("B", out)
+        self.assertIn("cycle detected", out)
+
+    def test_self_import_is_a_cycle(self):
+        (self.root / "NEXVORA.md").write_text("@NEXVORA.md\nRules.", encoding="utf-8")
+        _, text = la.load_memory(self.tmp)
+        self.assertIn("cycle detected", text)
+        self.assertIn("Rules.", text)
+
+    def test_missing_file_warns_instead_of_crashing(self):
+        out = la.expand_memory_imports("Before\n@no-such-file.md\nAfter", self.tmp)
+        self.assertIn("Before", out)
+        self.assertIn("After", out)
+        self.assertIn("missing file", out)
+
+    def test_non_import_at_lines_are_untouched(self):
+        text = "@decorator\ndef f(): pass\nPing @someone about this"
+        out = la.expand_memory_imports(text, self.tmp)
+        self.assertEqual(out, text)
 
 class TestSystemPromptFlags(unittest.TestCase):
     def setUp(self):
@@ -2202,6 +2449,93 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertIn("invalid JSON", str(ctx.exception))
         # A deterministic parse failure is not retried.
         self.assertEqual(sleeps, [])
+
+
+class TestDebugLogging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.log = str(self.root / "debug.log")
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              input_fn=lambda prompt="": "y",
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        la.close_debug_sink()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _log_text(self):
+        return Path(self.log).read_text(encoding="utf-8")
+
+    def test_debug_log_writes_timestamped_line_to_file(self):
+        la.set_debug_sink(self.log)
+        la.debug_log("test-event", "some detail")
+        text = self._log_text()
+        self.assertIn("test-event some detail", text)
+        # One event per line, timestamped (ISO-8601 UTC prefix).
+        self.assertRegex(text.splitlines()[0],
+                         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+    def test_debug_log_redacts_api_keys_and_auth_headers(self):
+        secret = "sk-ant-testsecret-12345678"
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": secret}):
+            la.set_debug_sink(self.log)
+            la.debug_log("provider request",
+                         "POST https://x Authorization: Bearer " + secret)
+            la.debug_log("provider response", "key was " + secret)
+        text = self._log_text()
+        self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", text)
+
+    def test_debug_log_is_noop_without_sink_or_verbose(self):
+        la.close_debug_sink()
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            la.debug_log("test-event", "should go nowhere")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_verbose_writes_to_stderr(self):
+        la.set_debug_sink(verbose=True)
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            la.debug_log("test-event", "on stderr")
+        self.assertIn("test-event on stderr", err.getvalue())
+
+    def test_http_json_logs_request_and_response(self):
+        la.set_debug_sink(self.log)
+        with patch.object(la.urllib.request, "urlopen",
+                          return_value=_FakeResponse()):
+            result = la._http_json("https://example.test/v1", {},
+                                   {"Authorization": "Bearer sekrit-token-123"})
+        self.assertEqual(result, {"ok": True})
+        text = self._log_text()
+        self.assertIn("provider request POST https://example.test/v1", text)
+        self.assertIn("provider response ok", text)
+        self.assertNotIn("sekrit-token-123", text)
+
+    def test_tool_dispatch_logged_in_scripted_turn(self):
+        la.set_debug_sink(self.log)
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call("1", "list_files", {})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "list files")
+        self.assertEqual(final, "done")
+        self.assertIn("tool list", self._log_text())
+
+    def test_compaction_logged(self):
+        la.set_debug_sink(self.log)
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        self.assertTrue(la._compact_context(stub, "sys", msgs, budget=100))
+        text = self._log_text()
+        self.assertIn("compaction summarised", text)
+
+    def test_cli_flags_open_debug_file(self):
+        with patch.object(la, "make_provider",
+                          side_effect=la.ToolError("no provider")), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            rc = la.main(["--debug-file", self.log, "--cwd", self.tmp, "hi"])
+        self.assertEqual(rc, 2)
+        self.assertTrue(Path(self.log).is_file())
 
 
 class TestConnectorKey(unittest.TestCase):

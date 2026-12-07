@@ -86,13 +86,20 @@ explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
 in the repo. Project memory is read from `NEXVORA.md` (or
-`AGENTS.md` / `CLAUDE.md`) and injected into every session.
+`AGENTS.md` / `CLAUDE.md`) and injected into every session. A memory
+file can split instructions across focused files with an `@path` line
+(e.g. `@testing.md`), resolved relative to the memory file; import
+cycles are reported and missing files warn instead of crashing.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
 the order base, project memory, skills catalogue, appended text.
 Set `NEXVORA_DEBUG=1` to print the effective system prompt to stderr
-at startup and after `/clear`, for reproducibility.
+at startup and after `/clear`, for reproducibility. For a full trace,
+`--debug-file <path>` appends timestamped logs (provider
+requests/responses, retries, tool dispatch, compaction) to a plain-text
+file, and `--verbose` writes the same events to stderr; API keys and
+Authorization headers are redacted from the log.
 
 ## What it does on a build
 
@@ -115,7 +122,7 @@ at startup and after `/clear`, for reproducibility.
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files |
-| `list_files` / `grep` | Project navigation and regex search |
+| `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `run_shell` | Shell commands — approval first unless allowed by config |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
@@ -177,7 +184,10 @@ automatically, and a server that crashes again is marked down and its
 tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
-429/5xx.
+429/5xx. The guard's budget follows the provider: 150k tokens for hosted
+models, 24k for the local Ollama provider (a 32k window). If your Ollama
+model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
+to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 
 ## The family
 
@@ -192,10 +202,21 @@ of dropping messages, and provider calls retry with backoff on
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 177 tests, no network or API key —
+python3 -m unittest tests.selftest   # 207 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
+
+### Continuous integration
+
+`.github/workflows/selftest.yml` runs the full selftest on every push
+to `main` and on every pull request, on Python 3.9 (oldest supported)
+and 3.14 (current) on Linux. The suite needs no network, API key, or
+third-party packages, so the workflow installs nothing and caches
+nothing; a run takes about a minute. To make failures block merge, a
+maintainer enables both matrix checks as required status checks: repo
+Settings → Branches → branch protection for `main` → Require status
+checks → `selftest (3.9)` and `selftest (3.14)`.
 
 ## Roadmap
 

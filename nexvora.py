@@ -239,9 +239,14 @@ TOOL_SPECS = [
     },
     {
         "name": "list_files",
-        "description": "List the files in a project directory (recursive, skipping .git, node_modules, __pycache__ and other noise). Defaults to the project root.",
+        "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
+                        "__pycache__ and other noise). Respects .gitignore by default. "
+                        "Accepts an optional glob pattern (e.g. src/**/*.py) matched against "
+                        "project-relative paths; include_ignored lists ignored files too."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
+            "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
+            "include_ignored": {"type": "boolean", "description": "Also list files matched by .gitignore (default false)"},
         },
         "required": [],
     },
@@ -802,7 +807,17 @@ def tool_edit_file(ctx, path, old_text, new_text):
     p = _resolve(ctx, path)
     if not p.is_file():
         raise ToolError("no such file: %s" % path)
-    text = p.read_text(encoding="utf-8", errors="replace")
+    raw = p.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        encoding = "utf-8"
+    except UnicodeDecodeError:
+        # latin-1 maps every byte to a codepoint, so decoding this way
+        # and writing back with the same encoding preserves every byte
+        # outside the edited region exactly — unlike errors="replace",
+        # which silently turned them into U+FFFD.
+        text = raw.decode("latin-1")
+        encoding = "latin-1"
     count = text.count(old_text)
     if count == 0:
         raise ToolError("old_text not found in %s. %s"
@@ -816,7 +831,14 @@ def tool_edit_file(ctx, path, old_text, new_text):
             "old_text appears %d times in %s (lines %s) — "
             "include more context to make it unique" % (count, path, shown))
     ctx.checkpoint(p)
-    p.write_text(text.replace(old_text, new_text), encoding="utf-8")
+    try:
+        p.write_bytes(text.replace(old_text, new_text).encode(encoding))
+    except UnicodeEncodeError:
+        raise ToolError(
+            "new_text contains characters that cannot be stored in %s, "
+            "which is not UTF-8 (decoded as ISO-8859-1)" % path)
+    if encoding == "latin-1":
+        return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     return "edited %s" % path
 
 
@@ -863,19 +885,151 @@ def tool_move_file(ctx, src, dst):
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
+_LIST_FILES_CAP = 500
 
-def tool_list_files(ctx, path="."):
+
+def _glob_to_regex(pat):
+    """Translate one glob segment pattern to regex (`**` crosses directories)."""
+    out = []
+    i, n = 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if pat[i:i + 2] == "**":
+                if pat[i + 2:i + 3] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = pat.find("]", i)
+            if j == -1:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                out.append(pat[i:j + 1])
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    return "".join(out)
+
+
+def _gitignore_rules(root):
+    """Parse the project-root .gitignore into (negated, dir_only, regex) rules.
+
+    Supports blank lines, `#` comments, `!` negation, trailing `/`
+    (directory-only), a leading `/` or any `/` inside the pattern (anchored
+    to the root), and `*` / `?` / `**` globs. A pattern without a slash
+    matches that name at any depth. Only the root .gitignore is read.
+    Returns [] when there is no .gitignore.
+    """
+    rules = []
+    try:
+        lines = (Path(root) / ".gitignore").read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rules
+    for raw in lines:
+        line = raw.rstrip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:]
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line[:-1]
+        if not line:
+            continue
+        anchored = "/" in line
+        body = _glob_to_regex(line)
+        if anchored:
+            # A directory-only pattern matches a directory itself or
+            # something under it; a file with exactly that name is kept,
+            # which is why files get the stricter rx_file variant.
+            rx = re.compile("^" + body + r"(/.*)?$")
+            rx_file = re.compile("^" + body + (r"(/.*)$" if dir_only else r"(/.*)?$"))
+        else:
+            rx = re.compile(r"(^|/)" + body + r"(/.*)?$")
+            rx_file = re.compile(r"(^|/)" + body + (r"(/.*)$" if dir_only else r"(/.*)?$"))
+        rules.append((negated, rx, rx_file))
+    return rules
+
+
+def _is_ignored(rel_posix, is_dir, rules):
+    """True when a project-relative path is ignored; last matching rule wins."""
+    ignored = False
+    for negated, rx, rx_file in rules:
+        if (rx if is_dir else rx_file).search(rel_posix):
+            ignored = not negated
+    return ignored
+
+
+def _glob_match(pattern_rx, rel_posix, base_rel_posix):
+    """True when a compiled glob matches a project-relative path.
+
+    The pattern is tried against the project-relative path and, when the
+    listing is rooted at a subdirectory, against the path relative to that
+    directory too, so `list_files(path="src", pattern="*.py")` finds
+    `src/a.py` instead of requiring `src/*.py`. `**` crosses directories
+    and also matches zero directories, so `src/**/*.py` matches both
+    `src/a.py` and `src/deep/c.py`.
+    """
+    if pattern_rx.match(rel_posix):
+        return True
+    if base_rel_posix and base_rel_posix != ".":
+        prefix = base_rel_posix + "/"
+        if rel_posix.startswith(prefix):
+            return bool(pattern_rx.match(rel_posix[len(prefix):]))
+    return False
+
+
+def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
+    """List files under a project directory (recursive).
+
+    `pattern` is a glob matched against project-relative paths (e.g.
+    `src/**/*.py`); `.gitignore` rules are respected by default, and
+    `include_ignored` lists ignored files too. Output is sorted and
+    capped at _LIST_FILES_CAP files with a truncation notice.
+    """
     base = _resolve(ctx, path)
     if not base.is_dir():
         raise ToolError("not a directory: %s" % path)
+    rules = [] if include_ignored else _gitignore_rules(ctx.root)
+    base_rel = base.relative_to(ctx.root).as_posix()
+    pattern_rx = (re.compile("^" + _glob_to_regex(pattern) + "$")
+                  if pattern else None)
     out = []
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        rel_dir = Path(dirpath).relative_to(ctx.root)
+        keep = []
+        for d in sorted(dirnames):
+            if d in _SKIP_DIRS:
+                continue
+            rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if _is_ignored(rel, True, rules):
+                continue
+            keep.append(d)
+        dirnames[:] = keep
         for fn in sorted(filenames):
-            out.append(str((Path(dirpath) / fn).relative_to(ctx.root)))
-            if len(out) >= 500:
-                out.append("... [listing capped at 500 files]")
-                return "\n".join(out)
+            rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
+            if _is_ignored(rel, False, rules):
+                continue
+            if pattern_rx and not _glob_match(pattern_rx, rel, base_rel):
+                continue
+            out.append(rel)
+    out.sort()
+    if len(out) > _LIST_FILES_CAP:
+        out = out[:_LIST_FILES_CAP]
+        out.append("... [listing capped at %d files]" % _LIST_FILES_CAP)
     return "\n".join(out) or "(no files)"
 
 
@@ -1555,8 +1709,53 @@ def tool_site_check(ctx, path="."):
     return "\n".join(lines)
 
 
+def _shell_first_word(command):
+    """First shell word of command, or None when it cannot be parsed."""
+    try:
+        words = shlex.split(command.strip(), posix=True)
+    except ValueError:
+        return None
+    return words[0] if words else None
+
+
+def _shell_has_chaining(command):
+    """True when command chains or substitutes beyond its first word.
+
+    `;`, `&&`, `||`, `|`, newlines, backticks and `$(...)` outside quotes
+    are chaining. Inside single quotes everything is literal; inside
+    double quotes `;`/`&`/`|` are literal but backticks and `$(...)`
+    still run, so those still count.
+    """
+    in_single = in_double = False
+    text = command.strip()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch in ";\n\r|&" and not in_single and not in_double:
+            return True
+        elif ch == "`" and not in_single:
+            return True
+        elif ch == "$" and not in_single and i + 1 < len(text) and text[i + 1] == "(":
+            return True
+        i += 1
+    return False
+
+
+def _shell_allowlisted(command, allow_shell):
+    """True only when the command's first word is allowlisted and the
+    command does not chain: `pytest --version` is fine, but
+    `pytest; rm -rf ...`, `pytestx` and `echo $(id)` are not."""
+    first = _shell_first_word(command)
+    return (first is not None and first in allow_shell
+            and not _shell_has_chaining(command))
+
+
 def tool_run_shell(ctx, command):
-    allowed = any(command.strip().startswith(prefix) for prefix in ctx.allow_shell)
+    allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
         ctx.print_fn("[shell] %s" % command)
         try:
@@ -2125,6 +2324,7 @@ def _run_hook(ctx, hook_name):
 
 
 def run_tool(ctx, name, args):
+    debug_log("tool", _describe_call(name, args or {}))
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -2569,9 +2769,90 @@ def _retry_delay(attempt, retry_after=None, rand=None):
 
 
 def _retry_log(message):
-    """Retry diagnostics go to stderr only when NEXVORA_DEBUG is set."""
+    """Retry diagnostics: stderr when NEXVORA_DEBUG is set, plus the debug log."""
     if os.environ.get("NEXVORA_DEBUG"):
         print(message, file=sys.stderr)
+    debug_log("retry", message)
+
+
+# --------------------------------------------------------------------------
+# Debug logging (--debug-file / --verbose)
+# --------------------------------------------------------------------------
+# One timestamped, secret-redacted line per event: provider requests and
+# responses, retries, tool dispatch and compaction. Logging never changes
+# run behaviour and never raises: a logging failure is silently dropped.
+# Without --debug-file and without --verbose, debug_log is a no-op.
+
+_DEBUG_FH = None
+_DEBUG_VERBOSE = False
+
+
+def _redact_secrets(text):
+    """Replace secret values in a log line with [redacted].
+
+    Values of environment variables whose names look secret (KEY, TOKEN,
+    SECRET, PASSWORD) are replaced, as are Authorization header values and
+    Bearer tokens, so a debug log can be pasted into a bug report.
+    """
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if value and len(value) >= 8 and any(
+                word in upper for word in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            text = text.replace(value, "[redacted]")
+    text = re.sub(r"(Authorization:\s*)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(Bearer\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
+    return text
+
+
+def set_debug_sink(path=None, verbose=False):
+    """Route debug events to a file (appended) and/or stderr.
+
+    Returns True when a file sink was opened. A file that cannot be
+    opened warns on stderr and leaves stderr-only logging in place.
+    """
+    global _DEBUG_FH, _DEBUG_VERBOSE
+    close_debug_sink()
+    _DEBUG_VERBOSE = bool(verbose)
+    if path:
+        try:
+            _DEBUG_FH = open(path, "a", encoding="utf-8")
+        except OSError as e:
+            print("warning: cannot open --debug-file %s: %s" % (path, e),
+                  file=sys.stderr)
+            _DEBUG_FH = None
+    return _DEBUG_FH is not None
+
+
+def close_debug_sink():
+    """Close the debug file sink, if one is open (a no-op otherwise)."""
+    global _DEBUG_FH
+    if _DEBUG_FH is not None:
+        try:
+            _DEBUG_FH.close()
+        except OSError:
+            pass
+        _DEBUG_FH = None
+
+
+def debug_log(event, detail=""):
+    """Write one timestamped, secret-redacted debug line.
+
+    Goes to the --debug-file sink when one is open, and to stderr when
+    --verbose was given. Does nothing when neither is configured.
+    """
+    if _DEBUG_FH is None and not _DEBUG_VERBOSE:
+        return
+    line = "%s %s%s" % (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        event, (" " + detail) if detail else "")
+    line = _redact_secrets(line)
+    try:
+        if _DEBUG_FH is not None:
+            _DEBUG_FH.write(line + "\n")
+            _DEBUG_FH.flush()
+        if _DEBUG_VERBOSE:
+            print(line, file=sys.stderr)
+    except Exception:
+        pass
 
 
 def _http_json(url, payload, headers, timeout=300, retries=3):
@@ -2584,6 +2865,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     raised immediately.
     """
     last_err = None
+    debug_log("provider request", "POST %s headers=%s"
+              % (url, ",".join(sorted(headers))))
     for attempt in range(retries + 1):
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
@@ -2594,24 +2877,29 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 try:
-                    return json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(resp.read().decode("utf-8"))
                 except (json.JSONDecodeError, UnicodeDecodeError) as e:
                     # A 200 with a non-JSON body (e.g. an HTML error page
                     # from a proxy) is a provider error, not a crash:
                     # retrying cannot help, so fail cleanly at once.
                     raise ToolError(
                         "provider returned invalid JSON: %s" % e)
+                debug_log("provider response", "ok")
+                return data
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:600]
             if e.code != 429 and e.code < 500:
+                debug_log("provider response", "error HTTP %d" % e.code)
                 raise ToolError("provider HTTP %d: %s" % (e.code, body))
             last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
+            debug_log("provider response", "error HTTP %d" % e.code)
             header = e.headers.get("Retry-After") if e.headers else None
             retry_after = _parse_retry_after(header)
             reason = "HTTP %d" % e.code
             if retry_after is not None:
                 reason += ", Retry-After honoured"
         except urllib.error.URLError as e:
+            debug_log("provider response", "error unreachable")
             last_err = ToolError("provider unreachable: %s" % e.reason)
         if attempt < retries:
             delay = _retry_delay(attempt, retry_after)
@@ -3094,8 +3382,10 @@ def make_provider(provider_name=None, model=None):
         return prov
     if provider_name == "ollama":
         # Local open-weight model via Ollama — no API key exists or is needed.
-        return OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
+        prov = OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
                               os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434/v1")
+        prov.context_budget = OLLAMA_CONTEXT_BUDGET
+        return prov
     raise ToolError(
         "no provider available — set ANTHROPIC_API_KEY or OPENAI_API_KEY "
         "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
@@ -3117,7 +3407,10 @@ def _describe_call(name, args):
     if name == "loophalt_scan":
         return "loophalt scan %s" % args.get("path", ".")
     if name == "list_files":
-        return "list %s" % args.get("path", ".")
+        desc = "list %s" % args.get("path", ".")
+        if args.get("pattern"):
+            desc += " %s" % args["pattern"]
+        return desc
     return name
 
 
@@ -3131,7 +3424,30 @@ def _estimate_tokens(messages):
     return total // 4
 
 
-def _guard_context(messages, budget=150000):
+DEFAULT_CONTEXT_BUDGET = 150000
+# qwen2.5-coder has a 32k window; leave headroom for the model's reply.
+OLLAMA_CONTEXT_BUDGET = 24000
+
+
+def _context_budget(provider=None):
+    """Token budget the context guard enforces for this provider.
+
+    NEXVORA_CONTEXT_BUDGET overrides everything. Otherwise a provider may
+    carry its own `context_budget` (local models set one), and the
+    default is the 150k budget that large hosted models use.
+    """
+    env = os.environ.get("NEXVORA_CONTEXT_BUDGET", "").strip()
+    if env:
+        try:
+            value = int(env)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return getattr(provider, "context_budget", None) or DEFAULT_CONTEXT_BUDGET
+
+
+def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET):
     """Keep the transcript inside a sane token budget.
 
     Strategy: shrink OLD tool results first (they are the bulk and the
@@ -3175,7 +3491,7 @@ _COMPACT_SYSTEM = (
     "files, functions and values. Plain text, under 600 words.")
 
 
-def _compact_context(provider, system, messages, budget=150000,
+def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
                      keep_head=2, keep_tail=10, focus=""):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
@@ -3218,6 +3534,8 @@ def _compact_context(provider, system, messages, budget=150000,
         "content": ("[context compacted — summary of %d earlier messages]\n%s"
                     % (len(middle), summary)),
     }] + tail
+    debug_log("compaction", "summarised %d messages into %d chars"
+              % (len(middle), len(summary)))
     return True
 
 
@@ -3234,10 +3552,14 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
+    budget = _context_budget(provider)
+    if os.environ.get("NEXVORA_DEBUG"):
+        print("context budget: %d tokens" % budget, file=sys.stderr)
     for _ in range(max_steps):
-        _guard_context(messages)
-        if _estimate_tokens(messages) > 150000:
-            _compact_context(provider, system or SYSTEM_PROMPT, messages)
+        _guard_context(messages, budget)
+        if _estimate_tokens(messages) > budget:
+            _compact_context(provider, system or SYSTEM_PROMPT, messages,
+                             budget=budget)
         resp = None
         streamed = {"shown": False}
         stream_fn = getattr(ctx, "stream_fn", None)
@@ -3296,10 +3618,57 @@ def load_memory(root):
         p = Path(root) / name
         if p.is_file():
             try:
-                return name, p.read_text(encoding="utf-8", errors="replace")[:12000]
+                text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            return name, expand_memory_imports(text, p.parent, {p.resolve()})[:12000]
     return None, ""
+
+
+_IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
+
+
+def expand_memory_imports(text, base_dir, seen=None):
+    """Replace `@path` lines in a memory file with the referenced file.
+
+    A line that is just `@relative/path` is replaced by that file's
+    content, resolved relative to the memory file that contains the line,
+    so instructions can be split across focused files (testing.md,
+    style.md) instead of one monolith. Imports nest: an imported file's
+    own `@path` lines expand too, resolved relative to that file.
+
+    A line only counts as an import when the token after `@` looks like a
+    path (it contains `/` or `.`), so `@decorator` in a code sample and
+    `@someone` mentions are left alone. Import cycles are detected and
+    reported in place instead of recursing forever, and a missing file
+    produces a warning marker instead of a crash. `seen` is the set of
+    files already on the import chain; pass the importing file itself so
+    a self-import is a cycle.
+    """
+    base = Path(base_dir)
+    seen = set() if seen is None else seen
+    out = []
+    for line in (text or "").splitlines():
+        match = _IMPORT_LINE.match(line.strip())
+        rel = match.group(1) if match else None
+        if not rel or ("/" not in rel and "." not in rel):
+            out.append(line)
+            continue
+        target = Path(rel).resolve() if os.path.isabs(rel) else (base / rel).resolve()
+        if target in seen:
+            out.append("<!-- @import cycle detected: %s — skipped -->" % rel)
+            continue
+        try:
+            imported = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            out.append("<!-- @import missing file: %s — skipped -->" % rel)
+            continue
+        seen.add(target)
+        try:
+            out.append(expand_memory_imports(imported, target.parent, seen))
+        finally:
+            seen.discard(target)
+    return "\n".join(out)
 
 
 def _session_dir():
@@ -3913,8 +4282,13 @@ def main(argv=None):
                     help="design one automation from a plain instruction using the model, save it, print the spec and exit")
     ap.add_argument("--run-automations", action="store_true",
                     help="run every due automation once (meant for cron / Task Scheduler) and exit")
+    ap.add_argument("--debug-file", default=None, metavar="PATH",
+                    help="append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to PATH; secrets are redacted")
+    ap.add_argument("--verbose", action="store_true",
+                    help="write debug events to stderr (see --debug-file)")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
     ns = ap.parse_args(args)
+    set_debug_sink(ns.debug_file, ns.verbose)
     json_mode = bool(ns.json)
     if json_mode and not ns.prompt:
         print("error: --json only applies to one-shot mode (give a prompt)",

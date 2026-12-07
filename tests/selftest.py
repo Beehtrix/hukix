@@ -219,6 +219,34 @@ class ToolTest(unittest.TestCase):
         self.assertIn("ISO-8859-1 (Latin-1)", result)
         self.assertIn("1\tcafé", result)
 
+    def test_edit_preserves_latin1_bytes_outside_edit(self):
+        (self.root / "latin.txt").write_bytes(b"caf\xe9 au lait\nsecond line\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "latin.txt", "old_text": "second line",
+                           "new_text": "SECOND LINE"})
+        self.assertIn("edited latin.txt", out)
+        self.assertEqual((self.root / "latin.txt").read_bytes(),
+                         b"caf\xe9 au lait\nSECOND LINE\n")
+
+    def test_edit_preserves_utf8_multibyte_outside_edit(self):
+        (self.root / "utf8.txt").write_text("café au lait\nsecond line\n",
+                                           encoding="utf-8")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "utf8.txt", "old_text": "second line",
+                           "new_text": "SECOND LINE"})
+        self.assertIn("edited utf8.txt", out)
+        self.assertEqual((self.root / "utf8.txt").read_bytes(),
+                         "café au lait\nSECOND LINE\n".encode("utf-8"))
+
+    def test_edit_latin1_file_rejects_unencodable_new_text(self):
+        (self.root / "latin.txt").write_bytes(b"caf\xe9\n")
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "latin.txt", "old_text": "caf",
+                           "new_text": "café \u20ac"})
+        self.assertIn("error:", out)
+        self.assertIn("ISO-8859-1", out)
+        self.assertEqual((self.root / "latin.txt").read_bytes(), b"caf\xe9\n")
+
     def test_read_file_bounds_long_lines_and_truncates_output(self):
         (self.root / "long.txt").write_text("x" * 100000, encoding="utf-8")
         with patch.object(la, "MAX_READ_FILE_BYTES", 8, create=True), \

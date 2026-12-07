@@ -30,6 +30,8 @@ Usage:
   nexvora --append-system-prompt-file extra.md "..."  # extend it (after memory)
   nexvora --automate "check PRs every 15m"   # design + save an automation
   nexvora --run-automations                  # run due automations (for cron)
+  nexvora --json "add a login form"          # one-shot; prints one JSON object
+                                             # {"outcome", "exit_code", "text"} (see docs/cli-reference.md)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -60,6 +62,22 @@ import urllib.request
 from pathlib import Path
 
 VERSION = "0.10.7"
+
+# Exit codes for one-shot mode (see docs/cli-reference.md). Exit 0 only
+# when the agent completes its turn normally; anything else is a distinct
+# non-zero code so shell scripts and CI can tell success from failure.
+# 2 is already used for usage / config errors.
+EXIT_OK = 0
+EXIT_PROVIDER_ERROR = 1   # provider call failed (network, API error, stream cut)
+EXIT_STEP_CAP = 3         # turn stopped after --max-steps without finishing
+EXIT_INTERRUPTED = 130    # user pressed Ctrl-C (matches the shell convention)
+
+# One-shot turn outcomes, reported by agent_turn on ctx.last_turn_outcome
+# and by --json as the "outcome" field.
+TURN_COMPLETED = "completed"
+TURN_STEP_CAP = "step_cap"
+TURN_PROVIDER_ERROR = "provider_error"
+TURN_INTERRUPTED = "interrupted"
 
 SYSTEM_PROMPT = """You are Nexvora, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -3204,8 +3222,15 @@ def _compact_context(provider, system, messages, budget=150000,
 
 
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
-    """Run one user turn (possibly many model/tool steps). Returns final text."""
+    """Run one user turn (possibly many model/tool steps). Returns final text.
+
+    Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
+    the agent finishes its turn normally, "step_cap" when it stops after
+    ``max_steps`` without finishing. Provider failures raise (ToolError or
+    the provider's own exception) and leave the outcome unset.
+    """
     ctx.provider = provider
+    ctx.last_turn_outcome = TURN_COMPLETED
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
@@ -3252,6 +3277,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
     else:
+        ctx.last_turn_outcome = TURN_STEP_CAP
         ctx.print_fn("(stopped after %d steps)" % max_steps)
     if usage_in or usage_out:
         ctx.print_fn("[tokens: %d in / %d out]" % (usage_in, usage_out))
@@ -3850,8 +3876,16 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(
         prog="nexvora",
-        description="Nexvora — terminal coding agent with the Loophalt security scanner built in.")
+        description="Nexvora — terminal coding agent with the Loophalt security scanner built in.",
+        epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
+                "2 usage or config error, 3 step/budget cap reached, "
+                "130 interrupted (Ctrl-C). "
+                "With --json the same outcome is printed as a JSON object. "
+                "Full table: docs/cli-reference.md."))
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
+    ap.add_argument("--json", action="store_true",
+                    help="one-shot mode only: print a single JSON object "
+                         "{\"outcome\", \"exit_code\", \"text\"} instead of streaming output")
     ap.add_argument("--provider", choices=sorted(CONFIG_PROVIDERS), default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
@@ -3881,6 +3915,11 @@ def main(argv=None):
                     help="run every due automation once (meant for cron / Task Scheduler) and exit")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
     ns = ap.parse_args(args)
+    json_mode = bool(ns.json)
+    if json_mode and not ns.prompt:
+        print("error: --json only applies to one-shot mode (give a prompt)",
+              file=sys.stderr)
+        return 2
 
     try:
         cfg = load_config(ns.cwd)
@@ -3896,9 +3935,13 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+    # In --json mode stdout must stay a single JSON object, so agent output
+    # is collected instead of printed and the banner goes to stderr.
+    _json_lines = []
     ctx = Context(ns.cwd,
                   auto_yes=ns.yes or bool(cfg.get("auto_yes")),
                   scanner=ns.scanner,
+                  print_fn=_json_lines.append if json_mode else None,
                   shell_timeout=ns.shell_timeout or int(cfg.get("shell_timeout") or 300),
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
@@ -3909,7 +3952,7 @@ def main(argv=None):
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
         sys.stdout.flush()
-    ctx.stream_fn = _stdout_stream
+    ctx.stream_fn = (lambda chunk: None) if json_mode else _stdout_stream
     max_steps = ns.max_steps or int(cfg.get("max_steps") or 40)
     try:
         provider = make_provider(ns.provider or cfg.get("provider"),
@@ -3932,7 +3975,8 @@ def main(argv=None):
     print("Nexvora %s — provider %s, model %s, project %s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,
              ", memory: " + mem_name if mem_name else "",
-             ", PLAN MODE" if ctx.plan_mode else ""))
+             ", PLAN MODE" if ctx.plan_mode else ""),
+          file=sys.stderr if json_mode else sys.stdout)
     messages = []
     if ns.review is not None:
         try:
@@ -3973,14 +4017,38 @@ def main(argv=None):
             name, messages = found
             print("Resumed session %r (%d messages)." % (name, len(messages)))
     if ns.prompt:
+        # One-shot mode: the exit code is part of the CLI contract.
+        # 0 = completed, 1 = provider error, 3 = step/budget cap,
+        # 130 = interrupted. --json reports the same outcome as a field.
+        outcome = TURN_COMPLETED
+        exit_code = EXIT_OK
+        final_text = ""
         try:
-            agent_turn(provider, ctx, messages, " ".join(ns.prompt),
-                       max_steps=max_steps, system=system)
+            final_text = agent_turn(provider, ctx, messages, " ".join(ns.prompt),
+                                    max_steps=max_steps, system=system)
+            outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+            if outcome == TURN_STEP_CAP:
+                exit_code = EXIT_STEP_CAP
             save_session("last", messages, root=ctx.root)
+        except KeyboardInterrupt:
+            outcome = TURN_INTERRUPTED
+            exit_code = EXIT_INTERRUPTED
+            print("\n(interrupted)", file=sys.stderr)
         except ToolError as e:
+            outcome = TURN_PROVIDER_ERROR
+            exit_code = EXIT_PROVIDER_ERROR
             print("error: %s" % e, file=sys.stderr)
-            return 1
-        return 0
+        except Exception as e:  # provider/network failure surfacing raw
+            outcome = TURN_PROVIDER_ERROR
+            exit_code = EXIT_PROVIDER_ERROR
+            print("error: %s" % e, file=sys.stderr)
+        if json_mode:
+            print(json.dumps({"outcome": outcome, "exit_code": exit_code,
+                              "text": final_text}))
+        elif exit_code == EXIT_STEP_CAP:
+            print("error: stopped after %d steps without finishing"
+                  % max_steps, file=sys.stderr)
+        return exit_code
 
     session = ReplSession(provider, ctx, messages, system, commands, max_steps)
     print("Interactive session. /help for commands.")

@@ -784,7 +784,17 @@ def tool_edit_file(ctx, path, old_text, new_text):
     p = _resolve(ctx, path)
     if not p.is_file():
         raise ToolError("no such file: %s" % path)
-    text = p.read_text(encoding="utf-8", errors="replace")
+    raw = p.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+        encoding = "utf-8"
+    except UnicodeDecodeError:
+        # latin-1 maps every byte to a codepoint, so decoding this way
+        # and writing back with the same encoding preserves every byte
+        # outside the edited region exactly — unlike errors="replace",
+        # which silently turned them into U+FFFD.
+        text = raw.decode("latin-1")
+        encoding = "latin-1"
     count = text.count(old_text)
     if count == 0:
         raise ToolError("old_text not found in %s. %s"
@@ -798,7 +808,14 @@ def tool_edit_file(ctx, path, old_text, new_text):
             "old_text appears %d times in %s (lines %s) — "
             "include more context to make it unique" % (count, path, shown))
     ctx.checkpoint(p)
-    p.write_text(text.replace(old_text, new_text), encoding="utf-8")
+    try:
+        p.write_bytes(text.replace(old_text, new_text).encode(encoding))
+    except UnicodeEncodeError:
+        raise ToolError(
+            "new_text contains characters that cannot be stored in %s, "
+            "which is not UTF-8 (decoded as ISO-8859-1)" % path)
+    if encoding == "latin-1":
+        return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     return "edited %s" % path
 
 

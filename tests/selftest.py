@@ -2339,5 +2339,131 @@ class TestUntrustedContent(unittest.TestCase):
         self.assertIn("tool: page text", transcript)
 
 
+class _CompletingProvider:
+    """Fake provider that finishes its turn at once."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        return {"text": "done", "tool_calls": []}
+
+
+class _LoopingProvider:
+    """Fake provider that always asks for one more tool call, so the
+    turn never finishes on its own (drives the step cap)."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        return {"text": "", "tool_calls": [call("c1", "read_file",
+                                                {"path": "hello.txt"})]}
+
+
+class _FailingProvider:
+    """Fake provider whose chat() raises, like a dead API endpoint."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        raise la.ToolError("provider down")
+
+
+class _InterruptingProvider:
+    """Fake provider that raises KeyboardInterrupt, like a Ctrl-C."""
+    name = "mock"
+    model = "mock-1"
+
+    def chat(self, system, messages):
+        raise KeyboardInterrupt
+
+
+class TestOneShotExitCodes(unittest.TestCase):
+    """Exit codes for one-shot mode (fixes #48): 0 completed, 1 provider
+    error, 3 step/budget cap, 130 interrupted; --json reports the same
+    outcome as a field. Fake providers drive each outcome."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_completed_returns_0(self):
+        rc, out, _err = self._run_main(_CompletingProvider(), ["do it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("done", out)
+
+    def test_step_cap_returns_3(self):
+        rc, out, err = self._run_main(
+            _LoopingProvider(), ["--max-steps", "2", "keep reading"])
+        self.assertEqual(rc, 3)
+        self.assertIn("(stopped after 2 steps)", out)
+        self.assertIn("stopped after 2 steps without finishing", err)
+
+    def test_provider_error_returns_1(self):
+        rc, _out, err = self._run_main(_FailingProvider(), ["do it"])
+        self.assertEqual(rc, 1)
+        self.assertIn("provider down", err)
+
+    def test_interrupted_returns_130(self):
+        rc, _out, err = self._run_main(_InterruptingProvider(), ["do it"])
+        self.assertEqual(rc, 130)
+        self.assertIn("(interrupted)", err)
+
+    def test_json_mode_reports_each_outcome(self):
+        cases = [
+            (_CompletingProvider(), ["--json", "do it"],
+             "completed", 0, "done"),
+            (_LoopingProvider(), ["--json", "--max-steps", "2", "keep reading"],
+             "step_cap", 3, ""),
+            (_FailingProvider(), ["--json", "do it"],
+             "provider_error", 1, ""),
+            (_InterruptingProvider(), ["--json", "do it"],
+             "interrupted", 130, ""),
+        ]
+        for provider, argv, outcome, code, text in cases:
+            with self.subTest(outcome=outcome):
+                rc, out, _err = self._run_main(provider, argv)
+                self.assertEqual(rc, code)
+                data = json.loads(out)
+                self.assertEqual(data["outcome"], outcome)
+                self.assertEqual(data["exit_code"], code)
+                self.assertEqual(data["text"], text)
+
+    def test_json_without_prompt_is_usage_error(self):
+        rc, _out, err = self._run_main(_CompletingProvider(), ["--json"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--json", err)
+
+    def test_help_lists_exit_codes(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as cm:
+                la.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("Exit codes", out.getvalue())
+        self.assertIn("130", out.getvalue())
+
+    def test_agent_turn_records_outcome(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None)
+        final = la.agent_turn(_CompletingProvider(), ctx, [], "hi")
+        self.assertEqual(final, "done")
+        self.assertEqual(ctx.last_turn_outcome, "completed")
+        ctx2 = la.Context(self.root, auto_yes=True,
+                          print_fn=lambda s: None)
+        la.agent_turn(_LoopingProvider(), ctx2, [], "hi", max_steps=2)
+        self.assertEqual(ctx2.last_turn_outcome, "step_cap")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

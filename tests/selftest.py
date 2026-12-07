@@ -1658,6 +1658,26 @@ class TestSiteCheck(unittest.TestCase):
         self.assertFalse(any(f["file"] == "index.html" for f in findings))
         self.assertFalse(any(f["file"] == "big.min.js" for f in findings))
 
+    def test_directory_links_require_an_index_page(self):
+        site = Path(self.tmp) / "directory-links"
+        site.mkdir()
+        blog = site / "blog"
+        blog.mkdir()
+        (blog / "index.html").write_text("<title>Blog</title>")
+        (site / "empty").mkdir()
+        (site / "index.html").write_text(
+            '<a href="/blog/">Root-relative blog</a>'
+            '<a href="blog/">Relative blog</a>'
+            '<a href="/empty/">Empty directory</a>'
+            '<a href="/missing.html">Missing file</a>')
+
+        broken_links = [finding["message"] for finding in la.check_site(site)
+                        if finding["check"] == "link"]
+        self.assertEqual(broken_links, [
+            "broken internal link: /empty/",
+            "broken internal link: /missing.html",
+        ])
+
     def test_clean_site_reports_zero(self):
         clean = Path(self.tmp) / "clean"
         clean.mkdir()

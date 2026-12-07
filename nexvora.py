@@ -1479,6 +1479,8 @@ def check_site(root, path="."):
             target = (page.parent / href).resolve() \
                 if not href.startswith("/") \
                 else (base / href.lstrip("/")).resolve()
+            if target.is_dir():
+                target = target / "index.html"
             if not target.is_file():
                 findings.append({"file": rel, "check": "link",
                                  "message": "broken internal link: %s" % href})

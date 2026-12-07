@@ -221,6 +221,7 @@ class ToolTest(unittest.TestCase):
 
     def test_edit_preserves_latin1_bytes_outside_edit(self):
         (self.root / "latin.txt").write_bytes(b"caf\xe9 au lait\nsecond line\n")
+        la.run_tool(self.ctx, "read_file", {"path": "latin.txt"})
         out = la.run_tool(self.ctx, "edit_file",
                           {"path": "latin.txt", "old_text": "second line",
                            "new_text": "SECOND LINE"})
@@ -231,6 +232,7 @@ class ToolTest(unittest.TestCase):
     def test_edit_preserves_utf8_multibyte_outside_edit(self):
         (self.root / "utf8.txt").write_text("café au lait\nsecond line\n",
                                            encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "utf8.txt"})
         out = la.run_tool(self.ctx, "edit_file",
                           {"path": "utf8.txt", "old_text": "second line",
                            "new_text": "SECOND LINE"})
@@ -240,6 +242,7 @@ class ToolTest(unittest.TestCase):
 
     def test_edit_latin1_file_rejects_unencodable_new_text(self):
         (self.root / "latin.txt").write_bytes(b"caf\xe9\n")
+        la.run_tool(self.ctx, "read_file", {"path": "latin.txt"})
         out = la.run_tool(self.ctx, "edit_file",
                           {"path": "latin.txt", "old_text": "caf",
                            "new_text": "café \u20ac"})
@@ -2900,6 +2903,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         messages = [{"role": "user", "content": "hello"},
                     {"role": "assistant", "content": "hi"}]
         checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
         la.run_tool(self.ctx, "write_file",
                     {"path": "a.txt", "content": "v2"})
         la.run_tool(self.ctx, "write_file",
@@ -2931,6 +2935,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         (self.root / "a.txt").write_text("v1", encoding="utf-8")
         messages = [{"role": "user", "content": "hello"}]
         checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
         la.run_tool(self.ctx, "write_file",
                     {"path": "a.txt", "content": "v2"})
         messages.append({"role": "user", "content": "change a"})
@@ -2951,6 +2956,7 @@ class TestConversationCheckpoints(unittest.TestCase):
         (self.root / "a.txt").write_text("v1", encoding="utf-8")
         messages = [{"role": "user", "content": "hello"}]
         checkpoint = self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
         la.run_tool(self.ctx, "write_file",
                     {"path": "a.txt", "content": "v2"})
         messages.append({"role": "user", "content": "change a"})
@@ -2991,6 +2997,96 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("next", out.getvalue())
         self.assertIn("Rewound to checkpoint", out.getvalue())
         self.assertEqual(messages, [{"role": "user", "content": "hello"}])
+
+class TestPriorReadEnforcement(unittest.TestCase):
+    """Issue #23: refuse to edit files the agent has not read."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda text: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_refuse_then_read_then_edit(self):
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        refused = la.run_tool(self.ctx, "edit_file",
+                              {"path": "a.py", "old_text": "x = 1",
+                               "new_text": "x = 2"})
+        self.assertTrue(refused.startswith("error:"), refused)
+        self.assertIn("has not been read", refused)
+        self.assertEqual((self.root / "a.py").read_text(), "x = 1\n")
+        la.run_tool(self.ctx, "read_file", {"path": "a.py"})
+        edited = la.run_tool(self.ctx, "edit_file",
+                             {"path": "a.py", "old_text": "x = 1",
+                              "new_text": "x = 2"})
+        self.assertEqual(edited, "edited a.py")
+        self.assertEqual((self.root / "a.py").read_text(), "x = 2\n")
+        # a second edit needs no re-read: the agent made the last change
+        again = la.run_tool(self.ctx, "edit_file",
+                            {"path": "a.py", "old_text": "x = 2",
+                             "new_text": "x = 3"})
+        self.assertEqual(again, "edited a.py")
+
+    def test_write_new_file_unaffected_overwrite_needs_read(self):
+        created = la.run_tool(self.ctx, "write_file",
+                              {"path": "new.txt", "content": "v1"})
+        self.assertIn("wrote new.txt", created)
+        # the agent wrote it, so overwriting its own file is fine
+        self.assertIn("wrote new.txt", la.run_tool(
+            self.ctx, "write_file", {"path": "new.txt", "content": "v2"}))
+        # but a pre-existing file it never read cannot be overwritten
+        (self.root / "old.txt").write_text("original", encoding="utf-8")
+        refused = la.run_tool(self.ctx, "write_file",
+                              {"path": "old.txt", "content": "clobbered"})
+        self.assertTrue(refused.startswith("error:"), refused)
+        self.assertEqual((self.root / "old.txt").read_text(), "original")
+        la.run_tool(self.ctx, "read_many_files",
+                    {"files": [{"path": "old.txt"}]})
+        self.assertIn("wrote old.txt", la.run_tool(
+            self.ctx, "write_file", {"path": "old.txt", "content": "new"}))
+
+    def test_change_bypassing_read_tracking_invalidates(self):
+        target = self.root / "b.py"
+        target.write_text("y = 1\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "b.py"})
+        # simulate a shell edit: content (and size) change behind the
+        # agent's back
+        la.run_tool(self.ctx, "run_shell",
+                    {"command": "printf 'y = 100\n' > b.py"})
+        refused = la.run_tool(self.ctx, "edit_file",
+                              {"path": "b.py", "old_text": "y = 100",
+                               "new_text": "y = 2"})
+        self.assertTrue(refused.startswith("error:"), refused)
+        self.assertIn("changed on disk since it was last read", refused)
+        la.run_tool(self.ctx, "read_file", {"path": "b.py"})
+        self.assertEqual(la.run_tool(
+            self.ctx, "edit_file",
+            {"path": "b.py", "old_text": "y = 100", "new_text": "y = 2"}),
+            "edited b.py")
+
+    def test_opt_out_flag_and_config(self):
+        (self.root / "c.py").write_text("z = 1\n", encoding="utf-8")
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda text: None,
+                         require_prior_read=False)
+        self.assertEqual(la.run_tool(
+            ctx, "edit_file",
+            {"path": "c.py", "old_text": "z = 1", "new_text": "z = 2"}),
+            "edited c.py")
+        # the config flag round-trips and is validated as a boolean
+        (self.root / ".nexvora.json").write_text(
+            json.dumps({"require_prior_read": False}), encoding="utf-8")
+        self.assertEqual(la.load_config(self.root)["require_prior_read"],
+                         False)
+        (self.root / ".nexvora.json").write_text(
+            json.dumps({"require_prior_read": "no"}), encoding="utf-8")
+        with self.assertRaisesRegex(la.ToolError,
+                                    "require_prior_read: expected a boolean"):
+            la.load_config(self.root)
+
 
 
 if __name__ == "__main__":

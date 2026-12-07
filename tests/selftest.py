@@ -2109,6 +2109,14 @@ class TestProviderCliSync(unittest.TestCase):
                     la.main(["--provider", name, "--help"])
                 self.assertEqual(ctx.exception.code, 0)
 
+    def test_vscode_provider_enum_matches_config_providers(self):
+        pkg = Path(la.__file__).resolve().parent / "vscode-extension" / "package.json"
+        with open(pkg, encoding="utf-8") as f:
+            data = json.load(f)
+        enum = data["contributes"]["configuration"]["properties"]["nexvora.provider"]["enum"]
+        self.assertEqual(len(enum), len(set(enum)))  # no duplicates
+        self.assertEqual(set(enum), set(la.CONFIG_PROVIDERS) | {""})
+
 
 class _FakeResponse:
     def __enter__(self):

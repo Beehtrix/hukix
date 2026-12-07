@@ -3592,10 +3592,57 @@ def load_memory(root):
         p = Path(root) / name
         if p.is_file():
             try:
-                return name, p.read_text(encoding="utf-8", errors="replace")[:12000]
+                text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            return name, expand_memory_imports(text, p.parent, {p.resolve()})[:12000]
     return None, ""
+
+
+_IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
+
+
+def expand_memory_imports(text, base_dir, seen=None):
+    """Replace `@path` lines in a memory file with the referenced file.
+
+    A line that is just `@relative/path` is replaced by that file's
+    content, resolved relative to the memory file that contains the line,
+    so instructions can be split across focused files (testing.md,
+    style.md) instead of one monolith. Imports nest: an imported file's
+    own `@path` lines expand too, resolved relative to that file.
+
+    A line only counts as an import when the token after `@` looks like a
+    path (it contains `/` or `.`), so `@decorator` in a code sample and
+    `@someone` mentions are left alone. Import cycles are detected and
+    reported in place instead of recursing forever, and a missing file
+    produces a warning marker instead of a crash. `seen` is the set of
+    files already on the import chain; pass the importing file itself so
+    a self-import is a cycle.
+    """
+    base = Path(base_dir)
+    seen = set() if seen is None else seen
+    out = []
+    for line in (text or "").splitlines():
+        match = _IMPORT_LINE.match(line.strip())
+        rel = match.group(1) if match else None
+        if not rel or ("/" not in rel and "." not in rel):
+            out.append(line)
+            continue
+        target = Path(rel).resolve() if os.path.isabs(rel) else (base / rel).resolve()
+        if target in seen:
+            out.append("<!-- @import cycle detected: %s — skipped -->" % rel)
+            continue
+        try:
+            imported = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            out.append("<!-- @import missing file: %s — skipped -->" % rel)
+            continue
+        seen.add(target)
+        try:
+            out.append(expand_memory_imports(imported, target.parent, seen))
+        finally:
+            seen.discard(target)
+    return "\n".join(out)
 
 
 def _session_dir():

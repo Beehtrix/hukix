@@ -1966,6 +1966,41 @@ class TestAutomations(unittest.TestCase):
         ran2 = la.run_due_automations(provider, self.ctx, now=now)
         self.assertEqual(ran2, [])
 
+    def test_run_due_failing_job_does_not_abort_rest(self):
+        self._create(name="bad-job", schedule="15m", task="bad")
+        self._create(name="good-job", schedule="15m", task="good")
+        now = datetime(2026, 12, 4, 12, 0, 0)
+        with patch.object(la, "agent_turn", side_effect=[
+                la.ToolError("provider returned invalid JSON: Expecting "
+                             "value: line 1 column 1 (char 0)"),
+                "All good."]):
+            ran = la.run_due_automations(None, self.ctx, now=now)
+        self.assertEqual([r["name"] for r in ran], ["bad-job", "good-job"])
+        self.assertEqual(ran[0]["status"], "error")
+        self.assertIn("invalid JSON", ran[0]["summary"])
+        self.assertEqual(ran[1]["status"], "ok")
+        # Both jobs stamped, so neither hot-loops on the next tick.
+        self.assertEqual(self._spec("bad-job")["last_run"],
+                         "2026-12-04T12:00:00")
+        self.assertEqual(self._spec("good-job")["last_run"],
+                         "2026-12-04T12:00:00")
+        log = self.root / ".nexvora" / "automations" / "logs" / "bad-job.log"
+        self.assertIn("status=error", log.read_text(encoding="utf-8"))
+
+    def test_run_due_unexpected_error_does_not_abort_rest(self):
+        self._create(name="boom-job", schedule="15m", task="boom")
+        self._create(name="good-job", schedule="15m", task="good")
+        now = datetime(2026, 12, 4, 12, 0, 0)
+        with patch.object(la, "agent_turn", side_effect=[
+                RuntimeError("boom"), "All good."]):
+            ran = la.run_due_automations(None, self.ctx, now=now)
+        self.assertEqual([r["name"] for r in ran], ["boom-job", "good-job"])
+        self.assertEqual(ran[0]["status"], "error")
+        self.assertIn("unexpected error", ran[0]["summary"])
+        self.assertEqual(ran[1]["status"], "ok")
+        self.assertEqual(self._spec("boom-job")["last_run"],
+                         "2026-12-04T12:00:00")
+
     def test_plan_mode_blocks_create(self):
         self.ctx.plan_mode = True
         out = self._create(name="blocked")
@@ -2142,6 +2177,22 @@ class TestRetryBackoff(unittest.TestCase):
                              lambda s: sleeps.append(s)):
             with self.assertRaises(la.ToolError):
                 la._http_json("https://example.test/v1", {}, {})
+        self.assertEqual(sleeps, [])
+
+    def test_http_json_non_json_200_is_clean_tool_error(self):
+        class _HtmlResponse(_FakeResponse):
+            def read(self):
+                return b"<html><body>proxy error page</body></html>"
+
+        sleeps = []
+        with patch.object(la.urllib.request, "urlopen",
+                          return_value=_HtmlResponse()), \
+                patch.object(la.time, "sleep",
+                             lambda s: sleeps.append(s)):
+            with self.assertRaises(la.ToolError) as ctx:
+                la._http_json("https://example.test/v1", {}, {})
+        self.assertIn("invalid JSON", str(ctx.exception))
+        # A deterministic parse failure is not retried.
         self.assertEqual(sleeps, [])
 
 

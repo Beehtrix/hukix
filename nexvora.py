@@ -1991,7 +1991,9 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
 
     Appends one line per run to .nexvora/automations/logs/<name>.log and
     stamps last_run in the spec — also on failure, so a broken job does
-    not hot-loop on every scheduler tick. Returns a list of
+    not hot-loop on every scheduler tick. A job that fails — with a
+    ToolError or any unexpected exception — is recorded as an error and
+    the remaining due jobs still run. Returns a list of
     {"name", "status", "summary"} dicts, one per job that ran.
     """
     now = now or datetime.now()
@@ -2006,6 +2008,10 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
             status, summary = "ok", (final or "").strip()
         except ToolError as e:
             status, summary = "error", str(e)
+        except Exception as e:
+            # One job's unexpected failure must not abort the run:
+            # record it like any other per-job error and keep going.
+            status, summary = "error", "unexpected error: %s" % e
         stamp = now.isoformat(timespec="seconds")
         spec["last_run"] = stamp
         _save_automation(ctx, spec)
@@ -2569,7 +2575,14 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
         reason = "network error"
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                try:
+                    return json.loads(resp.read().decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    # A 200 with a non-JSON body (e.g. an HTML error page
+                    # from a proxy) is a provider error, not a crash:
+                    # retrying cannot help, so fail cleanly at once.
+                    raise ToolError(
+                        "provider returned invalid JSON: %s" % e)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:600]
             if e.code != 429 and e.code < 500:

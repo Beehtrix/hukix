@@ -758,6 +758,38 @@ class TestV03Features(unittest.TestCase):
         la._guard_context(msgs, budget=1000)
         self.assertIn("trimmed", msgs[1]["content"])
 
+    def test_context_budget_follows_provider(self):
+        # ~40k estimated tokens: over the 24k local budget, under the 150k default.
+        def run_turn(provider):
+            # Drive the real agent_turn; record what the provider is sent.
+            seen = []
+            def fake_chat(system, messages):
+                seen.append([dict(m) for m in messages])
+                return {"text": "done", "tool_calls": []}
+            provider.chat = fake_chat
+            tmp = tempfile.mkdtemp(prefix="nexvora-budget-")
+            try:
+                ctx = la.Context(tmp, print_fn=lambda s: None)
+                msgs = [{"role": "user", "content": "hi"},
+                        {"role": "tool", "tool_call_id": "1", "name": "read_file",
+                         "content": "x" * 160000}]
+                la.agent_turn(provider, ctx, msgs, "continue", system="sys")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            return seen[0]
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEXVORA_CONTEXT_BUDGET", None)
+            self.assertLess(la._context_budget(la.make_provider("ollama")),
+                            la.DEFAULT_CONTEXT_BUDGET)
+            self.assertEqual(la._context_budget(None), la.DEFAULT_CONTEXT_BUDGET)
+            # Local provider: agent_turn trims the old tool result before the call.
+            sent = run_turn(la.make_provider("ollama"))
+            self.assertIn("trimmed", sent[1]["content"])
+            # Default budget: the same transcript reaches the provider untouched.
+            sent = run_turn(ScriptedProvider([]))
+            self.assertEqual(len(sent[1]["content"]), 160000)
+
     def test_session_roundtrip(self):
         msgs = [{"role": "user", "content": "hello"}]
         old_home = os.environ.get("HOME")

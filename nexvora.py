@@ -3076,8 +3076,10 @@ def make_provider(provider_name=None, model=None):
         return prov
     if provider_name == "ollama":
         # Local open-weight model via Ollama — no API key exists or is needed.
-        return OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
+        prov = OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
                               os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434/v1")
+        prov.context_budget = OLLAMA_CONTEXT_BUDGET
+        return prov
     raise ToolError(
         "no provider available — set ANTHROPIC_API_KEY or OPENAI_API_KEY "
         "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
@@ -3113,7 +3115,30 @@ def _estimate_tokens(messages):
     return total // 4
 
 
-def _guard_context(messages, budget=150000):
+DEFAULT_CONTEXT_BUDGET = 150000
+# qwen2.5-coder has a 32k window; leave headroom for the model's reply.
+OLLAMA_CONTEXT_BUDGET = 24000
+
+
+def _context_budget(provider=None):
+    """Token budget the context guard enforces for this provider.
+
+    NEXVORA_CONTEXT_BUDGET overrides everything. Otherwise a provider may
+    carry its own `context_budget` (local models set one), and the
+    default is the 150k budget that large hosted models use.
+    """
+    env = os.environ.get("NEXVORA_CONTEXT_BUDGET", "").strip()
+    if env:
+        try:
+            value = int(env)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return getattr(provider, "context_budget", None) or DEFAULT_CONTEXT_BUDGET
+
+
+def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET):
     """Keep the transcript inside a sane token budget.
 
     Strategy: shrink OLD tool results first (they are the bulk and the
@@ -3157,7 +3182,7 @@ _COMPACT_SYSTEM = (
     "files, functions and values. Plain text, under 600 words.")
 
 
-def _compact_context(provider, system, messages, budget=150000,
+def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
                      keep_head=2, keep_tail=10, focus=""):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
@@ -3209,10 +3234,14 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     messages.append({"role": "user", "content": user_text})
     final_text = ""
     usage_in = usage_out = 0
+    budget = _context_budget(provider)
+    if os.environ.get("NEXVORA_DEBUG"):
+        print("context budget: %d tokens" % budget, file=sys.stderr)
     for _ in range(max_steps):
-        _guard_context(messages)
-        if _estimate_tokens(messages) > 150000:
-            _compact_context(provider, system or SYSTEM_PROMPT, messages)
+        _guard_context(messages, budget)
+        if _estimate_tokens(messages) > budget:
+            _compact_context(provider, system or SYSTEM_PROMPT, messages,
+                             budget=budget)
         resp = None
         streamed = {"shown": False}
         stream_fn = getattr(ctx, "stream_fn", None)

@@ -15,11 +15,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -450,6 +452,86 @@ class ProviderConvertTest(unittest.TestCase):
             for k, v in old.items():
                 if v is not None:
                     os.environ[k] = v
+
+
+class TestBackgroundShell(unittest.TestCase):
+    """run_shell run_in_background + task_output / task_stop (#17)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def _start(self, code, background=True):
+        cmd = "%s -c %s" % (sys.executable, json.dumps(code))
+        return la.run_tool(self.ctx, "run_shell",
+                           {"command": cmd, "run_in_background": background})
+
+    def _wait_finished(self, task_id, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            out = la.run_tool(self.ctx, "task_output", {"task_id": task_id})
+            if "finished" in out:
+                return out
+            time.sleep(0.05)
+        self.fail("task %s did not finish in %.1fs" % (task_id, timeout))
+
+    def test_background_short_lived_command(self):
+        out = self._start("print('hello-bg')")
+        self.assertIn("started background task bg-1", out)
+        done = self._wait_finished("bg-1")
+        self.assertIn("hello-bg", done)
+        self.assertIn("exit code 0", done)
+
+    def test_background_output_is_incremental(self):
+        self._start("import sys, time; print('line-one', flush=True); "
+                    "time.sleep(0.6); print('line-two', flush=True)")
+        first = ""
+        deadline = time.time() + 5.0
+        while "line-one\n" not in first and time.time() < deadline:
+            first = la.run_tool(self.ctx, "task_output", {"task_id": "bg-1"})
+            time.sleep(0.05)
+        self.assertIn("line-one\n", first)
+        m = re.search(r"chars \d+\.\.(\d+) of \d+", first)
+        self.assertIsNotNone(m, first)
+        done = self._wait_finished("bg-1")
+        second = la.run_tool(self.ctx, "task_output",
+                             {"task_id": "bg-1", "offset": int(m.group(1))})
+        self.assertIn("line-two", second)
+        # The header echoes the command (which mentions line-one); the
+        # returned chunk itself must not repeat the first line.
+        self.assertNotIn("line-one", second.split("of 18):\n", 1)[1])
+        self.assertIn("finished", done)
+
+    def test_background_stop_kills_task(self):
+        out = self._start("import time; time.sleep(30)")
+        self.assertIn("started background task bg-1", out)
+        task = self.ctx.background_tasks["bg-1"]
+        self.assertIsNone(task["proc"].poll())
+        stopped = la.run_tool(self.ctx, "task_stop", {"task_id": "bg-1"})
+        self.assertIn("stopped task bg-1", stopped)
+        self.assertIsNotNone(task["proc"].poll())
+
+    def test_finish_kills_and_summarises_into_transcript(self):
+        self._start("import time; time.sleep(30)")
+        task = self.ctx.background_tasks["bg-1"]
+        messages = []
+        summary = la.finish_background_tasks(self.ctx, messages)
+        self.assertIsNotNone(task["proc"].poll())
+        self.assertIn("bg-1", summary)
+        self.assertIn("killed", summary)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["role"], "assistant")
+        self.assertIn("bg-1", messages[0]["content"])
+
+    def test_task_output_unknown_id(self):
+        out = la.run_tool(self.ctx, "task_output", {"task_id": "bg-99"})
+        self.assertIn("no background task", out)
 
 
 class TestReadManyFiles(unittest.TestCase):

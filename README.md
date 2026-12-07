@@ -88,7 +88,11 @@ prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
 the order base, project memory, skills catalogue, appended text.
 Set `NEXVORA_DEBUG=1` to print the effective system prompt to stderr
-at startup and after `/clear`, for reproducibility.
+at startup and after `/clear`, for reproducibility. For a full trace,
+`--debug-file <path>` appends timestamped logs (provider
+requests/responses, retries, tool dispatch, compaction) to a plain-text
+file, and `--verbose` writes the same events to stderr; API keys and
+Authorization headers are redacted from the log.
 
 ## What it does on a build
 

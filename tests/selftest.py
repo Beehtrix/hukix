@@ -2391,6 +2391,93 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertEqual(sleeps, [])
 
 
+class TestDebugLogging(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.log = str(self.root / "debug.log")
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              input_fn=lambda prompt="": "y",
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        la.close_debug_sink()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _log_text(self):
+        return Path(self.log).read_text(encoding="utf-8")
+
+    def test_debug_log_writes_timestamped_line_to_file(self):
+        la.set_debug_sink(self.log)
+        la.debug_log("test-event", "some detail")
+        text = self._log_text()
+        self.assertIn("test-event some detail", text)
+        # One event per line, timestamped (ISO-8601 UTC prefix).
+        self.assertRegex(text.splitlines()[0],
+                         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+    def test_debug_log_redacts_api_keys_and_auth_headers(self):
+        secret = "sk-ant-testsecret-12345678"
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": secret}):
+            la.set_debug_sink(self.log)
+            la.debug_log("provider request",
+                         "POST https://x Authorization: Bearer " + secret)
+            la.debug_log("provider response", "key was " + secret)
+        text = self._log_text()
+        self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", text)
+
+    def test_debug_log_is_noop_without_sink_or_verbose(self):
+        la.close_debug_sink()
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            la.debug_log("test-event", "should go nowhere")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_verbose_writes_to_stderr(self):
+        la.set_debug_sink(verbose=True)
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            la.debug_log("test-event", "on stderr")
+        self.assertIn("test-event on stderr", err.getvalue())
+
+    def test_http_json_logs_request_and_response(self):
+        la.set_debug_sink(self.log)
+        with patch.object(la.urllib.request, "urlopen",
+                          return_value=_FakeResponse()):
+            result = la._http_json("https://example.test/v1", {},
+                                   {"Authorization": "Bearer sekrit-token-123"})
+        self.assertEqual(result, {"ok": True})
+        text = self._log_text()
+        self.assertIn("provider request POST https://example.test/v1", text)
+        self.assertIn("provider response ok", text)
+        self.assertNotIn("sekrit-token-123", text)
+
+    def test_tool_dispatch_logged_in_scripted_turn(self):
+        la.set_debug_sink(self.log)
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call("1", "list_files", {})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "list files")
+        self.assertEqual(final, "done")
+        self.assertIn("tool list", self._log_text())
+
+    def test_compaction_logged(self):
+        la.set_debug_sink(self.log)
+        msgs = _long_transcript()
+        stub = _StubProvider()
+        self.assertTrue(la._compact_context(stub, "sys", msgs, budget=100))
+        text = self._log_text()
+        self.assertIn("compaction summarised", text)
+
+    def test_cli_flags_open_debug_file(self):
+        with patch.object(la, "make_provider",
+                          side_effect=la.ToolError("no provider")), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            rc = la.main(["--debug-file", self.log, "--cwd", self.tmp, "hi"])
+        self.assertEqual(rc, 2)
+        self.assertTrue(Path(self.log).is_file())
+
+
 class TestConnectorKey(unittest.TestCase):
     def test_unknown_connector_returns_none(self):
         self.assertIsNone(la._connector_key("custom.does-not-exist-xyz"))

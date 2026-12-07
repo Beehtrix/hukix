@@ -1537,8 +1537,53 @@ def tool_site_check(ctx, path="."):
     return "\n".join(lines)
 
 
+def _shell_first_word(command):
+    """First shell word of command, or None when it cannot be parsed."""
+    try:
+        words = shlex.split(command.strip(), posix=True)
+    except ValueError:
+        return None
+    return words[0] if words else None
+
+
+def _shell_has_chaining(command):
+    """True when command chains or substitutes beyond its first word.
+
+    `;`, `&&`, `||`, `|`, newlines, backticks and `$(...)` outside quotes
+    are chaining. Inside single quotes everything is literal; inside
+    double quotes `;`/`&`/`|` are literal but backticks and `$(...)`
+    still run, so those still count.
+    """
+    in_single = in_double = False
+    text = command.strip()
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch in ";\n\r|&" and not in_single and not in_double:
+            return True
+        elif ch == "`" and not in_single:
+            return True
+        elif ch == "$" and not in_single and i + 1 < len(text) and text[i + 1] == "(":
+            return True
+        i += 1
+    return False
+
+
+def _shell_allowlisted(command, allow_shell):
+    """True only when the command's first word is allowlisted and the
+    command does not chain: `pytest --version` is fine, but
+    `pytest; rm -rf ...`, `pytestx` and `echo $(id)` are not."""
+    first = _shell_first_word(command)
+    return (first is not None and first in allow_shell
+            and not _shell_has_chaining(command))
+
+
 def tool_run_shell(ctx, command):
-    allowed = any(command.strip().startswith(prefix) for prefix in ctx.allow_shell)
+    allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
         ctx.print_fn("[shell] %s" % command)
         try:

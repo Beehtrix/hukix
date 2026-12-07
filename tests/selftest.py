@@ -683,6 +683,59 @@ class TestV03Features(unittest.TestCase):
         self.assertIn("allowed-ran", out)
         self.assertEqual(asked, [])
 
+    def test_shell_allowlist_chained_command_prompts(self):
+        answers = iter(["n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "echo hello; echo pwned"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_pipe_and_and_prompts(self):
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["pytest"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "pytest --version && rm -rf /tmp/x"})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": "pytest --version | tee out.txt"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_longer_word_prompts(self):
+        answers = iter(["n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["pytest"])
+        out = la.run_tool(ctx, "run_shell", {"command": "pytestx --version"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_substitution_prompts(self):
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell", {"command": "echo $(id)"})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell", {"command": "echo `id`"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_shell_allowlist_quoted_separator_stays_approved(self):
+        asked = []
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: asked.append(1) or "n",
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell", {"command": 'echo "a;b"'})
+        self.assertIn("a;b", out)
+        self.assertEqual(asked, [])
+
     def test_config_roundtrip(self):
         (Path(self.tmp) / ".nexvora.json").write_text(
             json.dumps({"provider": "ollama", "bogus": 1}), encoding="utf-8")

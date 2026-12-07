@@ -1286,9 +1286,23 @@ _TECH_SIGNATURES = [
 
 
 def _meta_map(html_text):
+    from html.parser import HTMLParser
+
     metas = {}
-    for m in re.finditer(r'<meta[^>]+(?:name|property)\s*=\s*"([^"]+)"[^>]+content\s*=\s*"([^"]*)"', html_text, re.I):
-        metas[m.group(1).lower()] = m.group(2)
+
+    class MetaParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag != "meta":
+                return
+            attributes = dict(attrs)
+            name = attributes.get("name") or attributes.get("property")
+            content = attributes.get("content")
+            if name and content is not None:
+                metas[name.lower()] = content
+
+    parser = MetaParser()
+    parser.feed(html_text)
+    parser.close()
     return metas
 
 

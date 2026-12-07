@@ -1678,6 +1678,29 @@ class TestSiteCheck(unittest.TestCase):
             "broken internal link: /missing.html",
         ])
 
+    def test_meta_map_accepts_attribute_orders_and_quotes(self):
+        cases = (
+            ('<meta name="description" content="Normal">', "description", "Normal"),
+            ('<meta content="Reversed" name="description">', "description", "Reversed"),
+            ("<meta name='description' content='Single'>", "description", "Single"),
+            ('<meta property="og:description" content="Social">', "og:description", "Social"),
+        )
+        for tag, name, content in cases:
+            with self.subTest(tag=tag):
+                self.assertEqual(la._meta_map(tag), {name: content})
+
+    def test_valid_meta_descriptions_are_not_reported_missing(self):
+        site = Path(self.tmp) / "metadata"
+        site.mkdir()
+        (site / "reversed.html").write_text(
+            '<title>Reversed</title><h1>Reversed</h1>'
+            '<meta content="Reversed description" name="description">')
+        (site / "single.html").write_text(
+            "<title>Single</title><h1>Single</h1>"
+            "<meta name='description' content='Single-quoted description'>")
+
+        self.assertEqual(la.check_site(site), [])
+
     def test_clean_site_reports_zero(self):
         clean = Path(self.tmp) / "clean"
         clean.mkdir()

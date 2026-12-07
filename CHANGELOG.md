@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The context guard budget follows the provider (fixes #135). The
+  150k budget was hard-coded in `_guard_context`, `_compact_context` and
+  `agent_turn`, so small-window models such as Ollama's qwen2.5-coder
+  overflowed before anything was trimmed. The Ollama provider now uses a
+  24k budget, and hosted providers keep 150k. Behaviour change: Ollama
+  users with a larger configured context get trimming at 24k; set
+  `NEXVORA_CONTEXT_BUDGET` to override. `NEXVORA_DEBUG=1` prints the
+  budget in force. 1 new selftest (170 total).
 - A non-JSON 200 response from a provider no longer crashes the session
   (fixes #133). `_http_json` raised the raw `json.JSONDecodeError`
   from a bare `json.loads`, so an HTML error page from a proxy killed

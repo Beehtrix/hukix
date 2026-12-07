@@ -173,7 +173,10 @@ automatically, and a server that crashes again is marked down and its
 tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
-429/5xx.
+429/5xx. The guard's budget follows the provider: 150k tokens for hosted
+models, 24k for the local Ollama provider (a 32k window). If your Ollama
+model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
+to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 
 ## The family
 
@@ -188,7 +191,7 @@ of dropping messages, and provider calls retry with backoff on
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 169 tests, no network or API key —
+python3 -m unittest tests.selftest   # 170 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

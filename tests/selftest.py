@@ -2019,6 +2019,19 @@ class TestMistralProvider(unittest.TestCase):
         self.assertEqual(prov.name, "mistral")
 
 
+class TestProviderCliSync(unittest.TestCase):
+    def test_cli_provider_choices_match_config_providers(self):
+        with open(la.__file__, encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn("choices=sorted(CONFIG_PROVIDERS)", source)
+        for name in ("openai-compatible", "compatible"):
+            self.assertIn(name, la.CONFIG_PROVIDERS)
+            with patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as ctx:
+                    la.main(["--provider", name, "--help"])
+                self.assertEqual(ctx.exception.code, 0)
+
+
 class _FakeResponse:
     def __enter__(self):
         return self

@@ -2657,6 +2657,10 @@ def _run_hook(ctx, hook_name):
 
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
+    if not _tool_exposed(name) and (name in MCP_DISPATCH or name in TOOL_FUNCS):
+        # The model should never see these, but refuse a call to one anyway.
+        return ("error: tool %s is not enabled for this run "
+                "(see --allowed-tools / --disallowed-tools)" % name)
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -3297,13 +3301,45 @@ def _spec_schema(t):
     return t.get("properties", {}), t.get("required", [])
 
 
-def all_tool_specs():
-    """Built-in specs plus any dynamically registered (MCP) tools."""
-    return TOOL_SPECS + DYNAMIC_TOOLS
-
-
 DYNAMIC_TOOLS = []   # specs registered at runtime (MCP servers)
 MCP_DISPATCH = {}    # full tool name -> (McpServer, remote tool name)
+
+# Per-run tool restriction (--allowed-tools / --disallowed-tools). Set once by
+# main(). It is process-wide, like DYNAMIC_TOOLS, so sub-agents share it.
+# TOOL_ALLOW None means every tool is a candidate.
+TOOL_ALLOW = None
+TOOL_DENY = frozenset()
+
+
+def set_tool_policy(allowed=None, disallowed=()):
+    global TOOL_ALLOW, TOOL_DENY
+    TOOL_ALLOW = None if allowed is None else frozenset(allowed)
+    TOOL_DENY = frozenset(disallowed or ())
+
+
+def _tool_exposed(name):
+    if TOOL_ALLOW is not None and name not in TOOL_ALLOW:
+        return False
+    return name not in TOOL_DENY
+
+
+def all_tool_specs():
+    """Built-in specs plus any dynamically registered (MCP) tools, minus
+    whatever the run's --allowed-tools / --disallowed-tools exclude."""
+    return [t for t in TOOL_SPECS + DYNAMIC_TOOLS if _tool_exposed(t["name"])]
+
+
+def parse_tool_names(text, flag):
+    """Split a comma-separated --allowed-tools / --disallowed-tools value.
+    Every name must be a known built-in or a connected MCP tool."""
+    names = [n.strip() for n in (text or "").split(",") if n.strip()]
+    if not names:
+        raise ToolError("%s needs at least one tool name" % flag)
+    known = {t["name"] for t in TOOL_SPECS + DYNAMIC_TOOLS}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise ToolError("%s: unknown tool(s): %s" % (flag, ", ".join(unknown)))
+    return names
 
 
 class AnthropicProvider:
@@ -4887,6 +4923,10 @@ def main(argv=None):
     resume_group.add_argument("--continue", dest="continue_session", action="store_true", help="resume the most recent session for this project directory")
     ap.add_argument("--rewind", nargs="?", const="", default=None, metavar="ID",
                     help="list conversation checkpoints in the saved session (--resume NAME, default: last), restore messages and files to checkpoint ID, save the result as a new fork session and exit")
+    ap.add_argument("--allowed-tools", default=None, metavar="NAMES",
+                    help="comma-separated tool names; expose only these to the model (sub-agents included)")
+    ap.add_argument("--disallowed-tools", default=None, metavar="NAMES",
+                    help="comma-separated tool names to remove from the full set (MCP tools by full name, e.g. mcp__docs__search)")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
@@ -4981,6 +5021,15 @@ def main(argv=None):
     if mcp_servers:
         import atexit
         atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)
+    try:
+        set_tool_policy(
+            allowed=(parse_tool_names(ns.allowed_tools, "--allowed-tools")
+                     if ns.allowed_tools is not None else None),
+            disallowed=(parse_tool_names(ns.disallowed_tools, "--disallowed-tools")
+                        if ns.disallowed_tools is not None else ()))
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
 
     print("Nexvora %s — provider %s, model %s, project %s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,

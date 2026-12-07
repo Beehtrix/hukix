@@ -37,6 +37,13 @@
   still running when the session ends are killed and their final output
   is summarised into the saved session transcript, so the work is never
   lost silently. 5 new selftests (224 total).
+- `--allowed-tools` and `--disallowed-tools` restrict the tool set per run
+  (fixes #42). `--allowed-tools` takes a comma-separated list and exposes
+  only those tools to the model; `--disallowed-tools` removes the named
+  tools from the full set. MCP tools are addressed by full name
+  (`mcp__<server>__<tool>`). Both flags apply to sub-agents too, and a
+  call to a hidden tool is refused. Unknown names exit with status 2.
+  9 new selftests.
 - The context guard budget follows the provider (fixes #135). The
   150k budget was hard-coded in `_guard_context`, `_compact_context` and
   `agent_turn`, so small-window models such as Ollama's qwen2.5-coder

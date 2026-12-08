@@ -1333,6 +1333,111 @@ class TestMemoryImports(unittest.TestCase):
         out = la.expand_memory_imports(text, self.tmp)
         self.assertEqual(out, text)
 
+class TestHierarchicalMemory(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _set_home(self, path):
+        os.environ["HOME"] = str(path)
+
+    def test_user_level_file_loads_first(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule: always test.\n",
+                                             encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule: use tabs.\n",
+                                              encoding="utf-8")
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual([label for label, _ in entries],
+                         ["~/.nexvora/NEXVORA.md", "NEXVORA.md"])
+        name, text = la.load_memory(self.tmp)
+        self.assertEqual(name, "~/.nexvora/NEXVORA.md, NEXVORA.md")
+        self.assertLess(text.index("User rule"), text.index("Project rule"))
+
+    def test_parent_directories_load_root_first_nearer_later(self):
+        deep = self.root / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (self.root / "a" / "AGENTS.md").write_text("Org rule.\n",
+                                                   encoding="utf-8")
+        (self.root / "a" / "b" / "NEXVORA.md").write_text("Team rule.\n",
+                                                         encoding="utf-8")
+        (deep / "CLAUDE.md").write_text("Project rule.\n", encoding="utf-8")
+        entries = la.load_memory_files(str(deep))
+        self.assertEqual([label for label, _ in entries],
+                         ["../../AGENTS.md", "../NEXVORA.md", "CLAUDE.md"])
+        _, text = la.load_memory(str(deep))
+        self.assertLess(text.index("Org rule"), text.index("Team rule"))
+        self.assertLess(text.index("Team rule"), text.index("Project rule"))
+
+    def test_first_file_per_directory_only(self):
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("Shadowed rule.\n",
+                                             encoding="utf-8")
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual([label for label, _ in entries], ["NEXVORA.md"])
+        _, text = la.load_memory(self.tmp)
+        self.assertNotIn("Shadowed rule", text)
+
+    def test_same_file_loads_once(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        # The project root IS the user-level directory: one file, one load.
+        entries = la.load_memory_files(str(home_dir))
+        self.assertEqual(len(entries), 1)
+        self.assertIn("User rule", entries[0][1])
+
+    def test_no_files_returns_empty(self):
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual(entries, [])
+        self.assertEqual(la.load_memory(self.tmp), (None, ""))
+
+    def test_system_prompt_orders_user_before_project(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        system = la.build_system_prompt(ctx)
+        self.assertLess(system.index("User rule"), system.index("Project rule"))
+
+    def test_doctor_lists_memory_files(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/doctor", session)
+        self.assertTrue(result)
+        self.assertIn("Memory: ~/.nexvora/NEXVORA.md, NEXVORA.md",
+                      out.getvalue())
+
 class TestSystemPromptFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

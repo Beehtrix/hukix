@@ -34,6 +34,9 @@ For the built-in scanner, also install Loophalt (or point
 pip install loophalt
 ```
 
+Every flag, REPL command, config key and environment variable is
+documented in the [CLI reference](docs/cli-reference.md).
+
 ## Configure a model
 
 ```bash

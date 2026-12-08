@@ -2901,6 +2901,38 @@ class TestReadmeToolsTable(unittest.TestCase):
             self.assertIn("`%s`" % spec["name"], table, spec["name"])
 
 
+class TestCliReferenceSync(unittest.TestCase):
+    # docs/cli-reference.md is the user-facing copy of the CLI surface;
+    # if a flag, REPL command, config key or env var is added in code,
+    # this test fails until the reference documents it (issue #76).
+    def test_reference_covers_cli_surface(self):
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        with open(la.__file__, encoding="utf-8") as f:
+            source = f.read()
+        flags = set(re.findall(r'add_argument\(\s*"(--[a-z-]+)"', source))
+        flags.add("--help")  # argparse adds it; it is not an add_argument
+        self.assertTrue(flags)
+        for flag in sorted(flags):
+            self.assertIn("`%s`" % flag, reference, flag)
+        for name, _desc in la.REPL_COMMANDS:
+            base = name.split()[0]
+            self.assertIn("`%s" % base, reference, base)
+        for key in sorted(la.CONFIG_KEYS):
+            self.assertIn("`%s`" % key, reference, key)
+        env_vars = set(re.findall(r'environ\.get\("([A-Z_]+)"', source))
+        for names in la.PROVIDER_KEY_ENVS.values():
+            env_vars.update(names)
+        self.assertTrue(env_vars)
+        for var in sorted(env_vars):
+            self.assertIn("`%s`" % var, reference, var)
+        # Exit codes are part of the CLI contract the reference owns.
+        for code in ("| 0 |", "| 1 |", "| 2 |", "| 3 |", "| 130 |"):
+            self.assertIn(code, reference, code)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/cli-reference.md", readme)
+
+
 class _FakeResponse:
     def __enter__(self):
         return self

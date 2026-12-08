@@ -4517,6 +4517,7 @@ def load_config(root):
 
 REPL_COMMANDS = [
     ("/help", "list all REPL commands with one-line descriptions"),
+    ("/doctor", "show provider, model and setup diagnostics"),
     ("/clear", "forget the conversation (memory file and skills re-applied)"),
     ("/model [name]", "show the current model, or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
@@ -4529,6 +4530,23 @@ REPL_COMMANDS = [
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
+
+# API-key environment variables per provider, for /doctor. Mirrors
+# make_provider: keep the two in sync when a provider is added (a
+# selftest checks every CONFIG_PROVIDERS entry is covered). Ollama is
+# local and needs no key, hence the empty tuple.
+PROVIDER_KEY_ENVS = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "openai-compatible": ("OPENAI_API_KEY",),
+    "compatible": ("OPENAI_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "moonshot": ("MOONSHOT_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "ollama": (),
+}
 
 
 def _load_prompt_override(inline, file_path, root, flag):
@@ -4623,6 +4641,30 @@ def handle_repl_command(line, session):
         if session.commands:
             print("Custom commands: %s"
                   % ", ".join("/" + c for c in sorted(session.commands)))
+        return True
+    if line == "/doctor":
+        provider = session.provider
+        print("Nexvora %s — doctor" % VERSION)
+        print("Provider: %s" % provider.name)
+        print("Model: %s" % getattr(provider, "model", "(unknown)"))
+        base_url = getattr(provider, "base_url", None)
+        if base_url:
+            print("Endpoint: %s" % base_url)
+        key_envs = PROVIDER_KEY_ENVS.get(provider.name)
+        if key_envs is None:
+            print("API key: unknown provider")
+        elif not key_envs:
+            print("API key: not needed (local provider)")
+        else:
+            # Presence only — a key value must never reach the terminal.
+            print("API key: %s" % ", ".join(
+                "%s %s" % (name, "set" if os.environ.get(name) else "not set")
+                for name in key_envs))
+        print("Python: %s" % sys.version.split()[0])
+        print("Project: %s" % ctx.root)
+        print("Provider setup guide: docs/providers.md (per-provider "
+              "setup, env vars and auth / rate-limit / model-not-found "
+              "troubleshooting)")
         return True
     if line == "/skills":
         if ctx.skills:

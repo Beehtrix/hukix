@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Provider setup guides (fixes #77). New `docs/providers.md` covers
+  every provider (Anthropic, OpenAI and OpenAI-compatible endpoints,
+  Gemini, Moonshot, Groq, OpenRouter, Mistral, Ollama/local): where to
+  get a key, the env vars or connected account it uses, endpoint and
+  default model, known limitations (billing gates, free-tier caps,
+  the Gemini thought-signature and Groq/Cloudflare user-agent quirks),
+  and auth / rate-limit / model-not-found troubleshooting per
+  provider. A summary table lists env var, default model,
+  tool-calling support and vision support (text-only today) for all
+  providers, and the selection rules are written down: only
+  Anthropic/OpenAI/Gemini keys auto-detect, the rest need an explicit
+  `--provider`. The README links the guide from the model-setup
+  section, and a new `/doctor` REPL command prints the provider,
+  model, endpoint and key-variable presence (never the value) with a
+  link to the guide. 3 new selftests (227 total), including one that
+  fails if the guide drifts from the providers, env vars or default
+  models in code.
 - Background shell commands (fixes #17). `run_shell` accepts
   `run_in_background` and returns a task id at once instead of blocking
   the turn, so a dev server, long build or test watcher no longer stalls

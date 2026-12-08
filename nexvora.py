@@ -112,6 +112,11 @@ How you work:
 If a tool returns an error, read it and adapt — do not repeat the exact same failing call."""
 
 MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
+# Default cap for a tool result kept in the transcript (issue #22):
+# anything longer is spilled to a file under the session directory and
+# only its head and tail reach the model. Override in .nexvora.json
+# with "max_tool_output_chars".
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8000
 MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
 MAX_READ_MANY_FILES = 20  # files per read_many_files call
@@ -513,7 +518,8 @@ class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
                  depth=0, provider=None, system_prompt=None,
-                 append_system_prompt=None, require_prior_read=True):
+                 append_system_prompt=None, require_prior_read=True,
+                 max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -552,6 +558,11 @@ class Context:
         # Disable with "require_prior_read": false in .nexvora.json.
         self.require_prior_read = require_prior_read
         self.read_registry = {}
+        # Bound for a tool result kept in the transcript (issue #22):
+        # results longer than this are spilled to a file (see
+        # _bound_tool_output). Spill files are numbered per context.
+        self.max_tool_output_chars = max_tool_output_chars
+        self._spill_seq = 0
         # Background shell tasks (issue #17): run_shell with
         # run_in_background stores the live Popen here, keyed by task
         # id ("bg-1", "bg-2", ...). finish_background_tasks kills any
@@ -2995,6 +3006,30 @@ def _run_hook(ctx, hook_name):
         return "\n[hook %s failed: %s]" % (hook_name, e)
 
 
+def _bound_tool_output(ctx, name, result):
+    """Bound an oversized tool result at capture time (issue #22).
+
+    Results longer than `ctx.max_tool_output_chars` are written in full
+    to a spill file under the session directory, and the transcript
+    keeps the first and last chunk plus the spill path and total size,
+    so the model can read the middle back if it needs it. Results
+    within the limit pass through untouched.
+    """
+    limit = getattr(ctx, "max_tool_output_chars", None) or DEFAULT_MAX_TOOL_OUTPUT_CHARS
+    if len(result) <= limit:
+        return result
+    ctx._spill_seq += 1
+    spills = _session_dir() / "spills"
+    spills.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", name or "tool")
+    path = spills / ("%s-%d.txt" % (safe_name, ctx._spill_seq))
+    path.write_text(result, encoding="utf-8")
+    half = max(1, limit // 2)
+    return ("%s\n[... output truncated: %d chars total — full output saved to %s; "
+            "read it back if you need the middle ...]\n%s"
+            % (result[:half], len(result), path, result[-half:]))
+
+
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
     if check_permission(ctx, name, args) == "deny":
@@ -4740,6 +4775,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
             else:
                 ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
                 result = run_tool(ctx, tc["name"], tc["args"])
+                result = _bound_tool_output(ctx, tc["name"], result)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
         if malformed:
@@ -4763,7 +4799,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
-               "allow_shell", "hooks", "mcp_servers", "require_prior_read"}
+               "allow_shell", "hooks", "mcp_servers", "require_prior_read",
+               "max_tool_output_chars"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -5227,7 +5264,7 @@ def validate_config_data(data, path=".nexvora.json"):
         value = data["model"]
         if not isinstance(value, str) or not value.strip():
             error("model", "a non-empty string", value)
-    for key in ("max_steps", "shell_timeout"):
+    for key in ("max_steps", "shell_timeout", "max_tool_output_chars"):
         if key in data:
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -5778,7 +5815,10 @@ def main(argv=None):
                   hooks=cfg.get("hooks") or {},
                   system_prompt=system_prompt,
                   append_system_prompt=append_system_prompt,
-                  require_prior_read=cfg.get("require_prior_read", True))
+                  require_prior_read=cfg.get("require_prior_read", True),
+                  max_tool_output_chars=int(
+                      cfg.get("max_tool_output_chars")
+                      or DEFAULT_MAX_TOOL_OUTPUT_CHARS))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)

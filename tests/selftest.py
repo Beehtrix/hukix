@@ -164,6 +164,77 @@ class AgentLoopTest(unittest.TestCase):
             self.assertIn("NOT scanned", result)
 
 
+class TestToolOutputSpill(unittest.TestCase):
+    """Issue #22: oversized tool results spill to a file at capture time."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.spill_tmp = tempfile.TemporaryDirectory()
+        self.spills = Path(self.spill_tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append,
+                              max_tool_output_chars=100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.spill_tmp.cleanup()
+
+    def _run(self, script):
+        provider = ScriptedProvider(script)
+        messages = []
+        with patch.object(la, "_session_dir", return_value=self.spills):
+            final = la.agent_turn(provider, self.ctx, messages, "go")
+        return final, messages
+
+    def test_oversized_tool_output_spills_to_file(self):
+        big = "%s -c %s" % (sys.executable, json.dumps("print('y' * 20000)"))
+        script = [
+            {"text": "", "tool_calls": [call("1", "run_shell", {"command": big})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        final, messages = self._run(script)
+        self.assertEqual(final, "done")
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(results), 1)
+        shown = results[0]
+        # head + tail kept, middle replaced by the spill note
+        self.assertTrue(shown.startswith("exit code 0\n" + "y" * 37))
+        self.assertTrue(shown.endswith("y" * 50))
+        self.assertNotIn("y" * 20000, shown)
+        self.assertIn("output truncated: 20012 chars total", shown)
+        spilled = list((self.spills / "spills").glob("*.txt"))
+        self.assertEqual(len(spilled), 1)
+        self.assertIn(str(spilled[0]), shown)
+        full = spilled[0].read_text(encoding="utf-8")
+        self.assertEqual(len(full), 20012)
+        self.assertTrue(full.startswith("exit code 0\n"))
+        self.assertIn("y" * 20000, full)
+
+    def test_small_tool_output_untouched(self):
+        script = [
+            {"text": "", "tool_calls": [
+                call("1", "run_shell", {"command": "echo hello"})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        final, messages = self._run(script)
+        self.assertEqual(final, "done")
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertEqual(results, ["exit code 0\nhello"])
+        self.assertFalse((self.spills / "spills").exists())
+
+    def test_max_tool_output_chars_config(self):
+        warnings, errors = la.validate_config_data(
+            {"max_tool_output_chars": 5000})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data({"max_tool_output_chars": 0})
+        self.assertEqual(len(errors), 1)
+        _w, errors = la.validate_config_data({"max_tool_output_chars": "big"})
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(la.Context(self.root).max_tool_output_chars, 8000)
+
+
 class ToolTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

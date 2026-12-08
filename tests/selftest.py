@@ -2063,6 +2063,143 @@ class TestSiteCheck(unittest.TestCase):
         self.assertIn("missing.html", out)
 
 
+class _SiteFakeResponse:
+    """Minimal urlopen response for _fetch_raw: bytes + headers + URL."""
+
+    def __init__(self, body, url, ctype="text/html"):
+        self._body = body if isinstance(body, bytes) else body.encode()
+        self._url = url
+        headers = Message()
+        headers["Content-Type"] = ctype
+        self.headers = headers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, limit=-1):
+        return self._body if limit is None or limit < 0 else self._body[:limit]
+
+    def geturl(self):
+        return self._url
+
+
+class TestSiteInfo(unittest.TestCase):
+    """Issue #174: site_info had zero selftest coverage.
+
+    All network is stubbed at urlopen: homepage, sitemap.xml and
+    robots.txt are served from fixtures, so no real HTTP happens.
+    """
+
+    HOMEPAGE = (
+        '<html lang="en"><head><title>Example Bakery</title>'
+        '<meta name="description" content="Fresh bread daily.">'
+        '<meta property="og:site_name" content="Example Bakery">'
+        '<meta name="generator" content="WordPress">'
+        "</head><body>"
+        '<div id="__next"></div>'
+        "<h1>Welcome to the bakery</h1>"
+        "<p>Fresh bread daily in town.</p>"
+        '<a href="/about">About us</a>'
+        '<a href="https://example.com/contact">Contact</a>'
+        '<a href="https://github.com/example">GitHub</a>'
+        '<a href="https://twitter.com/example">Twitter</a>'
+        "</body></html>"
+    )
+
+    SITEMAP = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://example.com/</loc></url>"
+        "<url><loc>https://example.com/about</loc></url>"
+        "<url><loc>https://example.com/contact</loc></url>"
+        "</urlset>"
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-siteinfo-")
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake_urlopen(self, robots_ok=True):
+        def fake(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com":
+                return _SiteFakeResponse(self.HOMEPAGE, url)
+            if url == "https://example.com/sitemap.xml":
+                return _SiteFakeResponse(self.SITEMAP, url,
+                                         ctype="application/xml")
+            if url == "https://example.com/robots.txt":
+                if robots_ok:
+                    return _SiteFakeResponse("User-agent: *\nAllow: /\n",
+                                             url, ctype="text/plain")
+                raise urllib.error.HTTPError(
+                    url, 404, "Not Found", Message(), io.BytesIO(b""))
+            raise AssertionError("unexpected fetch: %s" % url)
+        return fake
+
+    def _profile(self, robots_ok=True):
+        with patch.object(la.urllib.request, "urlopen",
+                          self._fake_urlopen(robots_ok)):
+            return la.tool_site_info(self.ctx, "https://example.com")
+
+    def test_homepage_title_meta_og(self):
+        out = self._profile()
+        self.assertIn("Site: https://example.com", out)
+        self.assertIn("Title: Example Bakery", out)
+        self.assertIn("Description: Fresh bread daily.", out)
+        self.assertIn("Site name (og): Example Bakery", out)
+        self.assertIn("Language: en", out)
+
+    def test_tech_signatures(self):
+        out = self._profile()
+        self.assertIn("Detected tech: WordPress, Next.js", out)
+
+    def test_internal_vs_social_links(self):
+        out = self._profile()
+        internal = out[out.index("Internal pages"):
+                       out.index("Pages (from sitemap)")]
+        self.assertIn("https://example.com/about", internal)
+        self.assertIn("https://example.com/contact", internal)
+        social = out[out.index("Social profiles"):]
+        self.assertIn("https://github.com/example", social)
+        self.assertIn("https://twitter.com/example", social)
+        self.assertNotIn("example.com/about", social)
+
+    def test_sitemap_page_count(self):
+        out = self._profile()
+        self.assertIn("sitemap URLs: 3", out)
+        pages = out[out.index("Pages (from sitemap)"):]
+        for loc in ("https://example.com/",
+                    "https://example.com/about",
+                    "https://example.com/contact"):
+            self.assertIn(loc, pages)
+
+    def test_robots_present(self):
+        self.assertIn("robots.txt: yes", self._profile(robots_ok=True))
+
+    def test_robots_missing(self):
+        out = self._profile(robots_ok=False)
+        self.assertIn("robots.txt: not found", out)
+        # The rest of the profile still works without robots.txt.
+        self.assertIn("sitemap URLs: 3", out)
+        self.assertIn("Title: Example Bakery", out)
+
+    def test_meta_map_reversed_attributes(self):
+        # The _meta_map reversed-attribute bug (#130) shipped unnoticed
+        # because the helper had no direct coverage; pin it here.
+        metas = la._meta_map(
+            '<meta content="Reversed description" name="description">'
+            "<meta property='og:title' content='Single-quoted'>")
+        self.assertEqual(metas["description"], "Reversed description")
+        self.assertEqual(metas["og:title"], "Single-quoted")
+
+
 class TestSubAgents(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

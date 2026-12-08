@@ -44,6 +44,7 @@ import copy
 import difflib
 import hashlib
 import io
+import ipaddress
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -56,6 +57,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -1578,16 +1580,64 @@ class _TextExtractor:
         return self.parser.title.strip(), text, links[:40]
 
 
+def _check_public_url(url):
+    """Refuse a URL that resolves to a non-public address (issue #167).
+
+    `read_url` / `site_info` fetch URLs the model (or text the model
+    reads) can choose, so a fetch must never reach the machine itself:
+    loopback, RFC 1918, link-local (including the cloud-metadata address
+    169.254.169.254) and every other non-public address are refused.
+    The hostname is resolved first — checking the literal host is not
+    enough, since a public-looking name can point at a private address —
+    and every resolved address must be public, so a name with one public
+    and one private answer is still refused.
+    """
+    from urllib.parse import urlparse
+    parsed = urlparse(url or "")
+    host = parsed.hostname
+    if not host:
+        raise ToolError("cannot fetch %r: no host in URL" % url)
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ToolError("cannot fetch %r: invalid port" % url)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise ToolError("cannot resolve %s: %s" % (host, e))
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if not ip.is_global:
+            raise ToolError(
+                "refusing to fetch %s: %s resolves to non-public address %s"
+                % (url, host, ip))
+
+
+class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-checks every hop (issue #167).
+
+    `urllib` follows redirects by default, so a public URL that redirects
+    to a private address would bypass a check on the original URL alone.
+    Each redirect target is validated before it is followed.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_raw(url, limit=2 * 1024 * 1024):
     """Fetch a URL, return (raw_bytes, content_type, headers_dict, final_url)."""
     if not re.match(r"^https?://", url or ""):
         raise ToolError("only http(s) URLs can be read: %r" % url)
+    _check_public_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (compatible; Nexvora/%s; +https://github.com/loophalt/nexvora)" % VERSION,
         "Accept": "text/html,application/json,text/plain,*/*",
     })
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        opener = urllib.request.build_opener(_SSRFRedirectHandler())
+        with opener.open(req, timeout=30) as resp:
             return (resp.read(limit), resp.headers.get_content_type(),
                     dict(resp.headers), resp.geturl())
     except urllib.error.HTTPError as e:

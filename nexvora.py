@@ -3495,6 +3495,12 @@ class OpenAIProvider:
         text, usage = "", {"input": 0, "output": 0}
         pending = {}  # index -> {id, name, args_str}
         for ev in events:
+            if ev.get("error"):
+                # An event with an error field and no choices is a provider
+                # failure, not an empty chunk — surface it, don't swallow it.
+                err = ev["error"] or {}
+                raise ToolError("provider error: %s"
+                                % (err.get("message") or err))
             if ev.get("usage"):
                 usage = {"input": ev["usage"].get("prompt_tokens", 0),
                          "output": ev["usage"].get("completion_tokens", 0)}

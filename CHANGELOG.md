@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Lifecycle hooks (fixes #71). Config-defined command hooks now fire
+  at `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and
+  `SessionStart`, receiving a JSON event on stdin. A `PreToolUse` hook
+  exiting with code 2 blocks the call and its stderr is shown to the
+  model as the reason; any other hook failure is warned about once and
+  never crashes the loop. Unknown hook names warn at config validation.
+  7 new selftests (303 total).
 - Hierarchical memory files (fixes #51). `load_memory` no longer stops
   at the first memory file in the project root: a user-level file
   (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for

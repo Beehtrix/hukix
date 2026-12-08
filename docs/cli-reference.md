@@ -91,6 +91,7 @@ file with `nexvora config validate`.
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
+| `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
 | `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
 | `allow_shell` | array of non-empty strings | `[]` | Shell command prefixes that are pre-approved without asking. |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |

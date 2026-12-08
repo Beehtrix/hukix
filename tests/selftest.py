@@ -2180,6 +2180,56 @@ class TestSiteInfo(unittest.TestCase):
                     "https://example.com/contact"):
             self.assertIn(loc, pages)
 
+    def test_sitemap_index_followed(self):
+        # Issue #176: /sitemap.xml is an index listing sub-sitemaps, not
+        # pages. The count must be the real page count (4), and the
+        # sample must be real page URLs — never the sub-sitemap count.
+        index = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            "<sitemap><loc>https://example.com/sitemap-posts.xml</loc></sitemap>"
+            "<sitemap><loc>https://example.com/sitemap-pages.xml</loc></sitemap>"
+            "</sitemapindex>"
+        )
+        children = {
+            "https://example.com/sitemap-posts.xml": (
+                '<?xml version="1.0"?><urlset>'
+                "<url><loc>https://example.com/post-1</loc></url>"
+                "<url><loc>https://example.com/post-2</loc></url>"
+                "</urlset>"),
+            "https://example.com/sitemap-pages.xml": (
+                '<?xml version="1.0"?><urlset>'
+                "<url><loc>https://example.com/about</loc></url>"
+                "<url><loc>https://example.com/contact</loc></url>"
+                "</urlset>"),
+        }
+
+        def fake(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com":
+                return _SiteFakeResponse(self.HOMEPAGE, url)
+            if url == "https://example.com/sitemap.xml":
+                return _SiteFakeResponse(index, url, ctype="application/xml")
+            if url in children:
+                return _SiteFakeResponse(children[url], url,
+                                         ctype="application/xml")
+            if url == "https://example.com/robots.txt":
+                return _SiteFakeResponse("User-agent: *\nAllow: /\n", url,
+                                         ctype="text/plain")
+            raise AssertionError("unexpected fetch: %s" % url)
+
+        with patch.object(la.urllib.request, "urlopen", fake):
+            out = la.tool_site_info(self.ctx, "https://example.com")
+        self.assertIn("sitemap URLs: 4", out)
+        pages = out[out.index("Pages (from sitemap)"):]
+        for loc in ("https://example.com/post-1",
+                    "https://example.com/post-2",
+                    "https://example.com/about",
+                    "https://example.com/contact"):
+            self.assertIn(loc, pages)
+        self.assertNotIn("sitemap-posts.xml", pages)
+        self.assertNotIn("sitemap-pages.xml", pages)
+
     def test_robots_present(self):
         self.assertIn("robots.txt: yes", self._profile(robots_ok=True))
 

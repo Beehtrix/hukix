@@ -3381,6 +3381,181 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertEqual(sleeps, [])
 
 
+def _http_error_body(code, body, retry_after=None):
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.test/v1", code, "error", headers,
+        io.BytesIO(body.encode("utf-8")))
+
+
+class TestProviderErrors(unittest.TestCase):
+    # Recorded error payloads, one per provider shape (fixes #82).
+    PAYLOADS = [
+        # Anthropic: bad key
+        (401, '{"type":"error","error":{"type":"authentication_error",'
+              '"message":"invalid x-api-key"}}', "auth"),
+        # Anthropic: rate limit
+        (429, '{"type":"error","error":{"type":"rate_limit_error",'
+              '"message":"Rate limit exceeded"}}', "rate-limit"),
+        # Anthropic: prompt too long for the model
+        (400, '{"type":"error","error":{"type":"invalid_request_error",'
+              '"message":"prompt is too long: 200000 tokens > 199999 '
+              'maximum"}}', "context-overflow"),
+        # OpenAI: context length exceeded
+        (400, '{"error":{"code":"context_length_exceeded","message":'
+              '"This model\'s maximum context length is 128000 tokens"}}',
+         "context-overflow"),
+        # OpenAI: unknown model
+        (404, '{"error":{"message":"The model `gpt-9` does not exist"}}',
+         "model-not-found"),
+        # OpenAI: quota exhausted (a 429, not an auth failure)
+        (429, '{"error":{"code":"insufficient_quota","message":'
+              '"You exceeded your current quota"}}', "rate-limit"),
+        # Gemini: quota exhausted
+        (429, '{"error":{"code":429,"message":"Quota exceeded",'
+              '"status":"RESOURCE_EXHAUSTED"}}', "rate-limit"),
+        # Gemini: input exceeds the token maximum
+        (400, '{"error":{"code":400,"message":"The input token count '
+              'exceeds the maximum number of tokens allowed",'
+              '"status":"INVALID_ARGUMENT"}}', "context-overflow"),
+        # Unrecognised server error stays unknown, never guessed at.
+        (500, '{"error":"boom"}', "unknown"),
+    ]
+
+    def test_classify_recorded_error_payloads(self):
+        for status, body, kind in self.PAYLOADS:
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(
+                    la.classify_provider_error(status, body), kind)
+
+    def test_classify_network_failure(self):
+        self.assertEqual(
+            la.classify_provider_error(
+                exc=urllib.error.URLError("dns fail")), "network")
+
+    def test_format_provider_error_has_explanation_and_next_step(self):
+        expected = {
+            "auth": "Check the key",
+            "rate-limit": "Wait a minute",
+            "context-overflow": "Run /compact",
+            "model-not-found": "Pick another model",
+            "network": "Check the network connection",
+            "unknown": "Retry the turn",
+        }
+        for kind, next_step in expected.items():
+            with self.subTest(kind=kind):
+                text = la.format_provider_error(kind, "detail")
+                self.assertIn("(%s)" % kind, text)
+                self.assertIn("detail", text)
+                self.assertIn("Next step: " + next_step, text)
+
+    def test_http_json_raises_classified_provider_error(self):
+        cases = [
+            (401, self.PAYLOADS[0][1], "auth"),
+            (400, self.PAYLOADS[3][1], "context-overflow"),
+            (404, self.PAYLOADS[4][1], "model-not-found"),
+        ]
+        for status, body, kind in cases:
+            with self.subTest(status=status, kind=kind):
+                with patch.object(la.urllib.request, "urlopen",
+                                  side_effect=_http_error_body(status, body)):
+                    with self.assertRaises(la.ProviderError) as ctx:
+                        la._http_json("https://example.test/v1", {}, {})
+                self.assertEqual(ctx.exception.kind, kind)
+                self.assertIn("Next step:", str(ctx.exception))
+                # ProviderError is still a ToolError for existing handlers.
+                self.assertIsInstance(ctx.exception, la.ToolError)
+
+    def test_http_json_rate_limit_is_classified_after_retries(self):
+        body = self.PAYLOADS[1][1]
+        sleeps = []
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=[_http_error_body(429, body, "0"),
+                                       _http_error_body(429, body, "0")]), \
+                patch.object(la.time, "sleep", lambda s: sleeps.append(s)), \
+                patch.object(la.random, "random", lambda: 0.0):
+            with self.assertRaises(la.ProviderError) as ctx:
+                la._http_json("https://example.test/v1", {}, {}, retries=1)
+        self.assertEqual(ctx.exception.kind, "rate-limit")
+
+    def test_http_json_network_failure_is_network_kind(self):
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=urllib.error.URLError("dns fail")):
+            with self.assertRaises(la.ProviderError) as ctx:
+                la._http_json("https://example.test/v1", {}, {}, retries=0)
+        self.assertEqual(ctx.exception.kind, "network")
+        self.assertIn("unreachable", str(ctx.exception))
+
+    def test_http_sse_raises_classified_provider_error(self):
+        body = self.PAYLOADS[6][1]
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=_http_error_body(429, body)):
+            with self.assertRaises(la.ProviderError) as ctx:
+                list(la._http_sse("https://example.test/v1", {}, {}))
+        self.assertEqual(ctx.exception.kind, "rate-limit")
+
+    def test_agent_turn_compacts_and_retries_on_context_overflow(self):
+        class OverflowProvider:
+            name = "mock-overflow"
+
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, system, messages):
+                self.calls += 1
+                if system == la._COMPACT_SYSTEM:
+                    return {"text": "Summary of earlier work.",
+                            "tool_calls": [], "usage": {}}
+                if self.calls == 1:
+                    raise la.ProviderError(
+                        "context-overflow",
+                        "provider HTTP 400: prompt is too long")
+                return {"text": "done after compaction",
+                        "tool_calls": [], "usage": {}}
+
+        provider = OverflowProvider()
+        tmp = tempfile.mkdtemp()
+        try:
+            printed = []
+            ctx = la.Context(tmp, print_fn=lambda s: printed.append(s))
+            history = []
+            for i in range(20):
+                if i % 2 == 0:
+                    history.append({"role": "user",
+                                    "content": "old question %d" % i})
+                else:
+                    history.append({"role": "assistant",
+                                    "content": "old reply %d" % i})
+            final = la.agent_turn(provider, ctx, history, "continue",
+                                  system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(final, "done after compaction")
+        self.assertEqual(provider.calls, 3)  # fail, compact, retry
+        self.assertTrue(any("context overflow" in p for p in printed))
+
+    def test_agent_turn_overflow_without_compaction_surfaces_guidance(self):
+        class AlwaysOverflow:
+            name = "mock-overflow"
+
+            def chat(self, system, messages):
+                raise la.ProviderError(
+                    "context-overflow",
+                    "provider HTTP 400: prompt is too long")
+
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, print_fn=lambda s: None)
+            with self.assertRaises(la.ProviderError) as ctx_err:
+                la.agent_turn(AlwaysOverflow(), ctx, [], "hi", system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(ctx_err.exception.kind, "context-overflow")
+        self.assertIn("/compact", str(ctx_err.exception))
+
+
 class TestDebugLogging(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

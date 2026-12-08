@@ -222,7 +222,10 @@ remote server that fails to connect or answers non-200 at startup is
 skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
-429/5xx. The guard's budget follows the provider: 150k tokens for hosted
+429/5xx. Oversized tool results (over `max_tool_output_chars` in
+`.nexvora.json`, default 8000 chars) are spilled in full to a file
+under the session directory, with only the head and tail kept in the
+transcript. The guard's budget follows the provider: 150k tokens for hosted
 models, 24k for the local Ollama provider (a 32k window). If your Ollama
 model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
 to its token count; `NEXVORA_DEBUG=1` prints the budget in force.

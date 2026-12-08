@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Hierarchical memory files (fixes #51). `load_memory` no longer stops
+  at the first memory file in the project root: a user-level file
+  (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for
+  every project, then one file per parent directory from the filesystem
+  root down to the project root, nearer directories later so they win
+  on conflicts; a file reached twice loads once. The loaded set and
+  order show in the startup banner, in `/doctor`, and in verbose
+  output, and `build_system_prompt` composes them in load order. The
+  README documents the hierarchy. 7 new selftests (286 total).
 - MCP remote transports (fixes #63). `mcp_servers` entries can now
   use a `url` instead of a `command`: streamable HTTP (plain JSON
   replies or SSE frames) by default, or the legacy SSE transport

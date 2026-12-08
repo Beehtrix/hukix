@@ -4039,6 +4039,95 @@ def debug_log(event, detail=""):
         pass
 
 
+# Provider error classes (fixes #82). A provider failure is classified
+# into one of these kinds so the user can tell "your key is wrong" from
+# "you are rate-limited" from "the conversation overflowed the model" —
+# the response each one needs differs completely.
+PROVIDER_ERROR_KINDS = ("auth", "rate-limit", "context-overflow",
+                        "model-not-found", "network", "unknown")
+
+# kind -> (one-line human explanation, concrete next step)
+PROVIDER_ERROR_HELP = {
+    "auth": ("The provider rejected the API key.",
+             "Check the key for this provider (docs/providers.md) and retry."),
+    "rate-limit": ("The provider rate-limited the request.",
+                   "Wait a minute and retry."),
+    "context-overflow": ("The conversation no longer fits the model's "
+                         "context window.",
+                         "Run /compact to shrink the conversation, then retry."),
+    "model-not-found": ("The provider does not know this model.",
+                        "Pick another model with --model or in the project config."),
+    "network": ("The provider could not be reached.",
+                "Check the network connection and retry."),
+    "unknown": ("The provider returned an error.",
+                "Retry the turn; if it repeats, see docs/providers.md "
+                "troubleshooting."),
+}
+
+# Body fragments that mark a context-overflow, across providers:
+# OpenAI `context_length_exceeded`, Anthropic "prompt is too long",
+# Gemini "exceeds the maximum number of tokens".
+_CONTEXT_MARKERS = ("context_length_exceeded", "maximum context length",
+                    "context length", "too many tokens", "input too long",
+                    "prompt is too long", "exceeds the maximum",
+                    "context window")
+
+
+def classify_provider_error(status=None, body="", exc=None):
+    """Classify a provider failure from its HTTP status and error body.
+
+    `status` is the HTTP status (None when the request never got one),
+    `body` the response body (or the exception text), `exc` the raised
+    exception. Covers the recorded error shapes of all providers:
+    Anthropic (`authentication_error`, `rate_limit_error`, "prompt is too
+    long"), OpenAI (`context_length_exceeded`, "model ... does not
+    exist", `insufficient_quota`), Gemini (`RESOURCE_EXHAUSTED`,
+    "exceeds the maximum"). A URLError is a network failure. Anything
+    unrecognised is "unknown" — never guessed at.
+    """
+    if isinstance(exc, urllib.error.URLError):
+        return "network"
+    text = (body or "").lower()
+    if (status in (401, 403) or "invalid api key" in text
+            or "invalid x-api-key" in text or "authentication" in text
+            or "unauthorized" in text):
+        return "auth"
+    if (status == 429 or "rate limit" in text or "rate_limit" in text
+            or "too many requests" in text or "resource_exhausted" in text
+            or "insufficient_quota" in text or "quota" in text):
+        return "rate-limit"
+    if ("model_not_found" in text or "model not found" in text
+            or "does not exist" in text):
+        return "model-not-found"
+    if any(marker in text for marker in _CONTEXT_MARKERS):
+        return "context-overflow"
+    return "unknown"
+
+
+def format_provider_error(kind, detail=""):
+    """One-line human rendering of a classified provider error."""
+    explanation, next_step = PROVIDER_ERROR_HELP.get(
+        kind, PROVIDER_ERROR_HELP["unknown"])
+    msg = "provider error (%s): %s" % (kind, explanation)
+    if detail:
+        msg += " (%s)" % detail
+    return msg + " Next step: %s" % next_step
+
+
+class ProviderError(ToolError):
+    """A provider failure classified into a user-actionable kind.
+
+    A ToolError subclass, so existing `except ToolError` handling keeps
+    working; `.kind` is one of PROVIDER_ERROR_KINDS and the message is
+    the one-line explanation plus the concrete next step.
+    """
+
+    def __init__(self, kind, detail=""):
+        self.kind = kind if kind in PROVIDER_ERROR_KINDS else "unknown"
+        self.detail = detail or ""
+        super().__init__(format_provider_error(self.kind, self.detail))
+
+
 def _http_json(url, payload, headers, timeout=300, retries=3):
     """POST JSON with retry on transient failures (429 / 5xx / network).
 
@@ -4046,7 +4135,10 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     Retry-After when present, capped at RETRY_MAX_DELAY, plus jitter.
     Set NEXVORA_DEBUG to see each retry and its wait reason on stderr.
     A 4xx other than 429 is a real error (bad key, bad request) and is
-    raised immediately.
+    raised immediately. Failures raise ProviderError, classified into
+    auth / rate-limit / context-overflow / model-not-found / network /
+    unknown (see classify_provider_error) with the next step in the
+    message.
     """
     last_err = None
     debug_log("provider request", "POST %s headers=%s"
@@ -4066,7 +4158,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
                     # A 200 with a non-JSON body (e.g. an HTML error page
                     # from a proxy) is a provider error, not a crash:
                     # retrying cannot help, so fail cleanly at once.
-                    raise ToolError(
+                    raise ProviderError(
+                        "unknown",
                         "provider returned invalid JSON: %s" % e)
                 debug_log("provider response", "ok")
                 return data
@@ -4074,8 +4167,10 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
             body = e.read().decode("utf-8", errors="replace")[:600]
             if e.code != 429 and e.code < 500:
                 debug_log("provider response", "error HTTP %d" % e.code)
-                raise ToolError("provider HTTP %d: %s" % (e.code, body))
-            last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
+                raise ProviderError(classify_provider_error(e.code, body),
+                                    "provider HTTP %d: %s" % (e.code, body))
+            last_err = ProviderError(classify_provider_error(e.code, body),
+                                     "provider HTTP %d: %s" % (e.code, body))
             debug_log("provider response", "error HTTP %d" % e.code)
             header = e.headers.get("Retry-After") if e.headers else None
             retry_after = _parse_retry_after(header)
@@ -4084,7 +4179,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
                 reason += ", Retry-After honoured"
         except urllib.error.URLError as e:
             debug_log("provider response", "error unreachable")
-            last_err = ToolError("provider unreachable: %s" % e.reason)
+            last_err = ProviderError(
+                "network", "provider unreachable: %s" % e.reason)
         if attempt < retries:
             delay = _retry_delay(attempt, retry_after)
             _retry_log("retry %d/%d after %.2fs (%s)"
@@ -4103,9 +4199,11 @@ def _http_sse(url, payload, headers, timeout=300):
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:600]
-        raise ToolError("provider HTTP %d: %s" % (e.code, body))
+        raise ProviderError(classify_provider_error(e.code, body),
+                            "provider HTTP %d: %s" % (e.code, body))
     except urllib.error.URLError as e:
-        raise ToolError("provider unreachable: %s" % e.reason)
+        raise ProviderError(
+            "network", "provider unreachable: %s" % e.reason)
     with resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -4720,7 +4818,7 @@ _COMPACT_SYSTEM = (
 
 
 def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
-                     keep_head=2, keep_tail=10, focus=""):
+                     keep_head=2, keep_tail=10, focus="", force=False):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
 
@@ -4729,8 +4827,12 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     an assistant tool-call whose results were summarised away. If the
     provider call fails, a structural digest is used instead — compaction
     must never break the turn. Returns True when compaction happened.
+
+    With force=True the budget check is skipped: a provider that reports
+    context-overflow has a stricter effective limit than our estimate,
+    so the transcript must shrink even when it looks inside budget.
     """
-    if _estimate_tokens(messages) <= budget:
+    if _estimate_tokens(messages) <= budget and not force:
         return False
     if len(messages) <= keep_head + keep_tail + 2:
         return False
@@ -4804,8 +4906,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     the agent finishes its turn normally, "step_cap" when it stops after
     ``max_steps`` without finishing, "malformed_call" when tool calls stay
     unparseable after MAX_REQUERIES requeries (``ctx.last_turn_requeries``
-    counts the requeries made this turn). Provider failures raise (ToolError or
-    the provider's own exception) and leave the outcome unset.
+    counts the requeries made this turn). Provider failures raise (ToolError
+    or the provider's own exception) and leave the outcome unset — except
+    a context-overflow (ProviderError kind "context-overflow"), which
+    compacts the conversation and retries the call once instead of
+    ending the turn at a dead end.
     """
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
@@ -4824,6 +4929,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     final_text = ""
     usage_in = usage_out = 0
     budget = _context_budget(provider)
+    overflow_retried = False
     if os.environ.get("NEXVORA_DEBUG"):
         print("context budget: %d tokens" % budget, file=sys.stderr)
     for _ in range(max_steps):
@@ -4835,20 +4941,37 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         streamed = {"shown": False}
         stream_fn = getattr(ctx, "stream_fn", None)
         chat_stream = getattr(provider, "chat_stream", None)
-        if chat_stream is not None and stream_fn is not None:
-            def _on_text(chunk):
-                streamed["shown"] = True
-                stream_fn(chunk)
-            try:
-                resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
-                if streamed["shown"]:
-                    stream_fn("\n")
-            except Exception as e:
-                if streamed["shown"]:
-                    raise ToolError("stream interrupted: %s" % e)
-                resp = None  # nothing shown yet — fall back to a plain call
-        if resp is None:
-            resp = provider.chat(system or SYSTEM_PROMPT, messages)
+        try:
+            if chat_stream is not None and stream_fn is not None:
+                def _on_text(chunk):
+                    streamed["shown"] = True
+                    stream_fn(chunk)
+                try:
+                    resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
+                    if streamed["shown"]:
+                        stream_fn("\n")
+                except ProviderError:
+                    if streamed["shown"]:
+                        raise  # already shown: keep the classified error
+                    resp = None  # nothing shown yet — fall back to a plain call
+                except Exception as e:
+                    if streamed["shown"]:
+                        raise ToolError("stream interrupted: %s" % e)
+                    resp = None  # nothing shown yet — fall back to a plain call
+            if resp is None:
+                resp = provider.chat(system or SYSTEM_PROMPT, messages)
+        except ProviderError as e:
+            if (e.kind == "context-overflow" and not overflow_retried
+                    and _compact_context(provider, system or SYSTEM_PROMPT,
+                                         messages, budget=budget, force=True)):
+                # The provider's effective limit is stricter than our
+                # estimate, so compact even though the transcript looks
+                # inside budget — then retry the call once.
+                overflow_retried = True
+                ctx.print_fn("(context overflow — compacted the conversation "
+                             "and retrying; /compact shrinks it any time)")
+                continue
+            raise
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
         usage_out += u.get("output", 0)

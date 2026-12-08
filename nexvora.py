@@ -1174,12 +1174,76 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
     return "\n".join(out) or "(no files)"
 
 
+def _check_grep_pattern(pattern):
+    """Reject a grep pattern whose quantifier is applied to a group that
+    itself contains a quantifier — the classic catastrophic-backtracking
+    shape (e.g. ``(a+)+$``). Python's ``re`` has no timeout, so one such
+    call can stall the agent loop forever; fail fast with a clear message
+    instead. Normal patterns (``def foo``, ``class \\w+``, ``(ab|cd)+``)
+    are unaffected."""
+    stack = []  # per open group: True once a quantifier appears inside it
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_class:
+            if c == "]":
+                in_class = False
+            i += 1
+            continue
+        if c == "[":
+            in_class = True
+            i += 1
+            continue
+        if c == "(":
+            if pattern[i + 1:i + 2] == "?":
+                j = i + 2
+                if pattern[j:j + 1] == "P" and pattern[j + 1:j + 2] == "<":
+                    j = pattern.find(">", j + 2)
+                    j = n if j < 0 else j + 1
+                elif pattern[j:j + 1] == "#":
+                    # (?#comment) — not a group, skip past its close.
+                    j = pattern.find(")", j + 1)
+                    i = n if j < 0 else j + 1
+                    continue
+                stack.append(False)
+                i = j
+                continue
+            stack.append(False)
+            i += 1
+            continue
+        if c == ")":
+            has_quant = stack.pop() if stack else False
+            nxt = pattern[i + 1:i + 2]
+            if has_quant and (nxt in ("*", "+", "?")
+                             or (nxt == "{" and re.match(r"\{(\d+\s*,|,\d)", pattern[i + 1:]))):
+                raise ToolError(
+                    "pattern too expensive: nested quantifier in %r — a "
+                    "quantifier applied to a group that itself contains a "
+                    "quantifier can hang the search; simplify the pattern"
+                    % pattern)
+            if stack and has_quant:
+                stack[-1] = True
+            i += 1
+            continue
+        if c in "*+?" or (c == "{" and re.match(r"\{(\d+\s*,|,\d)", pattern[i:])):
+            if stack:
+                stack[-1] = True
+            i += 1
+            continue
+        i += 1
+
+
 def tool_grep(ctx, pattern, path="."):
     try:
         rx = re.compile(pattern)
     except re.error as e:
         raise ToolError("bad regex: %s" % e)
-    base = _resolve(ctx, path)
+    _check_grep_pattern(pattern)    base = _resolve(ctx, path)
     targets = [base] if base.is_file() else [
         Path(dp) / fn
         for dp, dns, fns in os.walk(base)

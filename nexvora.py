@@ -3594,6 +3594,12 @@ class GeminiProvider:
         return contents
 
     def _parse(self, data):
+        if data.get("error"):
+            # Gemini error payloads (streamed or not) carry no candidates;
+            # surface the provider's message instead of an empty turn.
+            err = data["error"] or {}
+            raise ToolError("provider error: %s"
+                            % (err.get("message") or err))
         cand = (data.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []
         text, calls = "", []

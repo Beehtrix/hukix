@@ -681,6 +681,20 @@ class TestReplCommands(unittest.TestCase):
         _, out = self._run("/model")
         self.assertIn("model other-model", out)
 
+    def test_doctor_reports_provider_and_links_guide(self):
+        secret = "gsk-doctor-secret-value"
+        with patch.dict(os.environ, {"GROQ_API_KEY": secret}):
+            self.session.provider = la.make_provider("groq")
+            result, out = self._run("/doctor")
+        self.assertTrue(result)
+        self.assertIn("Provider: groq", out)
+        self.assertIn("Model: openai/gpt-oss-120b", out)
+        self.assertIn("Endpoint: https://api.groq.com/openai/v1", out)
+        # Presence is reported, the key value never is.
+        self.assertIn("GROQ_API_KEY set", out)
+        self.assertNotIn(secret, out)
+        self.assertIn("docs/providers.md", out)
+
     def test_unknown_slash_is_not_a_command(self):
         result, _ = self._run("/bogus")
         self.assertFalse(result)
@@ -2448,6 +2462,43 @@ class TestProviderCliSync(unittest.TestCase):
         enum = data["contributes"]["configuration"]["properties"]["nexvora.provider"]["enum"]
         self.assertEqual(len(enum), len(set(enum)))  # no duplicates
         self.assertEqual(set(enum), set(la.CONFIG_PROVIDERS) | {""})
+
+
+class TestProviderGuides(unittest.TestCase):
+    # docs/providers.md is the user-facing copy of make_provider's
+    # facts; if a provider, env var or default model changes in code,
+    # this test fails until the guide is updated to match.
+    EXPECTED = {
+        "anthropic": ("ANTHROPIC_API_KEY", "claude-sonnet-4-5"),
+        "openai": ("OPENAI_API_KEY", "gpt-4.1"),
+        "gemini": ("GEMINI_API_KEY", "gemini-3-flash-preview"),
+        "moonshot": ("MOONSHOT_API_KEY", "kimi-k3"),
+        "groq": ("GROQ_API_KEY", "openai/gpt-oss-120b"),
+        "openrouter": ("OPENROUTER_API_KEY",
+                       "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
+        "ollama": (None, "qwen2.5-coder"),
+    }
+
+    def test_guide_covers_every_provider(self):
+        guide = REPO_ROOT / "docs" / "providers.md"
+        self.assertTrue(guide.is_file())
+        text = guide.read_text(encoding="utf-8")
+        for name, (env_var, model) in self.EXPECTED.items():
+            self.assertIn("--provider %s" % name, text, name)
+            if env_var:
+                self.assertIn(env_var, text, name)
+            self.assertIn(model, text, name)
+        # Summary table plus the three troubleshooting topics.
+        for needle in ("Tool calling", "Vision", "**Auth:**",
+                       "**Rate limit:**", "**Model not found:**"):
+            self.assertIn(needle, text, needle)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/providers.md", readme)
+
+    def test_doctor_key_envs_cover_config_providers(self):
+        self.assertEqual(set(la.PROVIDER_KEY_ENVS),
+                         set(la.CONFIG_PROVIDERS))
 
 
 class _FakeResponse:

@@ -1808,6 +1808,45 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(out["tool_calls"][0]["name"], "grep")
         self.assertEqual(out["usage"], {"input": 2, "output": 3})
 
+    def test_anthropic_stream_error_raises(self):
+        # Issue #171 repro: an error event after partial text must raise,
+        # not return the partial answer as a completed turn.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 10}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "Half an answer..."}},
+            {"type": "error",
+             "error": {"type": "overloaded_error", "message": "Overloaded"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(iter(events), lambda t: None)
+        self.assertIn("Overloaded", str(cm.exception))
+
+    def test_openai_stream_error_raises(self):
+        p = la.OpenAIProvider("k", "m")
+        events = [
+            {"choices": [{"delta": {"content": "Half an answer..."}}]},
+            {"error": {"message": "Rate limit exceeded",
+                       "type": "rate_limit_error"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(events, lambda t: None)
+        self.assertIn("Rate limit exceeded", str(cm.exception))
+
+    def test_gemini_stream_error_raises(self):
+        p = la.GeminiProvider("k", "m")
+        events = [
+            {"candidates": [{"content": {"parts": [{"text": "Half an answer..."}]}}]},
+            {"error": {"code": 503, "message": "The model is overloaded.",
+                       "status": "UNAVAILABLE"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(events, lambda t: None)
+        self.assertIn("overloaded", str(cm.exception))
+
     def test_agent_turn_streams_and_falls_back(self):
         class Streamy:
             name = "streamy"

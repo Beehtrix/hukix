@@ -148,6 +148,14 @@ Authorization headers are redacted from the log.
 | `list_automations` | List automations with schedule, last run and next due |
 | `remove_automation` | Delete an automation by name |
 
+`edit_file`, and `write_file` on an existing file, require that file to
+have been read in the session. The read is recorded with a SHA-256 of
+the content, so a file that was since changed, replaced or deleted is
+refused until it is re-read, or `force=true` is passed (which overrides
+staleness, not the requirement to read). `"require_prior_read": false`
+turns these checks off. The check is not atomic with the write: a change
+made by another process in between is still overwritten.
+
 ## Automations
 
 Nexvora can create its own recurring jobs. Ask in plain words — in a

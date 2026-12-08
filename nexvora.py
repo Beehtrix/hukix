@@ -4131,6 +4131,15 @@ class AnthropicProvider:
         text, calls = "", []
         usage = {"input": 0, "output": 0}
         cur = None
+
+        def _flush(block):
+            args, err = _decode_call_args(block["args_str"])
+            call = {"id": block["id"], "name": block["name"], "args": args}
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = block["args_str"]
+            calls.append(call)
+
         for ev in events:
             kind = ev.get("type")
             if kind == "message_start":
@@ -4151,12 +4160,7 @@ class AnthropicProvider:
                     cur["args_str"] += d.get("partial_json", "")
             elif kind == "content_block_stop":
                 if cur is not None:
-                    args, err = _decode_call_args(cur["args_str"])
-                    call = {"id": cur["id"], "name": cur["name"], "args": args}
-                    if err:
-                        call["args_error"] = err
-                        call["args_raw"] = cur["args_str"]
-                    calls.append(call)
+                    _flush(cur)
                     cur = None
             elif kind == "message_delta":
                 u = ev.get("usage") or {}
@@ -4169,6 +4173,14 @@ class AnthropicProvider:
                 raise ToolError("provider error: %s: %s"
                                 % (err.get("type", "error"),
                                    err.get("message", "stream failed")))
+        if cur is not None:
+            # Stream ended with a tool call still in progress (connection
+            # cut, no content_block_stop / message_stop): never silently
+            # drop the call. Flush it like the OpenAI parser does — a
+            # complete JSON executes normally, an incomplete one surfaces
+            # as args_error so the loop requeries instead of proceeding
+            # as if the model said nothing (issue #170).
+            _flush(cur)
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):

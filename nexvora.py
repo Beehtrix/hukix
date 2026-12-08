@@ -2841,22 +2841,49 @@ def run_tool(ctx, name, args):
 
 
 # --------------------------------------------------------------------------
-# MCP client (stdio transport, JSON-RPC 2.0, newline-delimited)
+# MCP client (JSON-RPC 2.0; stdio and remote HTTP transports)
 #
-# Servers are declared in .nexvora.json:
+# Servers are declared in .nexvora.json, one transport each:
 #   "mcp_servers": {"docs": {"command": ["npx", "-y", "some-mcp-server"],
 #                            "env": {"KEY": "value"},
-#                            "timeout": 30}}
+#                            "timeout": 30},
+#                   "remote": {"url": "https://mcp.example.com/mcp",
+#                              "transport": "streamable-http",  # or "sse"
+#                              "headers": {"Authorization": "Bearer ..."},
+#                              "timeout": 30}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
 # "timeout" is the per-call limit in seconds (default 60); a call that
 # exceeds it fails with a model-readable error naming the server and
-# tool. A crashed server is restarted once automatically; if it crashes
-# again it is marked down and its tools are withdrawn. Server stderr
-# goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
+# tool. A crashed stdio server is restarted once automatically; if it
+# crashes again it is marked down and its tools are withdrawn. Server
+# stderr goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
+# Remote servers use the same registration and dispatch: streamable
+# HTTP POSTs JSON-RPC to the URL and accepts a plain JSON reply or an
+# SSE stream of frames; the legacy "sse" transport opens a GET event
+# stream, learns the message endpoint from it, and POSTs requests
+# there. A non-200 response or a connection failure at startup skips
+# the server with a per-server error naming the URL and the status,
+# never a mid-turn surprise.
 # --------------------------------------------------------------------------
 
 
 MCP_DEFAULT_TIMEOUT = 60  # seconds per MCP call
+
+
+def _format_mcp_result(result):
+    """Render a tools/call result as model-facing text (shared by both
+    transports). Non-text content blocks are labelled, not dropped, and
+    a server-reported error is returned as an "error: ..." string."""
+    parts = []
+    for block in result.get("content", []):
+        if block.get("type") == "text":
+            parts.append(block.get("text", ""))
+        else:
+            parts.append("[%s content]" % block.get("type", "unknown"))
+    text = "\n".join(parts) if parts else "(no content returned)"
+    if result.get("isError"):
+        return "error: %s" % text
+    return _truncate(text)
 
 
 class McpServer:
@@ -3061,16 +3088,8 @@ class McpServer:
                         "MCP server '%s' crashed again after restart; its "
                         "tools were withdrawn" % self.name)
                 raise
-        parts = []
-        for block in result.get("content", []):
-            if block.get("type") == "text":
-                parts.append(block.get("text", ""))
-            else:
-                parts.append("[%s content]" % block.get("type", "unknown"))
-        text = "\n".join(parts) if parts else "(no content returned)"
-        if result.get("isError"):
-            return "error: %s" % text
-        return _truncate(text)
+        parts = _format_mcp_result(result)
+        return parts
 
     def close(self):
         """Terminate the server process, escalating SIGTERM -> SIGKILL.
@@ -3131,24 +3150,371 @@ class McpServer:
                 pass
 
 
+MCP_HTTP_TRANSPORTS = ("streamable-http", "sse")
+
+
+class McpHttpServer:
+    """One remote MCP server: JSON-RPC 2.0 over HTTP (issue #63).
+
+    Two transports, selected by config ("transport"):
+    - "streamable-http" (default): POST each JSON-RPC message to the
+      URL and read the reply from the same response — either a plain
+      JSON body or a text/event-stream of frames. Notifications (no
+      id) expect a 202 with an empty body.
+    - "sse" (legacy): GET the URL once to open an event stream, learn
+      the message endpoint from its `endpoint` event, then POST each
+      JSON-RPC message there and read the matching reply off the
+      stream in a background thread (the same bounded-queue wait the
+      stdio transport uses).
+
+    The interface mirrors McpServer — connect(), call(), close(),
+    .tools, .down, .name — so registration and dispatch treat both
+    transports identically. There is no process to restart: a failed
+    call raises ToolError naming the server, the URL and (for HTTP
+    errors) the status, and run_tool turns it into a model-readable
+    error. A non-200 response or a connection failure during
+    connect() raises before any tool is registered, so
+    connect_mcp_servers reports it as a clear per-server startup
+    error and skips the server.
+    """
+
+    def __init__(self, name, url, transport="streamable-http", headers=None,
+                 timeout=None, print_fn=None):
+        if not isinstance(url, str) or not re.match(r"^https?://", url):
+            raise ToolError(
+                "MCP server '%s': url must be an http(s) URL, got %r"
+                % (name, url))
+        if transport not in MCP_HTTP_TRANSPORTS:
+            raise ToolError(
+                "MCP server '%s': transport must be one of %s, got %r"
+                % (name, ", ".join(MCP_HTTP_TRANSPORTS), transport))
+        self.name = name
+        self.url = url
+        self.transport = transport
+        self.headers = dict(headers or {})
+        self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
+        self.print_fn = print_fn or print
+        self.tools = []
+        self.down = False
+        self._id = 0
+        self._session_id = None
+        self._endpoint = None
+        self._events = queue.Queue()
+        self._stream = None
+        self._stream_thread = None
+        self._closed = False
+
+    # -- low-level HTTP -------------------------------------------------
+
+    def _http_headers(self, extra=None):
+        headers = {"User-Agent": "nexvora/%s" % VERSION}
+        headers.update(self.headers)
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _post(self, url, payload, accept="application/json, text/event-stream"):
+        """POST a JSON-RPC message; return (status, content_type, body, headers).
+
+        HTTP errors raise ToolError naming the server, the URL and the
+        status with a snippet of the body; transport errors name the
+        URL and the reason.
+        """
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers=self._http_headers({
+                "Content-Type": "application/json", "Accept": accept}))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read()
+                if resp.headers.get("Mcp-Session-Id"):
+                    self._session_id = resp.headers["Mcp-Session-Id"]
+                return (resp.status, resp.headers.get_content_type(),
+                        body, resp.headers)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:300]
+            raise ToolError(
+                "MCP '%s' HTTP %d from %s%s"
+                % (self.name, e.code, url,
+                   (": %s" % detail) if detail.strip() else ""))
+        except urllib.error.URLError as e:
+            raise ToolError("MCP '%s': cannot reach %s: %s"
+                            % (self.name, url, e.reason))
+        except (TimeoutError, socket.timeout) as e:
+            raise ToolError("MCP '%s': timed out reaching %s: %s"
+                            % (self.name, url, e))
+
+    @staticmethod
+    def _parse_sse(body):
+        """Parse an SSE body into a list of (event, data) pairs."""
+        frames = []
+        event = "message"
+        data_lines = []
+        for line in body.decode("utf-8", errors="replace").splitlines():
+            if line.startswith(":"):
+                continue  # comment / heartbeat
+            if line.startswith("event:"):
+                event = line[len("event:"):].strip() or "message"
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:"):].lstrip())
+            elif not line.strip():
+                if data_lines:
+                    frames.append((event, "\n".join(data_lines)))
+                    event = "message"
+                    data_lines = []
+        if data_lines:
+            frames.append((event, "\n".join(data_lines)))
+        return frames
+
+    @staticmethod
+    def _check_rpc(msg, rid, label):
+        """Validate one JSON-RPC response object and return its result."""
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            raise ToolError("MCP server sent a malformed response for %s"
+                            % label)
+        if msg.get("id") != rid:
+            raise ToolError("MCP server answered %s with the wrong id "
+                            "(got %r, want %r)" % (label, msg.get("id"), rid))
+        if "error" in msg:
+            raise ToolError("MCP '%s' error: %s" % (self.name, msg["error"]))
+        return msg.get("result") or {}
+
+    # -- streamable HTTP ------------------------------------------------
+
+    def _request_streamable(self, method, params, label):
+        self._id += 1
+        rid = self._id
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        is_notification = method == "notifications/initialized"
+        if not is_notification:
+            payload["id"] = rid
+        status, ctype, body, _headers = self._post(self.url, payload)
+        if is_notification:
+            if status not in (200, 202):
+                raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                                % (self.name, status, self.url, label))
+            return {}
+        if status not in (200, 202):
+            raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                            % (self.name, status, self.url, label))
+        if not body.strip():
+            raise ToolError(
+                "MCP '%s': empty response for %s from %s (the server "
+                "accepted the request but sent no reply)"
+                % (self.name, label, self.url))
+        if ctype == "text/event-stream":
+            for _event, data in self._parse_sse(body):
+                try:
+                    msg = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == rid:
+                    return self._check_rpc(msg, rid, label)
+            raise ToolError("MCP '%s': no response for %s in the SSE stream"
+                            % (self.name, label))
+        try:
+            msg = json.loads(body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            raise ToolError("MCP '%s': non-JSON response for %s from %s"
+                            % (self.name, label, self.url))
+        return self._check_rpc(msg, rid, label)
+
+    # -- legacy SSE transport -------------------------------------------
+
+    def _ensure_sse_stream(self):
+        """Open the GET event stream once and learn the POST endpoint.
+
+        The stream is read by a background thread into self._events;
+        the `endpoint` event carries the URL requests are POSTed to.
+        """
+        if self._stream_thread is not None:
+            return
+        req = urllib.request.Request(
+            self.url, method="GET",
+            headers=self._http_headers({"Accept": "text/event-stream"}))
+        try:
+            self._stream = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:300]
+            raise ToolError(
+                "MCP '%s' HTTP %d from %s%s"
+                % (self.name, e.code, self.url,
+                   (": %s" % detail) if detail.strip() else ""))
+        except urllib.error.URLError as e:
+            raise ToolError("MCP '%s': cannot reach %s: %s"
+                            % (self.name, self.url, e.reason))
+        if self._stream.status != 200:
+            raise ToolError("MCP '%s' HTTP %d from %s opening the SSE stream"
+                            % (self.name, self._stream.status, self.url))
+        self._stream_thread = threading.Thread(target=self._sse_read_loop,
+                                               daemon=True)
+        self._stream_thread.start()
+        deadline = time.monotonic() + self.timeout
+        while self._endpoint is None:
+            if not self._stream_thread.is_alive():
+                raise ToolError(
+                    "MCP '%s': SSE stream from %s closed before an "
+                    "endpoint event" % (self.name, self.url))
+            if time.monotonic() > deadline:
+                raise ToolError(
+                    "MCP '%s': no endpoint event from %s within %ds"
+                    % (self.name, self.url, self.timeout))
+            time.sleep(0.05)
+
+    def _sse_read_loop(self):
+        """Feed SSE frames from the GET stream into self._events.
+
+        `endpoint` frames set self._endpoint (urljoin handles relative
+        paths); `message` frames are queued as parsed JSON for
+        _request_sse. A None sentinel marks a closed stream.
+        """
+        try:
+            event = "message"
+            data_lines = []
+            for raw in self._stream:
+                line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event = line[len("event:"):].strip() or "message"
+                elif line.startswith("data:"):
+                    data_lines.append(line[len("data:"):].lstrip())
+                elif not line.strip() and data_lines:
+                    data = "\n".join(data_lines)
+                    data_lines = []
+                    if event == "endpoint":
+                        from urllib.parse import urljoin
+                        self._endpoint = urljoin(self.url, data.strip())
+                    else:
+                        try:
+                            self._events.put(json.loads(data))
+                        except json.JSONDecodeError:
+                            pass
+                    event = "message"
+        except Exception:
+            pass
+        finally:
+            self._events.put(None)
+
+    def _request_sse(self, method, params, label):
+        self._ensure_sse_stream()
+        self._id += 1
+        rid = self._id
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        is_notification = method == "notifications/initialized"
+        if not is_notification:
+            payload["id"] = rid
+        status, _ctype, _body, _headers = self._post(
+            self._endpoint, payload, accept="application/json")
+        if status not in (200, 202):
+            raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                            % (self.name, status, self._endpoint, label))
+        if is_notification:
+            return {}
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, self.timeout, label))
+            try:
+                msg = self._events.get(timeout=remaining)
+            except queue.Empty:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, self.timeout, label))
+            if msg is None:
+                raise ToolError("MCP server '%s' closed the connection"
+                                % self.name)
+            if not isinstance(msg, dict) or msg.get("id") != rid:
+                continue
+            return self._check_rpc(msg, rid, label)
+
+    # -- shared interface (mirrors McpServer) --------------------------
+
+    def _request(self, method, params=None, timeout=None, label="request"):
+        if timeout is not None:
+            saved, self.timeout = self.timeout, timeout
+            try:
+                return self._dispatch_request(method, params, label)
+            finally:
+                self.timeout = saved
+        return self._dispatch_request(method, params, label)
+
+    def _dispatch_request(self, method, params, label):
+        if self.transport == "sse":
+            return self._request_sse(method, params, label)
+        return self._request_streamable(method, params, label)
+
+    def connect(self):
+        self._request("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "nexvora", "version": VERSION},
+        })
+        self._request("notifications/initialized")
+        result = self._request("tools/list")
+        self.tools = result.get("tools", [])
+        return self.tools
+
+    def call(self, tool, args):
+        if self.down:
+            return ("error: MCP server '%s' is down — its tools were "
+                    "withdrawn" % self.name)
+        label = "tool '%s'" % tool
+        result = self._request("tools/call",
+                               {"name": tool, "arguments": args},
+                               label=label)
+        return _format_mcp_result(result)
+
+    def close(self):
+        """Close the SSE stream (if any). Returns "closed"; safe to call
+        twice. Streamable-HTTP servers hold no connection between calls,
+        so there is nothing else to release."""
+        if self._closed:
+            return "closed"
+        self._closed = True
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        return "closed"
+
+
 def connect_mcp_servers(config, print_fn=print):
     """Spawn every configured MCP server and register its tools.
 
-    Returns the list of live McpServer objects. A server that fails to
-    start is reported and skipped — it never blocks the session. Each
-    server takes an optional "timeout" (seconds per call, default 60).
+    Returns the list of live McpServer/McpHttpServer objects. A server
+    that fails to start is reported and skipped — it never blocks the
+    session. Each server takes an optional "timeout" (seconds per call,
+    default 60); remote servers take "url" (+ "transport" and
+    "headers") instead of "command".
     """
     servers = []
     for name, cfg in (config.get("mcp_servers") or {}).items():
-        command = (cfg or {}).get("command")
-        if not command:
-            print_fn("MCP '%s': no command configured — skipped" % name)
-            continue
+        cfg = cfg or {}
         server = None
         try:
-            server = McpServer(name, command, (cfg or {}).get("env"),
-                               timeout=(cfg or {}).get("timeout"),
-                               print_fn=print_fn)
+            if cfg.get("url"):
+                server = McpHttpServer(
+                    name, cfg["url"],
+                    transport=cfg.get("transport") or "streamable-http",
+                    headers=cfg.get("headers"),
+                    timeout=cfg.get("timeout"), print_fn=print_fn)
+            elif cfg.get("command"):
+                server = McpServer(name, cfg["command"], cfg.get("env"),
+                                   timeout=cfg.get("timeout"),
+                                   print_fn=print_fn)
+            else:
+                print_fn("MCP '%s': no command or url configured — skipped"
+                         % name)
+                continue
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
@@ -4603,19 +4969,43 @@ def validate_config_data(data, path=".nexvora.json"):
             for name, server in value.items():
                 prefix = "mcp_servers.%s" % name
                 if not isinstance(server, dict):
-                    error(prefix, "an object with command, env and timeout",
-                          server)
+                    error(prefix, "an object with command or url, env, "
+                           "headers and timeout", server)
                     continue
-                unknown_server = sorted(set(server) - {"command", "env", "timeout"})
+                unknown_server = sorted(set(server) - {
+                    "command", "env", "timeout", "url", "transport",
+                    "headers"})
                 if unknown_server:
                     warnings.append("%s: %s: unknown key(s): %s"
                                     % (path, prefix, ", ".join(unknown_server)))
                 command = server.get("command")
-                if not isinstance(command, list) or not command or any(
-                        not isinstance(item, str) or not item.strip()
-                        for item in command):
-                    error(prefix + ".command",
-                          "a non-empty array of command strings", command)
+                url = server.get("url")
+                if command and url:
+                    error(prefix, "command and url are mutually exclusive "
+                          "— use one transport", server)
+                elif command:
+                    if not isinstance(command, list) or not command or any(
+                            not isinstance(item, str) or not item.strip()
+                            for item in command):
+                        error(prefix + ".command",
+                              "a non-empty array of command strings", command)
+                elif url:
+                    if not isinstance(url, str) or not re.match(
+                            r"^https?://", url):
+                        error(prefix + ".url", "an http(s) URL", url)
+                    transport = server.get("transport", "streamable-http")
+                    if transport not in MCP_HTTP_TRANSPORTS:
+                        error(prefix + ".transport",
+                              '"streamable-http" or "sse"', transport)
+                    headers = server.get("headers", {})
+                    if not isinstance(headers, dict) or any(
+                            not isinstance(k, str) or not isinstance(v, str)
+                            for k, v in headers.items()):
+                        error(prefix + ".headers",
+                              "an object mapping names to string values",
+                              headers)
+                else:
+                    error(prefix, "an object with command or url", server)
                 env = server.get("env", {})
                 if not isinstance(env, dict) or any(
                         not isinstance(k, str) or not isinstance(v, str)

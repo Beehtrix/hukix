@@ -4683,18 +4683,87 @@ CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
+# User-level memory lives in the app's config home (~/.nexvora, where
+# sessions live too) — the platform equivalent of the ~/.hukix the
+# issue names, until the Nexvora -> Hukix rename (#97) lands.
+USER_MEMORY_DIR = ".nexvora"
+
+
+def _memory_file_in(directory):
+    """The first of NEXVORA.md / AGENTS.md / CLAUDE.md in a directory."""
+    for name in MEMORY_FILES:
+        p = Path(directory) / name
+        if p.is_file():
+            return p
+    return None
+
+
+def load_memory_files(root):
+    """Memory files for a project, in load order (fixes #51).
+
+    Returns a list of (label, text): the user-level file first
+    (~/.nexvora/NEXVORA.md etc., so cross-project preferences apply
+    everywhere), then one file per ancestor directory from the
+    filesystem root down to ``root`` — nearer directories later, so
+    they win on conflicts. Each directory contributes the first of
+    NEXVORA.md / AGENTS.md / CLAUDE.md found there; a file reached by
+    two paths (e.g. the project root inside the home directory) loads
+    once. Each file's @imports are expanded and its text capped at
+    12000 chars, as load_memory always did. The loaded set is
+    debug-logged so the order is visible with --verbose / --debug-file.
+    """
+    found = []
+    seen = set()
+
+    def _add(path, label):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        seen.add(resolved)
+        found.append((label, expand_memory_imports(
+            text, path.parent, {resolved})[:12000]))
+
+    user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
+    if user_file is not None:
+        _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    root_path = Path(root).resolve()
+    for directory in reversed([root_path, *root_path.parents]):
+        candidate = _memory_file_in(directory)
+        if candidate is None:
+            continue
+        # Label relative to the project root, so a parent file reads
+        # as ../AGENTS.md and the project file as NEXVORA.md.
+        label = os.path.relpath(candidate, root_path)
+        _add(candidate, label)
+    if found:
+        debug_log("memory", "loaded: " + ", ".join(
+            label for label, _ in found))
+    else:
+        debug_log("memory", "loaded: (none)")
+    return found
+
 
 def load_memory(root):
-    """Project memory: the first of NEXVORA.md / AGENTS.md / CLAUDE.md found."""
-    for name in MEMORY_FILES:
-        p = Path(root) / name
-        if p.is_file():
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            return name, expand_memory_imports(text, p.parent, {p.resolve()})[:12000]
-    return None, ""
+    """Project memory, composed hierarchically (see load_memory_files).
+
+    Returns (name, text) as before: name lists every loaded file in
+    load order, text joins them under per-file headers, so a single
+    project file still reads exactly like it used to.
+    """
+    entries = load_memory_files(root)
+    if not entries:
+        return None, ""
+    name = ", ".join(label for label, _ in entries)
+    text = "\n\n".join("--- %s ---\n%s" % (label, body)
+                       for label, body in entries)
+    return name, text
 
 
 _IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
@@ -5258,8 +5327,9 @@ def build_system_prompt(ctx):
 
     1. Base prompt: the --system-prompt replacement when given, else
        the built-in SYSTEM_PROMPT.
-    2. Project memory file (NEXVORA.md / AGENTS.md / CLAUDE.md), when
-       present.
+    2. Project memory (load_memory_files): the user-level file, then
+       one memory file per ancestor directory down to the project
+       root, nearer directories later.
     3. Skills catalogue.
     4. The --append-system-prompt text, when given — always after the
        memory file, so appended instructions can build on it.
@@ -5338,6 +5408,8 @@ def handle_repl_command(line, session):
                 for name in key_envs))
         print("Python: %s" % sys.version.split()[0])
         print("Project: %s" % ctx.root)
+        mem_name, _ = load_memory(ctx.root)
+        print("Memory: %s" % (mem_name or "(none)"))
         print("Provider setup guide: docs/providers.md (per-provider "
               "setup, env vars and auth / rate-limit / model-not-found "
               "troubleshooting)")

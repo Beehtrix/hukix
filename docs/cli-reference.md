@@ -13,6 +13,7 @@ nexvora --review [base]                       # review the current diff and exit
 nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
+nexvora sessions export my-session            # render a saved session as Markdown (see below)
 ```
 
 Run `nexvora --help` for the same flag list from the shell. This
@@ -57,6 +58,7 @@ interactive session.
 | Subcommand | Flags | Effect |
 |------------|-------|--------|
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
 
 ## REPL commands
 
@@ -77,6 +79,7 @@ session itself.
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). |
+| `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
 | `/exit` | Save the session and quit (also `/quit`). |
 
 ## Configuration file (`.nexvora.json`)
@@ -125,6 +128,32 @@ also listed per provider in docs/providers.md.
 | `OPENROUTER_API_KEY` | — | API key for the `openrouter` provider. |
 | `MISTRAL_API_KEY` | — | API key for the `mistral` provider. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` provider (no API key needed). |
+
+## Session export
+
+`nexvora sessions export <name>` renders a saved session as a clean
+Markdown transcript instead of the raw session JSON: a header (date,
+provider, model, project, token usage), then user turns, assistant
+text, tool calls with their arguments, and tool results. Long tool
+results and arguments are truncated with a note saying how much was
+cut. Secrets are redacted with the same redactor the debug log uses
+(environment values whose names look secret, plus `Authorization` /
+`Bearer` values), and untrusted-content markers are stripped the
+same way the terminal display strips them.
+
+- `nexvora sessions export [name]` — session name, default `last`.
+  Prints the transcript to stdout; exit 2 when no such saved session
+  exists.
+- `--output PATH` — write the transcript to `PATH` instead of
+  stdout.
+- `/export [name]` in the REPL — writes `<name>.md` into the project
+  root and prints the path. With no name it exports the current live
+  session as `last.md`; with a name it exports that saved session.
+
+Sessions saved before provider/model/usage were recorded export with
+`unknown` / `not recorded` header fields. Token totals are reported
+as recorded; no dollar cost is shown, because the repo has no price
+table to compute one from.
 
 ## Conversation checkpoints
 

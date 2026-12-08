@@ -569,6 +569,11 @@ class Context:
         # still running when the session ends.
         self.background_tasks = {}
         self._bg_task_seq = 0
+        # Session token usage (issue #55): accumulated across turns by
+        # agent_turn and saved with the session so exports can report
+        # totals. Restored on resume by restore_session_checkpoints.
+        self.usage_input = 0
+        self.usage_output = 0
 
     @staticmethod
     def _registry_key(path):
@@ -4975,6 +4980,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
         usage_out += u.get("output", 0)
+        ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
+        ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
         msg = {"role": "assistant", "content": resp["text"]}
         if resp["tool_calls"]:
             msg["tool_calls"] = resp["tool_calls"]
@@ -5201,17 +5208,36 @@ def _deserialize_file_checkpoints(entries):
 
 
 def save_session(name, messages, root=None, checkpoints=None,
-                 file_checkpoints=None):
+                 file_checkpoints=None, provider=None, model=None,
+                 usage=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
+    # provider/model/usage (issue #55) are recorded so a transcript
+    # export can show them in its header. Sessions saved before this
+    # have no such keys; the exporter reports them as not recorded
+    # rather than inventing values.
     payload = {"version": VERSION, "messages": messages,
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
+               "provider": provider or None,
+               "model": model or None,
+               "usage": ({"input": int(usage.get("input") or 0),
+                          "output": int(usage.get("output") or 0)}
+                         if isinstance(usage, dict) else None),
                "checkpoints": copy.deepcopy(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints)}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
+
+
+def _session_save_kwargs(ctx, provider=None):
+    """provider/model/usage kwargs for save_session from live state."""
+    provider = provider if provider is not None else getattr(ctx, "provider", None)
+    return {"provider": getattr(provider, "name", None),
+            "model": getattr(provider, "model", None),
+            "usage": {"input": getattr(ctx, "usage_input", 0),
+                      "output": getattr(ctx, "usage_output", 0)}}
 
 
 def load_session_data(name):
@@ -5246,6 +5272,125 @@ def restore_session_checkpoints(ctx, data):
         data.get("file_checkpoints"))
     ctx._file_checkpoint_seq = max(
         [seq for seq, _path, _old in ctx.checkpoints] or [0])
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        ctx.usage_input = int(usage.get("input") or 0)
+        ctx.usage_output = int(usage.get("output") or 0)
+
+
+# --------------------------------------------------------------------------
+# Session transcript export (issue #55)
+# --------------------------------------------------------------------------
+
+EXPORT_TRUNCATE_CHARS = 2000
+
+
+def _export_text(value):
+    """One rendered string for an export: display-clean and redacted."""
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, indent=2, default=str)
+    return _redact_secrets(strip_untrusted_markers(text))
+
+
+def _md_fence(text, info=""):
+    """A fenced code block whose fence outlasts any backticks inside."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return "%s%s\n%s\n%s" % (fence, info, text, fence)
+
+
+def _truncate_for_export(text):
+    """(shown, note): cap long tool output, saying what was cut."""
+    if len(text) <= EXPORT_TRUNCATE_CHARS:
+        return text, ""
+    return (text[:EXPORT_TRUNCATE_CHARS],
+            "\n\n> … truncated (%d chars total; showing first %d)"
+            % (len(text), EXPORT_TRUNCATE_CHARS))
+
+
+def render_session_markdown(data, name=None):
+    """Render a saved-session payload as a Markdown transcript (#55).
+
+    Pure function of the payload, so the selftest can snapshot it
+    without a live session. Every rendered string passes through
+    _export_text (untrusted markers stripped, secrets redacted).
+    Long tool results and tool-call arguments are truncated with a
+    note. Header fields the payload does not carry (sessions saved
+    before provider/model/usage were recorded) say so plainly.
+    """
+    data = data if isinstance(data, dict) else {}
+    usage = data.get("usage")
+    lines = ["# Session transcript — %s" % _export_text(name or "session"),
+             "",
+             "- Date: %s" % _export_text(data.get("saved_at") or "unknown"),
+             "- Provider: %s" % _export_text(data.get("provider") or "unknown"),
+             "- Model: %s" % _export_text(data.get("model") or "unknown"),
+             "- Project: %s" % _export_text(data.get("root") or "unknown")]
+    if isinstance(usage, dict):
+        lines.append("- Usage: %d input tokens, %d output tokens"
+                     % (int(usage.get("input") or 0),
+                        int(usage.get("output") or 0)))
+        # No price table exists in this repo, so no dollar figure is
+        # invented here; token totals are the recorded cost basis.
+        lines.append("- Cost: not recorded (no price table)")
+    else:
+        lines.append("- Usage: not recorded")
+        lines.append("- Cost: not recorded")
+    lines.append("")
+    for message in data.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "message"
+        content = _export_text(message.get("content"))
+        if role == "user":
+            lines += ["## User", "", content, ""]
+        elif role == "assistant":
+            lines += ["## Assistant", ""]
+            if content.strip():
+                lines += [content, ""]
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                lines += ["### Tool call: `%s`"
+                          % _export_text(call.get("name") or "tool"), ""]
+                args = _export_text(call.get("args"))
+                shown, note = _truncate_for_export(args)
+                lines += [_md_fence(shown, "json") + note, ""]
+                if call.get("args_error"):
+                    lines += ["> Malformed call (not run): %s"
+                              % _export_text(call["args_error"]), ""]
+        elif role == "tool":
+            lines += ["### Tool result: `%s`"
+                      % _export_text(message.get("name") or "tool"), ""]
+            shown, note = _truncate_for_export(content)
+            lines += [_md_fence(shown) + note, ""]
+        else:
+            lines += ["## %s" % _export_text(str(role).title()), "",
+                      content, ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_session(name, output=None):
+    """`nexvora sessions export <name>`: Markdown to stdout or a file.
+
+    Returns 0 on success, 2 when no such saved session exists.
+    """
+    data = load_session_data(name)
+    if data is None:
+        print("error: no saved session named %s" % (name or "last"),
+              file=sys.stderr)
+        return 2
+    text = render_session_markdown(data, name=name or "last")
+    if output:
+        Path(output).write_text(text, encoding="utf-8")
+        print("Exported to %s" % output)
+    else:
+        sys.stdout.write(text)
+    return 0
 
 
 def latest_session_for_root(root):
@@ -5627,6 +5772,7 @@ REPL_COMMANDS = [
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
+    ("/export [name]", "export a session transcript to Markdown (default: current session)"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
@@ -5733,7 +5879,8 @@ def handle_repl_command(line, session):
         finish_background_tasks(ctx, session.messages)
         save_session("last", session.messages, root=ctx.root,
                      checkpoints=ctx.conversation_checkpoints,
-                     file_checkpoints=ctx.checkpoints)
+                     file_checkpoints=ctx.checkpoints,
+                     **_session_save_kwargs(ctx, session.provider))
         return "exit"
     if line == "/help":
         for name, desc in REPL_COMMANDS:
@@ -5849,7 +5996,8 @@ def handle_repl_command(line, session):
         print("Saved to %s" % save_session(
             line[5:].strip() or "last", session.messages, root=ctx.root,
             checkpoints=ctx.conversation_checkpoints,
-            file_checkpoints=ctx.checkpoints))
+            file_checkpoints=ctx.checkpoints,
+            **_session_save_kwargs(ctx, session.provider)))
         return True
     if line == "/resume" or line.startswith("/resume "):
         data = load_session_data(line[7:].strip() or "last")
@@ -5859,6 +6007,25 @@ def handle_repl_command(line, session):
             session.messages[:] = data.get("messages") or []
             restore_session_checkpoints(ctx, data)
             print("Resumed (%d messages)." % len(session.messages))
+        return True
+    if line == "/export" or line.startswith("/export "):
+        name = line[len("/export"):].strip()
+        if name:
+            data = load_session_data(name)
+            if data is None:
+                print("No such saved session.")
+                return True
+        else:
+            name = "last"
+            data = {"messages": session.messages,
+                    "root": str(ctx.root),
+                    "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    **_session_save_kwargs(ctx, session.provider)}
+        out_path = ctx.root / (re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
+                               + ".md")
+        out_path.write_text(render_session_markdown(data, name=name),
+                            encoding="utf-8")
+        print("Exported to %s" % out_path)
         return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."
@@ -5933,7 +6100,10 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
         checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"))
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
-                        file_checkpoints=ctx.checkpoints)
+                        file_checkpoints=ctx.checkpoints,
+                        provider=data.get("provider"),
+                        model=data.get("model"),
+                        usage=data.get("usage"))
     print_fn("Rewound to checkpoint %d (%d messages). Fork saved to %s; "
              "continue with --resume %s (original session untouched)."
              % (checkpoint_id, len(messages), path, fork_name))
@@ -5958,6 +6128,18 @@ def validate_config(root):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["sessions", "export"]:
+        export_ap = argparse.ArgumentParser(
+            prog="nexvora sessions export",
+            description="Render a saved session as a Markdown transcript "
+                        "(secrets redacted, long tool output truncated).")
+        export_ap.add_argument("name", nargs="?", default="last",
+                               help="saved session name (default: last)")
+        export_ap.add_argument("--output", default=None, metavar="PATH",
+                               help="write the transcript to PATH "
+                                    "instead of stdout")
+        export_ns = export_ap.parse_args(args[2:])
+        return export_session(export_ns.name, export_ns.output)
     if args[:2] == ["config", "validate"]:
         validate_ap = argparse.ArgumentParser(
             prog="nexvora config validate",
@@ -6154,7 +6336,8 @@ def main(argv=None):
             finish_background_tasks(ctx, messages)
             save_session("last", messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
-                         file_checkpoints=ctx.checkpoints)
+                         file_checkpoints=ctx.checkpoints,
+                         **_session_save_kwargs(ctx, provider))
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
@@ -6203,7 +6386,8 @@ def main(argv=None):
                        max_steps=session.max_steps, system=session.system)
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
-                         file_checkpoints=ctx.checkpoints)
+                         file_checkpoints=ctx.checkpoints,
+                         **_session_save_kwargs(ctx, session.provider))
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

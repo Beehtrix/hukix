@@ -1656,6 +1656,154 @@ class TestSystemPromptFlags(unittest.TestCase):
                         session.system.index("Keep me after clear."))
 
 
+class TestSessionExport(unittest.TestCase):
+    # Issue #55: saved sessions render to clean Markdown — header,
+    # turns, tool calls/results, truncation notes, secrets redacted.
+    SECRET = "sk-export-fixture-secret-12345"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fixture(self):
+        return {
+            "version": la.VERSION,
+            "saved_at": "2026-12-08T10:00:00",
+            "provider": "mock",
+            "model": "mock-model",
+            "root": str(self.root),
+            "usage": {"input": 120, "output": 45},
+            "messages": [
+                {"role": "user", "content": "Build the thing."},
+                {"role": "assistant", "content": "On it.",
+                 "tool_calls": [{"id": "t1", "name": "run_shell",
+                                 "args": {"command": "echo %s" % self.SECRET}}]},
+                {"role": "tool", "tool_call_id": "t1", "name": "run_shell",
+                 "content": "x" * 5000},
+                {"role": "assistant", "content": "Done."},
+            ],
+        }
+
+    def test_render_structure_truncation_and_redaction(self):
+        with patch.dict(os.environ, {"EXPORT_TEST_API_KEY": self.SECRET}):
+            text = la.render_session_markdown(self._fixture(), name="work")
+        self.assertTrue(text.startswith("# Session transcript — work"))
+        for needle in ("- Date: 2026-12-08T10:00:00",
+                       "- Provider: mock", "- Model: mock-model",
+                       "- Project: %s" % self.root,
+                       "- Usage: 120 input tokens, 45 output tokens",
+                       "- Cost: not recorded (no price table)",
+                       "## User", "Build the thing.",
+                       "## Assistant", "On it.", "Done.",
+                       "### Tool call: `run_shell`",
+                       "### Tool result: `run_shell`",
+                       "… truncated (5000 chars total; showing first %d)"
+                       % la.EXPORT_TRUNCATE_CHARS):
+            self.assertIn(needle, text, needle)
+        # Section order: user, assistant+call, result, final assistant.
+        order = [text.index(n) for n in ("## User", "## Assistant",
+                                         "### Tool call", "### Tool result",
+                                         "Done.")]
+        self.assertEqual(order, sorted(order))
+        # The planted secret never reaches the export.
+        self.assertNotIn(self.SECRET, text)
+        self.assertIn("[redacted]", text)
+
+    def test_render_old_session_header_is_honest(self):
+        text = la.render_session_markdown(
+            {"messages": [{"role": "user", "content": "hi"}]}, name="old")
+        for needle in ("- Date: unknown", "- Provider: unknown",
+                       "- Model: unknown", "- Project: unknown",
+                       "- Usage: not recorded", "- Cost: not recorded"):
+            self.assertIn(needle, text, needle)
+
+    def test_save_records_meta_and_resume_restores_usage(self):
+        la.save_session("meta", [{"role": "user", "content": "hi"}],
+                        root=self.root, provider="mock",
+                        model="mock-model",
+                        usage={"input": 7, "output": 3})
+        data = la.load_session_data("meta")
+        self.assertEqual(data["provider"], "mock")
+        self.assertEqual(data["model"], "mock-model")
+        self.assertEqual(data["usage"], {"input": 7, "output": 3})
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.restore_session_checkpoints(ctx, data)
+        self.assertEqual((ctx.usage_input, ctx.usage_output), (7, 3))
+
+    def test_agent_turn_accumulates_session_usage(self):
+        class UsageProvider:
+            name = "mock"
+            model = "mock-model"
+
+            def chat(self, system, messages):
+                return {"text": "ok", "tool_calls": [],
+                        "usage": {"input": 11, "output": 4}}
+
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.agent_turn(UsageProvider(), ctx, [], "hello")
+        self.assertEqual((ctx.usage_input, ctx.usage_output), (11, 4))
+
+    def test_cli_export_stdout_file_and_missing(self):
+        la.save_session("work", self._fixture()["messages"],
+                        root=self.root, provider="mock",
+                        model="mock-model",
+                        usage={"input": 120, "output": 45})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "export", "work"])
+        self.assertEqual(rc, 0)
+        self.assertIn("# Session transcript — work", out.getvalue())
+        target = self.root / "out.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(target)])
+        self.assertEqual(rc, 0)
+        self.assertIn("## User", target.read_text(encoding="utf-8"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(la.main(["sessions", "export", "nope"]), 2)
+
+    def test_repl_export_current_and_saved(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        ctx.usage_input, ctx.usage_output = 5, 2
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(
+            provider, ctx, [{"role": "user", "content": "hello"}],
+            la.build_system_prompt(ctx), {}, max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/export", session)
+        self.assertTrue(result)
+        exported = self.root / "last.md"
+        self.assertTrue(exported.is_file())
+        text = exported.read_text(encoding="utf-8")
+        self.assertIn("hello", text)
+        self.assertIn("- Usage: 5 input tokens, 2 output tokens", text)
+        la.save_session("named", [{"role": "user", "content": "saved hi"}],
+                        root=self.root)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = la.handle_repl_command("/export named", session)
+        self.assertTrue(result)
+        self.assertIn("saved hi",
+                      (self.root / "named.md").read_text(encoding="utf-8"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/export ghost", session)
+        self.assertTrue(result)
+        self.assertIn("No such saved session.", out.getvalue())
+
+
 class _StubProvider:
     """Minimal provider stub for compaction tests."""
     name = "stub"

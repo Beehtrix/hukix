@@ -99,11 +99,16 @@ own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
-in the repo. Project memory is read from `NEXVORA.md` (or
-`AGENTS.md` / `CLAUDE.md`) and injected into every session. A memory
-file can split instructions across focused files with an `@path` line
-(e.g. `@testing.md`), resolved relative to the memory file; import
-cycles are reported and missing files warn instead of crashing.
+in the repo. Project memory is hierarchical: a user-level file
+(`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
+project, then one memory file per parent directory from the filesystem
+root down to the project root, nearer directories later so they win on
+conflicts; the loaded set and order show in the startup banner, in
+`/doctor`, and in verbose output. Each file is injected into every
+session. A memory file can split instructions across focused files with
+an `@path` line (e.g. `@testing.md`), resolved relative to the memory
+file; import cycles are reported and missing files warn instead of
+crashing.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in

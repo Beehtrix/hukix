@@ -3222,6 +3222,43 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
                          "v1")
 
+    def test_todos_survive_session_roundtrip(self):
+        # Issue #173: resuming a session dropped the todo list because
+        # save_session never persisted it.
+        la.run_tool(self.ctx, "todo_write", {"items": [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR"}]})
+        messages = [{"role": "user", "content": "hello"}]
+        la.save_session("work", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints,
+                        todos=self.ctx.todos)
+        data = la.load_session_data("work")
+        self.assertEqual(data["todos"], [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR", "status": "pending"}])
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx2, data)
+        self.assertEqual(ctx2.todos, [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR", "status": "pending"}])
+
+    def test_session_without_todos_field_resumes_empty_plan(self):
+        # Sessions saved before #173 have no "todos" field; they must
+        # still load, resuming with an empty plan instead of an error.
+        la.save_session("old", [{"role": "user", "content": "hello"}],
+                        root=self.root)
+        path = Path(self.tmp.name) / ".nexvora" / "sessions" / "old.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["todos"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx2, la.load_session_data("old"))
+        self.assertEqual(ctx2.todos, [])
+
     def test_run_rewind_lists_restores_and_forks(self):
         (self.root / "a.txt").write_text("v1", encoding="utf-8")
         messages = [{"role": "user", "content": "hello"}]

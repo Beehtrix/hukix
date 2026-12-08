@@ -4131,7 +4131,7 @@ def _deserialize_file_checkpoints(entries):
 
 
 def save_session(name, messages, root=None, checkpoints=None,
-                 file_checkpoints=None):
+                 file_checkpoints=None, todos=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     payload = {"version": VERSION, "messages": messages,
@@ -4139,7 +4139,8 @@ def save_session(name, messages, root=None, checkpoints=None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
                "checkpoints": copy.deepcopy(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
-                   file_checkpoints)}
+                   file_checkpoints),
+               "todos": copy.deepcopy(todos or [])}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
 
@@ -4165,7 +4166,11 @@ def load_session(name):
 
 
 def restore_session_checkpoints(ctx, data):
-    """Load conversation + file checkpoints from a session payload (#10)."""
+    """Load conversation + file checkpoints from a session payload (#10).
+
+    Also restores the todo list (#173); sessions saved before todos
+    were persisted have no "todos" field and resume with an empty plan.
+    """
     if not data:
         return
     ctx.conversation_checkpoints = copy.deepcopy(data.get("checkpoints") or [])
@@ -4176,6 +4181,15 @@ def restore_session_checkpoints(ctx, data):
         data.get("file_checkpoints"))
     ctx._file_checkpoint_seq = max(
         [seq for seq, _path, _old in ctx.checkpoints] or [0])
+    todos = []
+    for item in data.get("todos") or []:
+        if not isinstance(item, dict) or "text" not in item:
+            continue
+        status = item.get("status", "pending")
+        if status not in ("pending", "in_progress", "done"):
+            status = "pending"
+        todos.append({"text": str(item["text"]), "status": status})
+    ctx.todos = todos
 
 
 def latest_session_for_root(root):
@@ -4633,7 +4647,8 @@ def handle_repl_command(line, session):
         finish_background_tasks(ctx, session.messages)
         save_session("last", session.messages, root=ctx.root,
                      checkpoints=ctx.conversation_checkpoints,
-                     file_checkpoints=ctx.checkpoints)
+                     file_checkpoints=ctx.checkpoints,
+                     todos=ctx.todos)
         return "exit"
     if line == "/help":
         for name, desc in REPL_COMMANDS:
@@ -4747,7 +4762,7 @@ def handle_repl_command(line, session):
         print("Saved to %s" % save_session(
             line[5:].strip() or "last", session.messages, root=ctx.root,
             checkpoints=ctx.conversation_checkpoints,
-            file_checkpoints=ctx.checkpoints))
+            file_checkpoints=ctx.checkpoints, todos=ctx.todos))
         return True
     if line == "/resume" or line.startswith("/resume "):
         data = load_session_data(line[7:].strip() or "last")
@@ -4831,7 +4846,8 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
         checkpoint_id, datetime.now().strftime("%Y%m%d%H%M%S"))
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
-                        file_checkpoints=ctx.checkpoints)
+                        file_checkpoints=ctx.checkpoints,
+                        todos=ctx.todos)
     print_fn("Rewound to checkpoint %d (%d messages). Fork saved to %s; "
              "continue with --resume %s (original session untouched)."
              % (checkpoint_id, len(messages), path, fork_name))
@@ -5046,7 +5062,8 @@ def main(argv=None):
             finish_background_tasks(ctx, messages)
             save_session("last", messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
-                         file_checkpoints=ctx.checkpoints)
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos)
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
@@ -5095,7 +5112,8 @@ def main(argv=None):
                        max_steps=session.max_steps, system=session.system)
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
-                         file_checkpoints=ctx.checkpoints)
+                         file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos)
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

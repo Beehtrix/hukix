@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `site_info` finally has selftest coverage (fixes #174). 7 new
+  tests drive the real tool against stubbed homepage / sitemap.xml /
+  robots.txt responses (no real HTTP): title, meta description,
+  Open Graph site name and page language; WordPress / Next.js tech
+  signatures; the internal vs social link split; sitemap page count;
+  robots.txt present vs missing; plus a direct `_meta_map` test for
+  reversed and single-quoted attributes, the helper whose earlier
+  bug (#130) shipped unnoticed for lack of coverage. 7 new selftests
+  (234 total).
 - Provider setup guides (fixes #77). New `docs/providers.md` covers
   every provider (Anthropic, OpenAI and OpenAI-compatible endpoints,
   Gemini, Moonshot, Groq, OpenRouter, Mistral, Ollama/local): where to

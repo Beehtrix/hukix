@@ -3410,6 +3410,13 @@ class AnthropicProvider:
                 u = ev.get("usage") or {}
                 if u.get("output_tokens"):
                     usage["output"] = u["output_tokens"]
+            elif kind == "error":
+                # A mid-stream provider failure (e.g. overloaded_error)
+                # must not come back as a completed turn with partial text.
+                err = ev.get("error") or {}
+                raise ToolError("provider error: %s: %s"
+                                % (err.get("type", "error"),
+                                   err.get("message", "stream failed")))
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):

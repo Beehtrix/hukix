@@ -2102,6 +2102,95 @@ class TestMcp(unittest.TestCase):
         self.assertIn("grumble: something smelly happened",
                       self.servers[0].stderr_tail())
 
+    # -- remote MCP transports (issue #63) ---------------------------
+
+    def _http_stub(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fake_mcp_http_server
+        httpd, port = fake_mcp_http_server.start()
+        self.addCleanup(fake_mcp_http_server.stop, httpd)
+        return port
+
+    def _http_config(self, port, path="", **extra):
+        cfg = {"url": "http://127.0.0.1:%d%s" % (port, path)}
+        cfg.update(extra)
+        return {"mcp_servers": {"remote": cfg}}
+
+    def test_http_streamable_json_registers_and_calls(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port), print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        self.assertIsInstance(self.servers[0], la.McpHttpServer)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__remote__echo_upper", names)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertIn("ABC", result)
+        self.assertTrue(result.startswith(
+            "[untrusted external content source=mcp__remote__echo_upper"))
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+        self.assertEqual(self.servers[0].close(), "closed")
+        self.assertEqual(self.servers[0].close(), "closed")
+
+    def test_http_streamable_sse_response(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse-mode"), print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+
+    def test_http_sse_transport(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse", transport="sse"),
+            print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+
+    def test_http_unreachable_is_skipped(self):
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"gone": {"url": "http://127.0.0.1:1/mcp"}}},
+            print_fn=self.out.append)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("gone" in line and "failed to start" in line
+                            for line in self.out))
+        self.assertTrue(any("127.0.0.1:1" in line for line in self.out))
+
+    def test_http_non200_is_skipped(self):
+        port = self._http_stub()
+        servers = la.connect_mcp_servers(
+            self._http_config(port, "/nope"), print_fn=self.out.append)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("HTTP 404" in line for line in self.out))
+
+    def test_http_config_validation(self):
+        cases = [
+            ({"mcp_servers": {"r": {"command": ["x"],
+                                    "url": "http://127.0.0.1:1"}}},
+             "mcp_servers.r: expected command and url are mutually exclusive"),
+            ({"mcp_servers": {"r": {"url": "ftp://example.com/mcp"}}},
+             "mcp_servers.r.url: expected an http(s) URL"),
+            ({"mcp_servers": {"r": {"url": "http://127.0.0.1:1",
+                                    "transport": "websocket"}}},
+             "mcp_servers.r.transport: expected"),
+            ({"mcp_servers": {"r": {"url": "http://127.0.0.1:1",
+                                    "headers": {"Authorization": 1}}}},
+             "mcp_servers.r.headers: expected"),
+            ({"mcp_servers": {"r": {}}},
+             "mcp_servers.r: expected an object with command or url"),
+        ]
+        for data, message in cases:
+            with self.subTest(data=data):
+                _warnings, errors = la.validate_config_data(data, "test")
+                self.assertTrue(
+                    any(message in e for e in errors),
+                    "expected %r in errors %r" % (message, errors))
+
 
 class TestSiteCheck(unittest.TestCase):
     def setUp(self):

@@ -207,10 +207,14 @@ a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
 model, shell allowlist prefixes and after-write hooks. Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
-MCP servers (`mcp_servers`: command, env, and an optional per-call
-`timeout` in seconds, default 60); a crashed server is restarted once
+MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
+`url` with `transport` (`streamable-http`, default, or legacy `sse`)
+and optional `headers`; plus an optional per-call `timeout` in
+seconds, default 60); a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
-tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
+tools withdrawn, with its stderr kept in a per-server temp log. A
+remote server that fails to connect or answers non-200 at startup is
+skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
 429/5xx. The guard's budget follows the provider: 150k tokens for hosted

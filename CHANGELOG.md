@@ -11,6 +11,15 @@
   order show in the startup banner, in `/doctor`, and in verbose
   output, and `build_system_prompt` composes them in load order. The
   README documents the hierarchy. 7 new selftests (286 total).
+- Distinct provider error classes (fixes #82). Provider failures are
+  classified into auth, rate-limit, context-overflow, model-not-found,
+  network and unknown — from the HTTP status and the provider's own
+  error payload (Anthropic, OpenAI and Gemini recorded shapes) — and
+  reported as one line with the concrete next step (check the key,
+  wait, /compact, pick another model). A context-overflow compacts the
+  conversation and retries the call once instead of ending the turn at
+  a dead end. `docs/providers.md` documents the classes. 9 new
+  selftests (305 total).
 - MCP remote transports (fixes #63). `mcp_servers` entries can now
   use a `url` instead of a `command`: streamable HTTP (plain JSON
   replies or SSE frames) by default, or the legacy SSE transport

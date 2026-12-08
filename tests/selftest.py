@@ -13,11 +13,13 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
 
 import contextlib
 import hashlib
+import http.server
 import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -2144,9 +2146,26 @@ class TestSiteInfo(unittest.TestCase):
             raise AssertionError("unexpected fetch: %s" % url)
         return fake
 
+    def _fake_opener(self, robots_ok=True):
+        fake_open = self._fake_urlopen(robots_ok)
+
+        class FakeOpener:
+            def open(self, req, timeout=30):
+                return fake_open(req, timeout=timeout)
+
+        return FakeOpener()
+
     def _profile(self, robots_ok=True):
-        with patch.object(la.urllib.request, "urlopen",
-                          self._fake_urlopen(robots_ok)):
+        # _fetch_raw fetches through an opener built with
+        # build_opener(_SSRFRedirectHandler()), so the stub replaces the
+        # opener, not urlopen; the fake serves the same fixtures. DNS is
+        # stubbed too: the pre-fetch check resolves example.com, and the
+        # sandbox resolver answers a non-public 198.18.x address.
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: self._fake_opener(robots_ok)), \
+                patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
             return la.tool_site_info(self.ctx, "https://example.com")
 
     def test_homepage_title_meta_og(self):
@@ -2199,6 +2218,99 @@ class TestSiteInfo(unittest.TestCase):
             "<meta property='og:title' content='Single-quoted'>")
         self.assertEqual(metas["description"], "Reversed description")
         self.assertEqual(metas["og:title"], "Single-quoted")
+
+
+class TestFetchRawSSRF(unittest.TestCase):
+    """Issue #167: read_url / site_info must not fetch private addresses."""
+
+    SECRET = "SECRET-INTERNAL-DATA"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ctx = la.Context(self.tmp.name, auto_yes=True,
+                              print_fn=lambda text: None)
+        self.hits = []
+        secret = self.SECRET
+        hits = self.hits
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                body = secret.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_loopback_url_refused_without_fetching(self):
+        out = la.run_tool(self.ctx, "read_url",
+                          {"url": "http://127.0.0.1:%d/internal.txt" % self.port})
+        self.assertTrue(out.startswith("error:"))
+        self.assertIn("127.0.0.1", out)
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual(self.hits, [],
+                         "a refused loopback fetch must not reach the server")
+
+    def test_localhost_refused_without_fetching(self):
+        out = la.run_tool(self.ctx, "read_url",
+                          {"url": "http://localhost:%d/internal.txt" % self.port})
+        self.assertTrue(out.startswith("error:"))
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual(self.hits, [])
+
+    def test_cloud_metadata_address_refused(self):
+        with self.assertRaises(la.ToolError) as cm:
+            la._check_public_url("http://169.254.169.254/latest/meta-data/")
+        self.assertIn("169.254.169.254", str(cm.exception))
+
+    def test_public_address_passes_check(self):
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            la._check_public_url("https://example.com/")  # must not raise
+
+    def test_mixed_public_and_private_answers_refused(self):
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443)),
+                      (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("10.0.0.5", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            with self.assertRaises(la.ToolError) as cm:
+                la._check_public_url("https://example.com/")
+        self.assertIn("10.0.0.5", str(cm.exception))
+
+    def test_redirect_to_private_refused(self):
+        handler = la._SSRFRedirectHandler()
+        req = la.urllib.request.Request("https://example.com/start")
+        with self.assertRaises(la.ToolError) as cm:
+            handler.redirect_request(req, None, 302, "Found", Message(),
+                                     "http://127.0.0.1:%d/x" % self.port)
+        self.assertIn("127.0.0.1", str(cm.exception))
+
+    def test_redirect_to_public_allowed(self):
+        handler = la._SSRFRedirectHandler()
+        req = la.urllib.request.Request("https://example.com/start")
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            new_req = handler.redirect_request(
+                req, None, 302, "Found", Message(), "https://example.org/next")
+        self.assertEqual(new_req.get_full_url(), "https://example.org/next")
 
 
 class TestSubAgents(unittest.TestCase):

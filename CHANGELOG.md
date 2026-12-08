@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- MCP remote transports (fixes #63). `mcp_servers` entries can now
+  use a `url` instead of a `command`: streamable HTTP (plain JSON
+  replies or SSE frames) by default, or the legacy SSE transport
+  (`"transport": "sse"`), with optional `headers` and the same
+  per-call `timeout`. Remote tools register as
+  `mcp__<server>__<tool>` exactly like stdio ones; a non-200 response
+  or a connection failure at startup skips the server with a
+  per-server error naming the URL and the status. A local stub HTTP
+  MCP server drives the full list-tools/call-tool flow in the
+  selftest. 6 new selftests (264 total).
 - Stale-write protection (fixes #102). The prior-read registry now
   stores a SHA-256 of the content read (hashed in bounded chunks) and
   the file's device/inode next to mtime and size, so `edit_file` and

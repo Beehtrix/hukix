@@ -1243,7 +1243,8 @@ def tool_grep(ctx, pattern, path="."):
         rx = re.compile(pattern)
     except re.error as e:
         raise ToolError("bad regex: %s" % e)
-    _check_grep_pattern(pattern)    base = _resolve(ctx, path)
+    _check_grep_pattern(pattern)
+    base = _resolve(ctx, path)
     targets = [base] if base.is_file() else [
         Path(dp) / fn
         for dp, dns, fns in os.walk(base)

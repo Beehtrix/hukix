@@ -2188,7 +2188,15 @@ def _run_child_agent(ctx, task, steps, index=None):
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
                     depth=ctx.depth + 1, provider=provider,
                     require_prior_read=ctx.require_prior_read)
-    system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
+    # Issue #137: children inherit the parent's --system-prompt /
+    # --append-system-prompt overrides. Without overrides the child keeps
+    # the built-in prompt, so default behaviour is unchanged.
+    if (getattr(ctx, "system_prompt", None) is not None
+            or getattr(ctx, "append_system_prompt", None)):
+        base = build_system_prompt(ctx)
+    else:
+        base = SYSTEM_PROMPT
+    system = (base + "\n\nYou are a SUB-AGENT handling one delegated "
               "sub-task. Work only on that sub-task, use tools as needed, and "
               "finish with a concise summary of what you found or did — that "
               "summary is all the main agent will see.")

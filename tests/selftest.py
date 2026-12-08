@@ -2723,6 +2723,25 @@ class TestRetryBackoff(unittest.TestCase):
         # A deterministic parse failure is not retried.
         self.assertEqual(sleeps, [])
 
+    def test_http_json_black_hole_is_bounded_by_call_budget(self):
+        # A provider that accepts the connection and never answers: each
+        # attempt waits out its socket timeout. Without an overall budget
+        # this is (retries + 1) x timeout plus backoff (~8s here).
+        def black_hole(req, timeout=None):
+            time.sleep(timeout)
+            raise urllib.error.URLError("timed out")
+
+        with patch.object(la, "PROVIDER_CALL_BUDGET", 0.5, create=True), \
+                patch.object(la.urllib.request, "urlopen",
+                             side_effect=black_hole):
+            start = time.monotonic()
+            with self.assertRaises(la.ToolError) as ctx:
+                la._http_json("https://example.test/v1", {}, {},
+                              timeout=0.2, retries=3)
+            elapsed = time.monotonic() - start
+        self.assertIn("unreachable", str(ctx.exception))
+        self.assertLess(elapsed, 2.0)
+
 
 class TestDebugLogging(unittest.TestCase):
     def setUp(self):

@@ -2639,6 +2639,17 @@ class TestProviderGuides(unittest.TestCase):
                          set(la.CONFIG_PROVIDERS))
 
 
+class TestReadmeToolsTable(unittest.TestCase):
+    # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
+    # tool is added or renamed in code, this test fails until the table
+    # is updated to match (issue #175).
+    def test_table_covers_every_tool(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        table = text[text.index("## Tools"):text.index("## Automations")]
+        for spec in la.TOOL_SPECS:
+            self.assertIn("`%s`" % spec["name"], table, spec["name"])
+
+
 class _FakeResponse:
     def __enter__(self):
         return self

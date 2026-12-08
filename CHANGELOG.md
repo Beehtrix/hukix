@@ -22,6 +22,11 @@
   reversed and single-quoted attributes, the helper whose earlier
   bug (#130) shipped unnoticed for lack of coverage. 7 new selftests
   (234 total).
+- README Tools table now lists every tool (fixes #175). `make_audio`,
+  `make_video`, `spawn_agent` and `use_skill` were missing from the
+  table even though they are in `TOOL_SPECS`; all four rows are added,
+  and a new selftest fails if the table ever drifts from the tool
+  specs in code again. 1 new selftest (235 total).
 - Provider setup guides (fixes #77). New `docs/providers.md` covers
   every provider (Anthropic, OpenAI and OpenAI-compatible endpoints,
   Gemini, Moonshot, Groq, OpenRouter, Mistral, Ollama/local): where to

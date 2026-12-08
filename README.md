@@ -142,11 +142,17 @@ Authorization headers are redacted from the log.
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
+| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
 | `list_automations` | List automations with schedule, last run and next due |
 | `remove_automation` | Delete an automation by name |
+| `use_skill` | Load a project skill's full instructions by name — skills live in `.nexvora/skills/` and are listed in the system prompt with a one-line description each |
+| `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
+| `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
+
+The table is checked against the tool specs in code by the selftest (`TestReadmeToolsTable`), so a tool added in code without a row here fails the suite.
 
 `edit_file`, and `write_file` on an existing file, require that file to
 have been read in the session. The read is recorded with a SHA-256 of
@@ -222,7 +228,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 234 tests, no network or API key —
+python3 -m unittest tests.selftest   # 235 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

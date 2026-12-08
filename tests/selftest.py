@@ -1774,6 +1774,48 @@ class TestStreaming(unittest.TestCase):
                          [{"id": "t1", "name": "grep", "args": {"pattern": "x"}}])
         self.assertEqual(out["usage"], {"input": 11, "output": 7})
 
+    def test_anthropic_stream_truncated_tool_call_is_flushed(self):
+        # Issue #170: a stream cut off mid-tool-call (no content_block_stop,
+        # no message_stop) used to return an empty turn, silently dropping
+        # the call. The partial call is flushed instead, with args_error
+        # on the incomplete JSON so the loop requeries rather than
+        # proceeding as if the model said nothing.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 10}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "toolu_1",
+                               "name": "write_file"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '{"path": "index.html"'}},
+        ]
+        out = p._parse_stream(events, lambda t: None)
+        self.assertEqual(len(out["tool_calls"]), 1)
+        call = out["tool_calls"][0]
+        self.assertEqual(call["id"], "toolu_1")
+        self.assertEqual(call["name"], "write_file")
+        self.assertEqual(call["args"], {})
+        self.assertIn("args_error", call)
+        self.assertEqual(call["args_raw"], '{"path": "index.html"')
+
+    def test_anthropic_stream_truncated_complete_json_is_flushed(self):
+        # Cut off after the full arguments arrived but before
+        # content_block_stop: the call still executes, with no error.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "t9",
+                               "name": "read_file"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '{"path": "a.py"}'}},
+        ]
+        out = p._parse_stream(events, lambda t: None)
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "t9", "name": "read_file",
+                           "args": {"path": "a.py"}}])
+
     def test_openai_stream(self):
         p = la.OpenAIProvider("k", "m")
         events = [

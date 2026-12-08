@@ -400,6 +400,26 @@ class ToolTest(unittest.TestCase):
                         .startswith("error: plan mode is ON"))
         self.assertTrue((self.root / "a.txt").exists())
 
+    def test_grep_and_list_skip_file_symlink_escaping_root(self):
+        # Issue #92: a file symlink inside the project pointing outside it
+        # must not be read by grep or listed by list_files.
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / "secret.txt"
+            secret.write_text("TOPSECRET token\n")
+            try:
+                (self.root / "leak.txt").symlink_to(secret)
+            except OSError:
+                self.skipTest("symlinks not supported here")
+            (self.root / "ok.txt").write_text("hello world\n")
+            grep_out = la.run_tool(self.ctx, "grep", {"pattern": "TOPSECRET|hello"})
+            self.assertNotIn("TOPSECRET", grep_out)
+            self.assertIn("ok.txt:1: hello world", grep_out)
+            list_out = la.run_tool(self.ctx, "list_files", {"path": "."})
+            self.assertNotIn("leak.txt", list_out)
+            self.assertIn("ok.txt", list_out)
+            self.assertIn("escapes the project root",
+                          la.run_tool(self.ctx, "read_file", {"path": "leak.txt"}))
+
 
 class ProviderConvertTest(unittest.TestCase):
     MSGS = [

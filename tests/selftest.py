@@ -404,6 +404,145 @@ class ToolTest(unittest.TestCase):
         self.assertTrue((self.root / "a.txt").exists())
 
 
+class TestPermissionRules(unittest.TestCase):
+    """Fine-grained approval rules from .nexvora/permissions.json (#6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.prompts = []
+        self.answers = iter([])
+
+        def _input(prompt):
+            self.prompts.append(prompt)
+            return next(self.answers)
+
+        self.ctx = la.Context(self.root, auto_yes=False,
+                              input_fn=_input, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_rules(self, rules):
+        d = self.root / ".nexvora"
+        d.mkdir(exist_ok=True)
+        (d / "permissions.json").write_text(
+            json.dumps({"rules": rules}))
+
+    def test_deny_rule_blocks_shell_without_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "rm *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "rm -rf x"})
+        self.assertIn("denied by permission rule", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_deny_wins_over_allow(self):
+        self._write_rules([
+            {"tool": "run_shell", "action": "allow", "args": "git *"},
+            {"tool": "run_shell", "action": "deny", "args": "git push *"},
+        ])
+        out = la.run_tool(self.ctx, "run_shell",
+                          {"command": "git push origin main"})
+        self.assertIn("denied by permission rule", out)
+        self.assertEqual(self.prompts, [])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "git --version"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("git version", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_allow_rule_skips_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hello"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("hello", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_allow_glob_no_match_falls_back_to_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "ls"})
+        self.assertEqual(out, "user declined to run this command")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_ask_fallback_with_no_rules(self):
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertEqual(out, "user declined to run this command")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_deny_rule_blocks_write_file(self):
+        self._write_rules([{"tool": "write_file", "action": "deny",
+                            "args": "secrets/*"}])
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/x.txt", "content": "nope"})
+        self.assertIn("denied by permission rule", out)
+        self.assertFalse((self.root / "secrets" / "x.txt").exists())
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "ok.txt", "content": "fine"})
+        self.assertNotIn("denied", out)
+        self.assertTrue((self.root / "ok.txt").exists())
+
+    def test_wildcard_tool_rule(self):
+        self._write_rules([{"tool": "*", "action": "deny"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "a.txt", "content": "x"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_rule_without_args_matches_any_call(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_plan_mode_blocks_writes_despite_allow(self):
+        self._write_rules([{"tool": "write_file", "action": "allow"}])
+        self.ctx.plan_mode = True
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "a.txt", "content": "x"})
+        self.assertTrue(out.startswith("error: plan mode is ON"))
+        self.assertFalse((self.root / "a.txt").exists())
+
+    def test_malformed_permissions_file_is_ignored(self):
+        d = self.root / ".nexvora"
+        d.mkdir(exist_ok=True)
+        (d / "permissions.json").write_text("{not json")
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_edit_option_runs_edited_command(self):
+        self.answers = iter(["e", "echo edited"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("edited", out)
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_edit_option_empty_cancels(self):
+        self.answers = iter(["e", ""])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_edit_to_denied_command_is_blocked(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "rm *"}])
+        self.answers = iter(["e", "rm -rf /"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_rules_reload_when_file_changes(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("exit code 0", out)
+
+
 class ProviderConvertTest(unittest.TestCase):
     MSGS = [
         {"role": "user", "content": "hi"},

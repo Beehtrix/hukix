@@ -42,6 +42,7 @@ import base64
 import codecs
 import copy
 import difflib
+import fnmatch
 import hashlib
 import io
 import ipaddress
@@ -101,6 +102,7 @@ How you work:
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
+- Permission rules in .nexvora/permissions.json can auto-allow or deny tools by name with an optional argument glob (deny wins over allow; "ask" is the fallback). Plan mode still blocks writes regardless of rules.
 - Project skills (.nexvora/skills/) are listed in your instructions with one-line descriptions. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
 - Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `nexvora --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
 - All file tools are confined to the project root. Do not try to escape it.
@@ -276,7 +278,7 @@ TOOL_SPECS = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop.",
+        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop.",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run"},
             "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id immediately (default false)"},
@@ -521,6 +523,11 @@ class Context:
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
         self.hooks = dict(hooks or {})
+        # Permission rules (issue #6): cached by _permission_rules with
+        # the file's mtime, so edits to .nexvora/permissions.json take
+        # effect without restarting the session.
+        self._perm_rules = []
+        self._perm_rules_mtime = None
         self.checkpoints = []  # [(seq, path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
         self._file_checkpoint_seq = 0
         # Conversation checkpoints (fixes #10): one snapshot per user turn,
@@ -2043,15 +2050,136 @@ def _shell_allowlisted(command, allow_shell):
             and not _shell_has_chaining(command))
 
 
+# --------------------------------------------------------------------------
+# Fine-grained approval rules (issue #6)
+#
+# Rules live in <project root>/.nexvora/permissions.json:
+#   {"rules": [
+#     {"tool": "run_shell", "action": "deny", "args": "rm *"},
+#     {"tool": "run_shell", "action": "allow", "args": "git *"},
+#     {"tool": "write_file", "action": "deny", "args": "src/secrets/*"},
+#     {"tool": "*", "action": "ask"}
+#   ]}
+# Each rule names a tool ("*" matches every tool), an action
+# ("deny" / "allow" / "ask"), and an optional "args" glob matched
+# against the call's primary argument: run_shell matches the command,
+# move_file the source path, any tool with a "path" argument that
+# path, and every other tool the JSON of its arguments. When several
+# rules match one call, deny wins over allow, and "ask" is the
+# fallback when nothing matches (the tool's normal behaviour: the
+# shell prompt for run_shell, unchanged for everything else). Plan
+# mode still blocks writes regardless of rules.
+# --------------------------------------------------------------------------
+
+_PERMISSIONS_DIRNAME = ".nexvora"
+_PERMISSIONS_FILENAME = "permissions.json"
+
+
+def _permission_arg_string(name, args):
+    """Canonical string a rule's "args" glob is matched against."""
+    args = args or {}
+    if name == "run_shell":
+        return str(args.get("command", ""))
+    if name == "move_file":
+        return str(args.get("src", ""))
+    if "path" in args:
+        return str(args.get("path", ""))
+    return json.dumps(args, sort_keys=True, default=str)
+
+
+def _load_permission_rules(root):
+    """Parse .nexvora/permissions.json into [(tool, action, args_glob)].
+
+    A missing or malformed file, or malformed rules, yields no rules
+    rather than an error: permissions must never break a session.
+    """
+    path = Path(root) / _PERMISSIONS_DIRNAME / _PERMISSIONS_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    rules = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        tool = entry.get("tool")
+        action = entry.get("action")
+        if not isinstance(tool, str) or not tool:
+            continue
+        if action not in ("deny", "allow", "ask"):
+            continue
+        args_glob = entry.get("args")
+        if args_glob is not None and not isinstance(args_glob, str):
+            continue
+        rules.append((tool, action, args_glob))
+    return rules
+
+
+def _permission_rules(ctx):
+    """Rules for this context, reloaded when the file changes."""
+    path = Path(ctx.root) / _PERMISSIONS_DIRNAME / _PERMISSIONS_FILENAME
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = None
+    if getattr(ctx, "_perm_rules_mtime", None) != mtime \
+            or not hasattr(ctx, "_perm_rules"):
+        ctx._perm_rules = _load_permission_rules(ctx.root)
+        ctx._perm_rules_mtime = mtime
+    return ctx._perm_rules
+
+
+def check_permission(ctx, name, args):
+    """Decide a tool call under the permission rules: "deny", "allow" or "ask".
+
+    Deny wins over allow when both match; "ask" is the fallback when
+    nothing matches (or when only ask rules match).
+    """
+    arg_string = _permission_arg_string(name, args)
+    matched = []
+    for tool, action, args_glob in _permission_rules(ctx):
+        if tool != "*" and tool != name:
+            continue
+        if args_glob is not None \
+                and not fnmatch.fnmatchcase(arg_string, args_glob):
+            continue
+        matched.append(action)
+    if "deny" in matched:
+        return "deny"
+    if "allow" in matched:
+        return "allow"
+    return "ask"
+
+
 def tool_run_shell(ctx, command, run_in_background=False):
     allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
         ctx.print_fn("[shell] %s" % command)
         try:
-            answer = ctx.input_fn("Allow this command? [y/N] ").strip().lower()
+            answer = ctx.input_fn("Allow this command? [y/N/e] ").strip().lower()
         except EOFError:
             answer = ""
-        if answer not in ("y", "yes"):
+        if answer in ("e", "edit"):
+            # Edit the command at the prompt, then run the edited
+            # version (re-checked against the deny rules first).
+            try:
+                edited = ctx.input_fn(
+                    "Edited command (empty cancels): ").strip()
+            except EOFError:
+                edited = ""
+            if not edited:
+                return "user declined to run this command"
+            if check_permission(ctx, "run_shell",
+                                {"command": edited}) == "deny":
+                return ("denied by permission rule in "
+                        ".nexvora/permissions.json: run_shell is not "
+                        "allowed here")
+            command = edited
+            allowed = _shell_allowlisted(command, ctx.allow_shell)
+        elif answer not in ("y", "yes"):
             return "user declined to run this command"
     if allowed and not ctx.auto_yes:
         ctx.print_fn("[shell · allowlisted] %s" % command)
@@ -2804,6 +2932,9 @@ def _run_hook(ctx, hook_name):
 
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
+    if check_permission(ctx, name, args) == "deny":
+        return ("error: denied by permission rule in "
+                ".nexvora/permissions.json: %s is not allowed here" % name)
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -2825,14 +2956,22 @@ def run_tool(ctx, name, args):
         return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
                 "writes, edits, shell commands and scaffolding unlock when the user "
                 "approves the plan (they toggle plan mode off)." % name)
+    # An "allow" rule skips the tool's own prompt (run_shell asks first):
+    # auto_yes is restored afterwards so one rule never leaks into the
+    # next call.
+    saved_auto_yes = ctx.auto_yes
+    if check_permission(ctx, name, args) == "allow":
+        ctx.auto_yes = True
     try:
         result = fn(ctx, **(args or {}))
     except ToolError as e:
-        return "error: %s" % e
+        result = "error: %s" % e
     except TypeError as e:
-        return "error: bad arguments for %s: %s" % (name, e)
+        result = "error: bad arguments for %s: %s" % (name, e)
     except Exception as e:  # a tool must never crash the loop
-        return "error: %s: %s" % (type(e).__name__, e)
+        result = "error: %s: %s" % (type(e).__name__, e)
+    finally:
+        ctx.auto_yes = saved_auto_yes
     if name in ("write_file", "edit_file") and not result.startswith("error"):
         result += _run_hook(ctx, "after_write")
     if name in UNTRUSTED_TOOLS and not result.startswith("error"):

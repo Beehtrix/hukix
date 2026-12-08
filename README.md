@@ -54,6 +54,16 @@ ollama pull qwen2.5-coder
 nexvora --provider ollama
 ```
 
+Anthropic and OpenAI are only two of the eight providers — Gemini,
+Moonshot (Kimi), Groq, OpenRouter and Mistral are built in too, plus
+any OpenAI-compatible endpoint via `OPENAI_BASE_URL`. The full
+per-provider setup guides — where to get a key, which env vars each
+provider reads, default models, tool-calling/vision support, known
+limitations, and auth / rate-limit / model-not-found troubleshooting —
+are in [docs/providers.md](docs/providers.md). Inside a session,
+`/doctor` shows the provider and model in use and links back to that
+guide.
+
 ## Use it
 
 ```bash
@@ -73,7 +83,8 @@ Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
 Inside a session: `/help` lists every command with a one-line
-description — `/plan`, `/scan`, `/undo` (checkpoint rollback),
+description — `/doctor` (provider/model diagnostics), `/plan`,
+`/scan`, `/undo` (checkpoint rollback),
 `/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
 the current model and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
@@ -203,7 +214,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 210 tests, no network or API key —
+python3 -m unittest tests.selftest   # 227 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

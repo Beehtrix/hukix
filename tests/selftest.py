@@ -302,6 +302,22 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "grep", {"pattern": "needle"})
         self.assertIn("m.py:2", out)
 
+    def test_grep_rejects_nested_quantifier(self):
+        # Issue #169 repro: (a+)+$ against 40 a's + b never returns in
+        # plain re; the guard must refuse it before any matching happens.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "m.py", "content": "a" * 40 + "b\n"})
+        out = la.run_tool(self.ctx, "grep", {"pattern": "(a+)+$"})
+        self.assertIn("nested quantifier", out)
+
+    def test_grep_grouped_alternation_still_works(self):
+        # A quantified group with no quantifier inside is fine.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "m.py", "content": "ab\ncd\n"})
+        out = la.run_tool(self.ctx, "grep", {"pattern": "(ab|cd)+"})
+        self.assertIn("m.py:1", out)
+
+
     def test_list_files_skips_noise(self):
         la.run_tool(self.ctx, "write_file", {"path": "keep.py", "content": ""})
         (self.root / "node_modules").mkdir()

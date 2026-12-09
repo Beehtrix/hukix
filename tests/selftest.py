@@ -4690,5 +4690,244 @@ class TestStaleWriteProtection(unittest.TestCase):
         self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
 
 
+class TestShellHardening(unittest.TestCase):
+    """run_shell hardening (issue #14): secret env scrubbing with an
+    allowlist override, and the --no-network run mode."""
+
+    SECRET_ENV = {"NEXVORA_TEST_API_KEY": "key-value",
+                  "NEXVORA_TEST_TOKEN": "token-value",
+                  "PLAIN_TEST_VAR": "plain-value"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def _env_command(self):
+        code = ("import os; print(repr([os.environ.get(k) for k in "
+                "('NEXVORA_TEST_API_KEY', 'NEXVORA_TEST_TOKEN', "
+                "'PLAIN_TEST_VAR')]))")
+        return "%s -c %s" % (sys.executable, json.dumps(code))
+
+    def test_secret_env_name_detection(self):
+        for name in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN",
+                     "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD",
+                     "SSH_AUTH_SOCK", "DATABASE_URL", "MY_PRIVATE_THING",
+                     "lowercase_api_key"):
+            self.assertTrue(la._is_secret_env_name(name), name)
+        for name in ("PATH", "HOME", "MONKEY", "AUTHOR",
+                     "KEYBOARD_LAYOUT", "OPENAI_BASE_URL", "EDITOR"):
+            self.assertFalse(la._is_secret_env_name(name), name)
+
+    def test_scrubbed_env_allowlist_override(self):
+        env = dict(self.SECRET_ENV)
+        scrubbed = la.scrubbed_env(environ=env)
+        self.assertEqual(scrubbed, {"PLAIN_TEST_VAR": "plain-value"})
+        allowed = la.scrubbed_env(["nexvora_test_api_key"], environ=env)
+        self.assertEqual(allowed["NEXVORA_TEST_API_KEY"], "key-value")
+        self.assertNotIn("NEXVORA_TEST_TOKEN", allowed)
+        self.assertEqual(env, self.SECRET_ENV)  # source untouched
+
+    def test_foreground_shell_env_is_scrubbed(self):
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(self.ctx, "run_shell",
+                              {"command": self._env_command()})
+        self.assertIn("[None, None, 'plain-value']", out)
+        self.assertNotIn("key-value", out)
+        self.assertNotIn("token-value", out)
+
+    def test_foreground_shell_allowlisted_secret_passes(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"])
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(ctx, "run_shell",
+                              {"command": self._env_command()})
+        self.assertIn("['key-value', None, 'plain-value']", out)
+
+    def test_background_shell_env_is_scrubbed(self):
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(self.ctx, "run_shell",
+                              {"command": self._env_command(),
+                               "run_in_background": True})
+            self.assertIn("started background task bg-1", out)
+            deadline = time.time() + 5.0
+            done = ""
+            while time.time() < deadline:
+                done = la.run_tool(self.ctx, "task_output",
+                                   {"task_id": "bg-1"})
+                if "finished" in done:
+                    break
+                time.sleep(0.05)
+        self.assertIn("[None, None, 'plain-value']", done)
+        self.assertNotIn("key-value", done)
+
+    def test_hook_env_is_scrubbed(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         hooks={"PreToolUse": self._env_command()})
+        with patch.dict(os.environ, self.SECRET_ENV):
+            result = la.run_lifecycle_hook(ctx, "PreToolUse", {})
+        self.assertIn("[None, None, 'plain-value']", result["output"])
+        self.assertNotIn("key-value", result["output"])
+
+    def test_subagent_inherits_hardening(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"],
+                         no_network=True)
+        ctx.provider = object()
+        seen = {}
+
+        def fake_turn(provider, child, messages, task, **kwargs):
+            seen["allowlist"] = list(child.shell_env_allowlist)
+            seen["no_network"] = child.no_network
+            return "child done"
+
+        with patch.object(la, "agent_turn", fake_turn):
+            out = la._run_child_agent(ctx, "task", 5)
+        self.assertEqual(out, "child done")
+        self.assertEqual(seen["allowlist"], ["NEXVORA_TEST_API_KEY"])
+        self.assertTrue(seen["no_network"])
+
+    def test_no_network_blocks_or_refuses_honestly(self):
+        # Where the platform can block (Linux unshare / macOS
+        # sandbox-exec), the command runs and its connect fails.
+        # Where it cannot, the command must be refused, not run online.
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        code = ("import socket; s = socket.socket(); s.settimeout(3); "
+                "print('connect_ex=%d' % s.connect_ex(('1.1.1.1', 53)))")
+        cmd = "echo shell-ran; %s -c %s" % (sys.executable,
+                                            json.dumps(code))
+        out = la.run_tool(ctx, "run_shell", {"command": cmd})
+        if la._no_network_prefix():
+            self.assertIn("shell-ran", out)
+            self.assertIn("connect_ex=", out)
+            self.assertNotIn("connect_ex=0", out)
+        else:
+            self.assertIn("refusing to run", out)
+            self.assertIn("NOT", out)
+            self.assertNotIn("shell-ran", out)
+
+    def test_no_network_refusal_runs_nothing(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        marker = self.root / "marker.txt"
+        cmd = "%s -c %s" % (sys.executable, json.dumps(
+            "open(%r, 'w').write('ran')" % str(marker)))
+        with patch.object(la, "_no_network_prefix", return_value=None):
+            out = la.run_tool(ctx, "run_shell", {"command": cmd})
+            bg = la.run_tool(ctx, "run_shell",
+                             {"command": cmd, "run_in_background": True})
+        self.assertIn("refusing to run", out)
+        self.assertIn("--no-network", out)
+        self.assertIn("refusing to run", bg)
+        self.assertFalse(marker.exists())
+
+    def test_no_network_refuses_web_tools(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        for name, args in (("read_url", {"url": "https://example.com"}),
+                           ("web_search", {"query": "nexvora"}),
+                           ("site_info", {"url": "https://example.com"}),
+                           ("make_audio", {"text": "hi", "out": "a.mp3"})):
+            out = la.run_tool(ctx, name, args)
+            self.assertIn("--no-network", out, name)
+            self.assertIn("disabled", out, name)
+
+    def test_no_network_skips_remote_mcp(self):
+        messages = []
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"remote": {"url": "https://example.com/mcp"}}},
+            print_fn=messages.append, no_network=True)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("--no-network" in m for m in messages),
+                        messages)
+
+    def test_mcp_stdio_env_is_scrubbed_but_explicit_env_applies(self):
+        outfile = self.root / "mcp-env.json"
+        code = ("import json, os; json.dump("
+                "{k: os.environ.get(k) for k in "
+                "('NEXVORA_TEST_API_KEY', 'PLAIN_TEST_VAR', "
+                "'EXPLICIT_TOKEN')}, open(%r, 'w'))" % str(outfile))
+        with patch.dict(os.environ, self.SECRET_ENV):
+            server = la.McpServer(
+                "envprobe", [sys.executable, "-c", code],
+                env={"EXPLICIT_TOKEN": "explicit-value"})
+            try:
+                server.proc.wait(timeout=10)
+            finally:
+                server.close()
+        data = json.loads(outfile.read_text(encoding="utf-8"))
+        self.assertIsNone(data["NEXVORA_TEST_API_KEY"])
+        self.assertEqual(data["PLAIN_TEST_VAR"], "plain-value")
+        self.assertEqual(data["EXPLICIT_TOKEN"], "explicit-value")
+
+    def test_config_validation_and_loading(self):
+        _w, errors = la.validate_config_data(
+            {"shell_env_allowlist": ["MY_API_KEY"], "no_network": True})
+        self.assertEqual(errors, [])
+        for bad in ({"shell_env_allowlist": "MY_API_KEY"},
+                    {"shell_env_allowlist": ["BAD-NAME"]},
+                    {"shell_env_allowlist": [42]},
+                    {"no_network": "yes"}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"shell_env_allowlist": ["MY_API_KEY"],
+             "no_network": True}), encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertEqual(cfg["shell_env_allowlist"], ["MY_API_KEY"])
+        self.assertTrue(cfg["no_network"])
+
+    def _run_main_capturing_ctx(self, argv):
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue(), seen.get("ctx")
+
+    def test_cli_flags_thread_into_context(self):
+        rc, out, _err, ctx = self._run_main_capturing_ctx(
+            ["--no-network", "--allow-shell-env", "MY_API_KEY",
+             "--allow-shell-env", "OTHER_TOKEN", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.no_network)
+        self.assertEqual(ctx.shell_env_allowlist,
+                         ["MY_API_KEY", "OTHER_TOKEN"])
+        self.assertIn("NO-NETWORK", out)
+
+    def test_config_threads_into_context(self):
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"shell_env_allowlist": ["CFG_KEY"],
+             "no_network": True}), encoding="utf-8")
+        rc, _out, _err, ctx = self._run_main_capturing_ctx(
+            ["--allow-shell-env", "CLI_KEY", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.no_network)
+        self.assertEqual(ctx.shell_env_allowlist, ["CFG_KEY", "CLI_KEY"])
+
+    def test_cli_rejects_bad_env_name(self):
+        rc, _out, err, _ctx = self._run_main_capturing_ctx(
+            ["--allow-shell-env", "BAD-NAME", "do it"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--allow-shell-env", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

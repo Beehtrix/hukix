@@ -1050,7 +1050,10 @@ class TestReplCommands(unittest.TestCase):
 
     def test_doctor_reports_provider_and_links_guide(self):
         secret = "gsk-doctor-secret-value"
-        with patch.dict(os.environ, {"GROQ_API_KEY": secret}):
+        with patch.dict(os.environ, {"GROQ_API_KEY": secret}), \
+                patch.object(la, "_http_get_json",
+                             return_value=({"data": [{"id": "openai/gpt-oss-120b"}]},
+                                             None)):
             self.session.provider = la.make_provider("groq")
             result, out = self._run("/doctor")
         self.assertTrue(result)
@@ -1061,6 +1064,9 @@ class TestReplCommands(unittest.TestCase):
         self.assertIn("GROQ_API_KEY set", out)
         self.assertNotIn(secret, out)
         self.assertIn("docs/providers.md", out)
+        # The checkup runs: the mocked endpoint answers, so it passes.
+        self.assertIn("[PASS] Endpoint", out)
+        self.assertIn("[PASS] Provider credential", out)
 
     def test_unknown_slash_is_not_a_command(self):
         result, _ = self._run("/bogus")
@@ -1092,6 +1098,209 @@ class TestReplCommands(unittest.TestCase):
         self.assertTrue(self.ctx.plan_mode)
         self._run("/plan")
         self.assertFalse(self.ctx.plan_mode)
+
+
+class TestDoctor(unittest.TestCase):
+    """The /doctor checkup (issue #47): config, credential, endpoint,
+    MCP servers and scanner — each failing check names its fix, and
+    `nexvora doctor` exits non-zero when any check fails."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-doctor-")
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self._env_patch = patch.dict(os.environ, {})
+        self._env_patch.start()
+        for envs in la.PROVIDER_KEY_ENVS.values():
+            for name in envs:
+                os.environ.pop(name, None)
+        os.environ.pop("NEXVORA_PROVIDER", None)
+        os.environ.pop("LOOPHALT_AGENT_PROVIDER", None)
+
+    def tearDown(self):
+        self._env_patch.stop()
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_config(self, data):
+        (self.root / ".nexvora.json").write_text(
+            json.dumps(data), encoding="utf-8")
+
+    def _write_raw_config(self, text):
+        (self.root / ".nexvora.json").write_text(text, encoding="utf-8")
+
+    def _check(self, name, provider=None, **kw):
+        checks = la.run_doctor_checks(self.ctx, provider=provider, **kw)
+        found = [c for c in checks if c["name"] == name]
+        self.assertEqual(len(found), 1, checks)
+        return found[0]
+
+    def _models_ok(self):
+        return patch.object(
+            la, "_http_get_json",
+            return_value=({"data": [{"id": "claude-sonnet-4-5"}]}, None))
+
+    def test_malformed_config_fails_with_fix(self):
+        self._write_raw_config('{"provider": "anthropic",}')
+        check = self._check("Config", check_endpoint=False)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("config validate", check["fix"])
+        self.assertTrue(la.doctor_failed(
+            la.run_doctor_checks(self.ctx, check_endpoint=False)))
+        self.assertEqual(la.run_doctor_command(self.tmp), 1)
+
+    def test_invalid_config_value_fails(self):
+        self._write_config({"provider": "not-a-provider"})
+        check = self._check("Config", check_endpoint=False)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("provider", check["detail"])
+
+    def test_missing_credential_fails_with_fix(self):
+        self._write_config({"provider": "anthropic"})
+        check = self._check("Config", check_endpoint=False)
+        self.assertEqual(check["status"], "pass")
+        check = self._check("Provider credential", check_endpoint=False)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("ANTHROPIC_API_KEY", check["detail"])
+        self.assertIn("ANTHROPIC_API_KEY", check["fix"])
+        self.assertEqual(la.run_doctor_command(self.tmp), 1)
+
+    def test_no_provider_configured_fails_and_skips_endpoint(self):
+        check = self._check("Provider credential", check_endpoint=False)
+        self.assertEqual(check["status"], "fail")
+        check = self._check("Endpoint")
+        self.assertEqual(check["status"], "skip")
+
+    def test_unknown_provider_warns(self):
+        self._write_config({"provider": "not-a-provider"})
+        check = self._check("Provider credential", check_endpoint=False)
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("unknown provider", check["detail"])
+
+    def test_valid_setup_passes_with_mocked_endpoint(self):
+        self._write_config({"provider": "anthropic"})
+        secret = "sk-ant-doctor-secret-value"
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": secret}), \
+                self._models_ok():
+            provider = la.make_provider("anthropic")
+            checks = la.run_doctor_checks(self.ctx, provider=provider)
+            text = "\n".join(la.format_doctor_checks(checks))
+        self.assertNotIn(secret, text)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["Config"]["status"], "pass")
+        self.assertEqual(by_name["Provider credential"]["status"], "pass")
+        self.assertIn("ANTHROPIC_API_KEY set",
+                      by_name["Provider credential"]["detail"])
+        self.assertEqual(by_name["Endpoint"]["status"], "pass")
+        self.assertIn("1 model(s)", by_name["Endpoint"]["detail"])
+        self.assertEqual(by_name["MCP servers"]["status"], "pass")
+        self.assertFalse(la.doctor_failed(checks))
+        self.assertIn("Doctor: 4 passed, 0 failed, 1 warning(s), 0 skipped",
+                      text)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": secret}), \
+                self._models_ok():
+            self.assertEqual(la.run_doctor_command(self.tmp), 0)
+
+    def test_endpoint_401_fails_with_auth_fix(self):
+        self._write_config({"provider": "anthropic"})
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-bad"}), \
+                patch.object(la, "_http_get_json",
+                             return_value=(None, "HTTP 401: bad key")):
+            provider = la.make_provider("anthropic")
+            check = self._check("Endpoint", provider=provider)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("401", check["detail"])
+        self.assertIn("credential was rejected", check["fix"])
+
+    def test_endpoint_unreachable_fails(self):
+        self._write_config({"provider": "ollama"})
+        with patch.object(la, "_http_get_json",
+                          return_value=(None, "unreachable: refused")):
+            provider = la.make_provider("ollama")
+            check = self._check("Endpoint", provider=provider)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("server is running", check["fix"])
+
+    def test_local_provider_needs_no_key(self):
+        self._write_config({"provider": "ollama"})
+        with self._models_ok():
+            provider = la.make_provider("ollama")
+            checks = la.run_doctor_checks(self.ctx, provider=provider)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["Provider credential"]["status"], "pass")
+        self.assertIn("no key needed",
+                      by_name["Provider credential"]["detail"])
+        self.assertEqual(by_name["Endpoint"]["status"], "pass")
+
+    def test_mcp_server_failure_fails(self):
+        self._write_config({"mcp_servers": {
+            "broken": {"command": ["definitely-not-a-real-binary-xyz"]}}})
+        check = self._check("MCP servers", check_endpoint=False)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("broken", check["detail"])
+        self.assertIn("failed to start", check["detail"])
+        self.assertIn(".nexvora.json", check["fix"])
+
+    def test_mcp_server_success_passes(self):
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_mcp_server.py")
+        self._write_config({"mcp_servers": {
+            "fake": {"command": [sys.executable, fake]}}})
+        check = self._check("MCP servers", check_endpoint=False)
+        self.assertEqual(check["status"], "pass")
+        self.assertIn("fake", check["detail"])
+
+    def test_mcp_servers_report_live_state_in_repl(self):
+        # main() connected the servers at startup: /doctor reports on
+        # those instead of spawning a second set.
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_mcp_server.py")
+        self._write_config({"mcp_servers": {
+            "fake": {"command": [sys.executable, fake]}}})
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"fake": {"command": [sys.executable, fake]}}},
+            print_fn=lambda *a: None)
+        try:
+            self.ctx.mcp_servers = servers
+            check = self._check("MCP servers", check_endpoint=False,
+                                mcp_servers=servers)
+            self.assertEqual(check["status"], "pass")
+            check = self._check("MCP servers", check_endpoint=False,
+                                mcp_servers=[])
+            self.assertEqual(check["status"], "fail")
+            self.assertIn("not connected", check["detail"])
+        finally:
+            la.shutdown_mcp_servers(servers)
+
+    def test_missing_scanner_warns_but_does_not_fail(self):
+        self._write_config({"provider": "ollama"})
+        with self._models_ok():
+            provider = la.make_provider("ollama")
+            checks = la.run_doctor_checks(self.ctx, provider=provider)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["Scanner"]["status"], "warn")
+        self.assertIn("pip install loophalt", by_name["Scanner"]["fix"])
+        # A warning alone does not fail the checkup.
+        self.assertFalse(la.doctor_failed(checks))
+
+    def test_doctor_subcommand_exit_codes(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-x"}), \
+                self._models_ok():
+            self._write_config({"provider": "anthropic"})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["doctor", "--cwd", self.tmp])
+            self.assertEqual(rc, 0)
+            self.assertIn("Doctor: 4 passed", out.getvalue())
+        self._write_raw_config("{not json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["doctor", "--cwd", self.tmp])
+        self.assertEqual(rc, 1)
+        self.assertIn("[FAIL] Config", out.getvalue())
+
 
 class TestV03Features(unittest.TestCase):
     def setUp(self):
@@ -6646,7 +6855,7 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
-            ["completions", "config", "sessions"])
+            ["completions", "config", "doctor", "sessions"])
         self.assertEqual(
             self._bash_complete(["nexvora", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/doctor` is now a real checkup, and `nexvora doctor` runs it without starting a session (fixes #47). It reports config validity, provider credential presence (variable name only — a key value never reaches the terminal), endpoint reachability with a minimal request (`GET /models`, with an auth-specific fix on 401/403), MCP server startup, and scanner availability; each failing check prints the likely cause and the concrete fix, and `nexvora doctor` exits 1 when any check fails so it can gate scripts (warnings, e.g. a missing optional scanner, do not fail it). 14 new selftests, covering the malformed-config and missing-credential cases (465 total).
+
 - Session picker in the REPL (fixes #38). Bare `/sessions` lists saved sessions with name, last-updated time, message count and model used (newest first; corrupt files skipped); `/sessions search <query>` still searches message text. `/resume <name>` now asks for confirmation before replacing a live conversation whose changes are not in that session's saved copy, and resuming restores the session's checkpoint stacks wholesale so `/undo` cannot reach into the previous session's files. 8 new selftests (451 total).
 
 - Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.nexvora/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.

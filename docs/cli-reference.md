@@ -15,6 +15,7 @@ nexvora --review 123 --post                   # review PR #123 and post the revi
 nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
+nexvora doctor                                  # run the setup checkup without starting a session (see below)
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
 nexvora completions bash                      # print a bash completion script (zsh and fish also available)
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
@@ -67,6 +68,7 @@ interactive session.
 | Subcommand | Flags | Effect |
 |------------|-------|--------|
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `nexvora doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
@@ -79,7 +81,7 @@ session itself.
 | Command | Effect |
 |---------|--------|
 | `/help` | List all REPL commands with one-line descriptions. |
-| `/doctor` | Show provider, model and setup diagnostics. |
+| `/doctor` | Run the setup checkup (same checks as `nexvora doctor` below). |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
@@ -190,6 +192,37 @@ command that reopens it. Exit 0 whether or not anything matched.
 lists every saved session with its last-updated time, message count
 and model instead of searching.
 
+## Doctor
+
+`nexvora doctor` (or `/doctor` inside a session) turns setup problems
+into a checklist with fixes, without starting a session:
+
+- **Config** — `.nexvora.json` parses and its values validate
+  (malformed JSON or an invalid value fails with the same errors as
+  `nexvora config validate`).
+- **Provider credential** — the configured (or auto-detected)
+  provider's API key is present. Only the variable name is printed,
+  never the key value; local presets (`ollama`, `lmstudio`, `llamacpp`,
+  `vllm`) need no key and pass.
+- **Endpoint** — a minimal request to the provider (`GET /models` for
+  OpenAI-compatible endpoints and local runtimes, the models list for
+  Anthropic and Gemini) proves the endpoint is reachable and the
+  credential is accepted. A 401/403 names the key as the likely cause;
+  any other failure names the network or the endpoint URL. Skipped when
+  there is no provider to check.
+- **MCP servers** — every configured server starts (a server that fails
+  to start fails the check with its startup error). In a session the
+  check reports on the servers connected at startup instead of starting
+  a second set.
+- **Scanner** — the Loophalt scanner is found (`--scanner`,
+  `LOOPHALT_SCANNER`, a bundled `loophalt.py`, or `loophalt` on
+  `PATH`). Missing is a warning, not a failure: scans just report it
+  missing.
+
+Each failing check prints a `fix:` line with the concrete next step.
+Exit 0 when every check passes (warnings allowed); exit 1 when any
+check fails, so `nexvora doctor` can gate scripts.
+
 ## Shell hardening: environment scrubbing and `--no-network`
 
 Child processes do not inherit the agent's full environment.
@@ -246,7 +279,9 @@ to tell success from failure without parsing output.
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
-apply to one-shot runs (a prompt given on the command line).
+apply to one-shot runs (a prompt given on the command line). `nexvora
+doctor` exits 1 when any of its checks fails (warnings allowed), so it
+can gate scripts.
 
 ## JSON output mode
 

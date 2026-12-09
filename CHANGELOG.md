@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- MCP OAuth authentication for remote servers (fixes #64). A remote
+  `mcp_servers` entry can declare an `oauth` block (`client_id`,
+  `authorization_url`, `token_url`, optional `scope`,
+  `client_secret_env`, `redirect_port`) instead of a static
+  `Authorization` header. `nexvora mcp login <name>` runs the
+  authorisation-code flow with PKCE and state in the browser
+  (loopback redirect; `--no-browser` prints the URL) and stores the
+  token in the credential store at `~/.nexvora/credentials.json`
+  (mode 0600, overridable with `NEXVORA_CREDENTIALS_FILE`, never in
+  project config). Requests carry the token as a Bearer header on
+  both HTTP transports; a 401 triggers exactly one refresh attempt
+  and retry, then a clear "run `nexvora mcp login <name>` again"
+  error. `nexvora mcp logout <name>` removes the stored token.
+  Config validation covers the new block, and shell completions
+  know the `mcp` subcommand. 8 new selftests mock the token
+  endpoint and verify header injection and refresh behaviour
+  (499 total).
+
 - Sub-agent definition files (fixes #58). Agent definitions load from `.hukix/agents/*.md` in the project and `~/.hukix/agents/*.md` for the user (legacy `.nexvora/agents/` still works), with frontmatter for name, description and tool restrictions (`tools` / `allowed_tools`, `disallowed_tools`). The main agent sees the catalogue in its system prompt and spawns a named agent with `spawn_agent` (`agent` argument); the REPL can force one turn with `@name`, and `/agents` lists the loaded definitions. A definition's tool restrictions are enforced in the dispatcher (`run_tool` refuses disallowed calls), not just requested in prose. A read-only `reviewer` example ships in `.hukix/agents/`, and `docs/agents.md` documents the format, precedence and limits. 14 new selftests (479 total).
 - `--max-budget-usd` hard spending cap for unattended runs (fixes #41). A `--max-budget-usd` flag (and matching `max_budget_usd` config key) stops the run cleanly when estimated session spend reaches the cap, using per-model USD estimates priced from the session's token usage (published list prices for the provider defaults; local runtimes cost $0; unlisted models use the highest listed rates so the cap errs on the safe side). Hitting the cap is a distinct `budget_cap` stop reason, reported in text and `--json` output with exit code 3, and partial work is preserved like other stops; the per-turn display warns at 80% of the cap, sub-agents share the remaining budget, and the estimated spend is saved with the session so a resumed run keeps counting against the same cap. 9 new selftests (488 total).
 

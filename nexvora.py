@@ -82,6 +82,12 @@ EXIT_OK = 0
 EXIT_PROVIDER_ERROR = 1   # provider call failed (network, API error, stream cut)
 EXIT_STEP_CAP = 3         # turn stopped after --max-steps without finishing
 EXIT_INTERRUPTED = 130    # user pressed Ctrl-C (matches the shell convention)
+EXIT_DOCTOR_FAILED = 1    # `nexvora doctor` found a failing check (same code as
+                          # a provider error: a generic non-zero for scripts)
+
+# Seconds the doctor waits for one provider endpoint probe; a black-holed
+# endpoint must fail fast instead of hanging the checkup.
+DOCTOR_ENDPOINT_TIMEOUT = 5.0
 
 # One-shot turn outcomes, reported by agent_turn on ctx.last_turn_outcome
 # and by --json as the "outcome" field.
@@ -4570,14 +4576,17 @@ class McpHttpServer:
 
 
 def connect_mcp_servers(config, print_fn=print, no_network=False,
-                        shell_env_allowlist=None):
+                        shell_env_allowlist=None, results=None):
     """Spawn every configured MCP server and register its tools.
 
     Returns the list of live McpServer/McpHttpServer objects. A server
     that fails to start is reported and skipped — it never blocks the
     session. Each server takes an optional "timeout" (seconds per call,
     default 60); remote servers take "url" (+ "transport" and
-    "headers") instead of "command".
+    "headers") instead of "command". When `results` is a list, one
+    {"name", "ok", "detail"} dict per configured server is appended,
+    so a caller (the doctor) can report per-server startup without
+    parsing the printed lines.
     """
     servers = []
     for name, cfg in (config.get("mcp_servers") or {}).items():
@@ -4587,6 +4596,11 @@ def connect_mcp_servers(config, print_fn=print, no_network=False,
             if cfg.get("url") and no_network:
                 print_fn("MCP '%s': remote server skipped — "
                          "--no-network is on" % name)
+                if results is not None:
+                    results.append({"name": name, "ok": False,
+                                    "detail": "remote server skipped — "
+                                              "--no-network is on",
+                                    "skipped": True})
                 continue
             if cfg.get("url"):
                 server = McpHttpServer(
@@ -4603,10 +4617,16 @@ def connect_mcp_servers(config, print_fn=print, no_network=False,
             else:
                 print_fn("MCP '%s': no command or url configured — skipped"
                          % name)
+                if results is not None:
+                    results.append({"name": name, "ok": False,
+                                    "detail": "no command or url configured"})
                 continue
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
+            if results is not None:
+                results.append({"name": name, "ok": False,
+                                "detail": "failed to start: %s" % e})
             if server is not None:
                 server.close()  # never leave a spawned child behind
             continue
@@ -4622,6 +4642,9 @@ def connect_mcp_servers(config, print_fn=print, no_network=False,
             MCP_DISPATCH[full] = (server, tool["name"])
         servers.append(server)
         print_fn("MCP '%s': connected, %d tool(s)" % (name, len(tools)))
+        if results is not None:
+            results.append({"name": name, "ok": True,
+                            "detail": "%d tool(s)" % len(tools)})
     return servers
 
 
@@ -5069,6 +5092,32 @@ def _http_sse(url, payload, headers, timeout=300):
                 yield json.loads(data)
             except json.JSONDecodeError:
                 continue
+
+
+def _http_get_json(url, headers, timeout=5.0):
+    """One GET returning parsed JSON — no retries, short timeout.
+
+    The doctor's endpoint check: a minimal request proving the provider
+    is reachable and the credential is accepted. Returns (data, error):
+    on success the parsed body and None; on any failure None and a
+    one-line error string (never echoing headers — they carry the key).
+    """
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _PROVIDER_UA, **headers}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8")), None
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:200]
+        return None, "HTTP %d%s" % (e.code, (": " + body) if body else "")
+    except urllib.error.URLError as e:
+        return None, "unreachable: %s" % e.reason
+    except OSError as e:
+        # A timeout (or reset) mid-read surfaces as a bare OSError,
+        # not a URLError — still just an unreachable endpoint.
+        return None, "unreachable: %s" % e
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+        return None, "invalid reply: %s" % e
 
 
 def _spec_schema(t):
@@ -7175,6 +7224,266 @@ def load_config(root):
 
 
 # --------------------------------------------------------------------------
+# Doctor (issue #47): /doctor and `nexvora doctor`
+#
+# A checkup that turns setup problems into a checklist with fixes:
+# config validity, provider credential presence (never printing a
+# secret), endpoint reachability with a minimal request, MCP server
+# startup, and scanner availability. A check never raises — a problem
+# is a "fail" entry with the likely cause and the concrete fix.
+# --------------------------------------------------------------------------
+
+
+def _detect_doctor_provider_name(config):
+    """Provider name from config or the API keys present — the same
+    detection make_provider uses, without requiring a key (a missing
+    key is a failed check here, not an exception)."""
+    name = (config or {}).get("provider")
+    if name:
+        return str(name).strip().lower()
+    name = (os.environ.get("NEXVORA_PROVIDER")
+            or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").strip().lower()
+    if name:
+        return name
+    for env, provider in (("ANTHROPIC_API_KEY", "anthropic"),
+                          ("OPENAI_API_KEY", "openai"),
+                          ("GEMINI_API_KEY", "gemini"),
+                          ("GOOGLE_API_KEY", "gemini")):
+        if os.environ.get(env):
+            return provider
+    return None
+
+
+def _doctor_endpoint_check(provider):
+    """Minimal request proving the provider endpoint is reachable and
+    the credential is accepted. Returns (status, detail, fix)."""
+    name = getattr(provider, "name", None)
+    key = getattr(provider, "api_key", None)
+    base_url = getattr(provider, "base_url", None)
+    if name == "anthropic":
+        url = "https://api.anthropic.com/v1/models"
+        headers = {"x-api-key": key or "",
+                   "anthropic-version": "2023-06-01"}
+    elif name == "gemini":
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        headers = {"x-goog-api-key": key or ""}
+    elif base_url:
+        url = base_url.rstrip("/") + "/models"
+        headers = {"Authorization": "Bearer " + key} if key else {}
+    else:
+        return ("skip", "no endpoint check for provider %r" % (name,), None)
+    data, error = _http_get_json(url, headers,
+                                timeout=DOCTOR_ENDPOINT_TIMEOUT)
+    if error is not None:
+        if "401" in error or "403" in error:
+            fix = ("the credential was rejected — check the key is right "
+                   "and still valid (docs/providers.md has the "
+                   "per-provider setup)")
+        elif "404" in error:
+            fix = ("the endpoint answered but the models list is missing "
+                   "— check the base URL (OPENAI_BASE_URL or the preset's "
+                   "base-URL variable)")
+        else:
+            fix = ("check the network and the endpoint URL — for a local "
+                   "runtime, make sure the server is running "
+                   "(docs/providers.md lists each preset's default port)")
+        return ("fail", "endpoint %s: %s" % (url, error), fix)
+    models = _parse_model_list(data) if isinstance(data, dict) else []
+    if models:
+        return ("pass", "endpoint reachable — %d model(s) listed"
+                % len(models), None)
+    return ("pass", "endpoint reachable", None)
+
+
+def run_doctor_checks(ctx, provider=None, check_endpoint=True,
+                      mcp_servers=None):
+    """Run every setup check; returns a list of check dicts.
+
+    Each dict is {"name", "status", "detail", "fix"} with status one of
+    "pass" / "fail" / "warn" / "skip". `mcp_servers`, when given, is the
+    list of already-connected servers (the REPL path — main() connected
+    them at startup); when None and servers are configured, they are
+    connected here and shut down again (the `nexvora doctor` path).
+    """
+    checks = []
+    path, config, warnings, errors = _read_config_file(ctx.root)
+    if errors:
+        checks.append({"name": "Config", "status": "fail",
+                       "detail": "; ".join(errors),
+                       "fix": "fix .nexvora.json — `nexvora config validate` "
+                              "shows the same errors"})
+    elif warnings:
+        checks.append({"name": "Config", "status": "warn",
+                       "detail": "; ".join(warnings),
+                       "fix": "remove the unknown keys from .nexvora.json"})
+    elif path.is_file():
+        checks.append({"name": "Config", "status": "pass",
+                       "detail": "valid (%s)" % path, "fix": None})
+    else:
+        checks.append({"name": "Config", "status": "pass",
+                       "detail": "no .nexvora.json — defaults are valid",
+                       "fix": None})
+
+    name = getattr(provider, "name", None) \
+        or _detect_doctor_provider_name(config)
+    if name is None:
+        checks.append({"name": "Provider credential", "status": "fail",
+                       "detail": "no provider configured and no provider "
+                                 "API key in the environment",
+                       "fix": "set ANTHROPIC_API_KEY or OPENAI_API_KEY, or "
+                              "use --provider ollama for a local model with "
+                              "no key (docs/providers.md)"})
+    else:
+        key_envs = PROVIDER_KEY_ENVS.get(name)
+        if key_envs is None:
+            checks.append({"name": "Provider credential", "status": "warn",
+                           "detail": "unknown provider %r" % name,
+                           "fix": "check the provider name against "
+                                  "docs/providers.md"})
+        elif not key_envs:
+            checks.append({"name": "Provider credential", "status": "pass",
+                           "detail": "no key needed (local provider %s)"
+                                     % name, "fix": None})
+        else:
+            set_envs = [env for env in key_envs if os.environ.get(env)]
+            if set_envs:
+                checks.append({"name": "Provider credential",
+                               "status": "pass",
+                               "detail": "%s set" % ", ".join(set_envs),
+                               "fix": None})
+            else:
+                checks.append({"name": "Provider credential",
+                               "status": "fail",
+                               "detail": "%s not set"
+                                         % " / ".join(key_envs),
+                               "fix": "export %s=<your key> — "
+                                      "docs/providers.md says where to get "
+                                      "one" % key_envs[0]})
+
+    if check_endpoint:
+        if provider is None:
+            checks.append({"name": "Endpoint", "status": "skip",
+                           "detail": "no provider to check", "fix": None})
+        else:
+            status, detail, fix = _doctor_endpoint_check(provider)
+            checks.append({"name": "Endpoint", "status": status,
+                           "detail": detail, "fix": fix})
+
+    mcp_config = (config or {}).get("mcp_servers") or {}
+    if not mcp_config:
+        checks.append({"name": "MCP servers", "status": "pass",
+                       "detail": "no MCP servers configured", "fix": None})
+    else:
+        results = []
+        if mcp_servers is None:
+            # The `nexvora doctor` path: connect here, report, shut down.
+            live = connect_mcp_servers(
+                config, print_fn=lambda *a: None, results=results,
+                no_network=bool(getattr(ctx, "no_network", False)),
+                shell_env_allowlist=getattr(ctx, "shell_env_allowlist",
+                                            None))
+            try:
+                shutdown_mcp_servers(live)
+            except Exception:
+                pass
+        else:
+            live_names = {s.name for s in mcp_servers}
+            for server_name in mcp_config:
+                if server_name in live_names:
+                    server = next(s for s in mcp_servers
+                                  if s.name == server_name)
+                    results.append({"name": server_name, "ok": True,
+                                    "detail": "%d tool(s)"
+                                              % len(getattr(server, "tools",
+                                                           []) or [])})
+                else:
+                    results.append({"name": server_name, "ok": False,
+                                    "detail": "not connected (see the "
+                                              "startup warnings)"})
+        failed = [r for r in results
+                  if not r["ok"] and not r.get("skipped")]
+        skipped = [r for r in results if r.get("skipped")]
+        if failed:
+            checks.append({"name": "MCP servers", "status": "fail",
+                           "detail": "; ".join("%s: %s" % (r["name"],
+                                                          r["detail"])
+                                              for r in failed),
+                           "fix": "check each server's command or url in "
+                                  ".nexvora.json; a server that fails to "
+                                  "start is reported at startup and skipped"})
+        elif skipped:
+            checks.append({"name": "MCP servers", "status": "skip",
+                           "detail": "; ".join("%s: %s" % (r["name"],
+                                                          r["detail"])
+                                              for r in skipped),
+                           "fix": None})
+        else:
+            checks.append({"name": "MCP servers", "status": "pass",
+                           "detail": "%d server(s) connected: %s"
+                                     % (len(results), ", ".join(
+                                         "%s (%s)" % (r["name"], r["detail"])
+                                         for r in results)),
+                           "fix": None})
+
+    scanner = _find_scanner(ctx)
+    if scanner:
+        checks.append({"name": "Scanner", "status": "pass",
+                       "detail": "found: %s" % scanner, "fix": None})
+    else:
+        # The scanner is optional — scans just report it missing — so a
+        # missing scanner warns instead of failing the checkup.
+        checks.append({"name": "Scanner", "status": "warn",
+                       "detail": "Loophalt scanner not found",
+                       "fix": "pip install loophalt, or set "
+                              "LOOPHALT_SCANNER to the path of loophalt.py"})
+
+    return checks
+
+
+def format_doctor_checks(checks):
+    """One printable line per check plus a summary line. Failing (and
+    warning) checks get a `fix:` line with the concrete next step."""
+    lines = []
+    counts = {"pass": 0, "fail": 0, "warn": 0, "skip": 0}
+    for check in checks:
+        status = check["status"]
+        counts[status] = counts.get(status, 0) + 1
+        lines.append("[%s] %s — %s" % (status.upper(), check["name"],
+                                       check["detail"]))
+        if status in ("fail", "warn") and check.get("fix"):
+            lines.append("      fix: %s" % check["fix"])
+    lines.append("Doctor: %d passed, %d failed, %d warning(s), %d skipped"
+                 % (counts["pass"], counts["fail"], counts["warn"],
+                    counts["skip"]))
+    return lines
+
+
+def doctor_failed(checks):
+    """True when any check failed — the exit-code rule for `nexvora
+    doctor` (warnings and skips do not fail it)."""
+    return any(c["status"] == "fail" for c in checks)
+
+
+def run_doctor_command(cwd, print_fn=print):
+    """`nexvora doctor`: the full checkup without starting a session.
+
+    Exit 0 when every check passes (warnings allowed); 1 when any
+    check fails, so it can gate scripts.
+    """
+    ctx = Context(cwd, print_fn=lambda *a: None)
+    provider = None
+    _path, config, _warnings, _errors = _read_config_file(ctx.root)
+    try:
+        provider = make_provider((config or {}).get("provider"))
+    except ToolError:
+        provider = None  # a missing credential is a failed check, not a crash
+    checks = run_doctor_checks(ctx, provider=provider)
+    for line in format_doctor_checks(checks):
+        print_fn(line)
+    return EXIT_DOCTOR_FAILED if doctor_failed(checks) else EXIT_OK
+
+
+# --------------------------------------------------------------------------
 # Interactive REPL commands
 # --------------------------------------------------------------------------
 
@@ -7344,6 +7653,12 @@ def handle_repl_command(line, session, input_fn=None):
         print("Provider setup guide: docs/providers.md (per-provider "
               "setup, env vars and auth / rate-limit / model-not-found "
               "troubleshooting)")
+        # The checkup (issue #47): config, credential, endpoint, MCP
+        # servers and scanner, each with its fix when it fails.
+        for check_line in format_doctor_checks(run_doctor_checks(
+                ctx, provider=provider,
+                mcp_servers=getattr(ctx, "mcp_servers", None))):
+            print(check_line)
         return True
     if line == "/skills":
         if ctx.skills:
@@ -7662,6 +7977,19 @@ def _build_validate_parser():
     return validate_ap
 
 
+def _build_doctor_parser():
+    doctor_ap = argparse.ArgumentParser(
+        prog="nexvora doctor",
+        description="Run the setup checkup without starting a session: "
+                    "config validity, provider credential, endpoint "
+                    "reachability, MCP server startup and scanner "
+                    "availability. Exit 0 when every check passes "
+                    "(warnings allowed), 1 when any check fails.")
+    doctor_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    return doctor_ap
+
+
 def _build_completions_parser():
     completions_ap = argparse.ArgumentParser(
         prog="nexvora completions",
@@ -7798,7 +8126,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config sessions" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor sessions" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -7868,6 +8196,7 @@ _nexvora() {
         _describe -t subcommands 'nexvora subcommand' \\
             'sessions:saved session commands' \\
             'config:configuration commands' \\
+            'doctor:run the setup checkup' \\
             'completions:print shell completion scripts'
         return
     fi
@@ -7890,6 +8219,12 @@ _nexvora() {
                     'validate:validate .nexvora.json'
                 return
             fi
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]'
+            return
+            ;;
+        doctor)
             _arguments \\
                 '--cwd[project root]:path:_files -/' \\
                 '--help[show help]'
@@ -7929,7 +8264,7 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config sessions' -a 'completions config sessions'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor sessions' -a 'completions config doctor sessions'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
@@ -7978,6 +8313,9 @@ def main(argv=None):
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
+    if args[:1] == ["doctor"]:
+        doctor_ns = _build_doctor_parser().parse_args(args[1:])
+        return run_doctor_command(doctor_ns.cwd)
     if args[:1] == ["completions"]:
         completions_ns = _build_completions_parser().parse_args(args[1:])
         return print_completions(completions_ns.shell)
@@ -8074,6 +8412,8 @@ def main(argv=None):
     mcp_servers = connect_mcp_servers(
         cfg, no_network=ctx.no_network,
         shell_env_allowlist=ctx.shell_env_allowlist)
+    # /doctor reports on these instead of reconnecting (issue #47).
+    ctx.mcp_servers = mcp_servers
     if mcp_servers:
         import atexit
         atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)

@@ -26,6 +26,7 @@ Usage:
   nexvora                             # interactive session
   nexvora "add a login form"          # one-shot task
   nexvora --yes "..."                 # auto-approve shell commands
+  nexvora --no-network "..."          # block outbound network for shell/web tools
   nexvora --system-prompt "You are terse." "..."      # replace the base prompt
   nexvora --append-system-prompt-file extra.md "..."  # extend it (after memory)
   nexvora --automate "check PRs every 15m"   # design + save an automation
@@ -42,6 +43,10 @@ import base64
 import codecs
 import copy
 import difflib
+import fnmatch
+import hashlib
+import io
+import ipaddress
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -54,6 +59,8 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,6 +103,7 @@ How you work:
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
+- Permission rules in .nexvora/permissions.json can auto-allow or deny tools by name with an optional argument glob (deny wins over allow; "ask" is the fallback). Plan mode still blocks writes regardless of rules.
 - Project skills (.nexvora/skills/) are listed in your instructions with one-line descriptions. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
 - Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `nexvora --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
 - All file tools are confined to the project root. Do not try to escape it.
@@ -105,11 +113,17 @@ How you work:
 If a tool returns an error, read it and adapt — do not repeat the exact same failing call."""
 
 MAX_TOOL_RESULT = 30000  # chars of a tool result sent back to the model
+# Default cap for a tool result kept in the transcript (issue #22):
+# anything longer is spilled to a file under the session directory and
+# only its head and tail reach the model. Override in .nexvora.json
+# with "max_tool_output_chars".
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8000
 MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
 MAX_READ_MANY_FILES = 20  # files per read_many_files call
 READ_FILE_CHUNK_SIZE = 8192
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
+PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
 
 
 class ToolError(Exception):
@@ -211,10 +225,11 @@ TOOL_SPECS = [
     },
     {
         "name": "write_file",
-        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not.",
+        "description": "Create a file, or completely overwrite an existing one, with the given content. Parent directories are created as needed. Overwriting an existing file requires having read it in this session first (prior-read rule); creating a new file does not. A file that changed or was deleted since you read it is refused.",
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
             "content": {"type": "string", "description": "Full file content"},
+            "force": {"type": "boolean", "description": "Overwrite even if the file changed or was deleted since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "content"],
     },
@@ -225,6 +240,7 @@ TOOL_SPECS = [
             "path": {"type": "string", "description": "Path relative to the project root"},
             "old_text": {"type": "string", "description": "Exact text to replace"},
             "new_text": {"type": "string", "description": "Replacement text"},
+            "force": {"type": "boolean", "description": "Edit even if the file changed since it was read (does not waive the prior-read rule)"},
         },
         "required": ["path", "old_text", "new_text"],
     },
@@ -269,7 +285,7 @@ TOOL_SPECS = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop.",
+        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop. Secret-looking environment variables (API keys, tokens, passwords) are scrubbed from the command's environment unless the user allowlisted them by name; in --no-network mode the command runs with outbound network blocked where the platform supports it, and is refused where it cannot be blocked.",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run"},
             "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id immediately (default false)"},
@@ -485,8 +501,11 @@ TOOL_SPECS = [
     },
     {
         "name": "list_automations",
-        "description": "List this project's automations with schedule, enabled state, last run and next due time.",
-        "properties": {},
+        "description": ("List automations with schedule, last outcome and next due time, "
+                        "or show the run history for a named automation."),
+        "properties": {
+            "history_for": {"type": "string", "description": "Automation name whose run history to show"},
+        },
         "required": [],
     },
     {
@@ -500,11 +519,180 @@ TOOL_SPECS = [
 ]
 
 
+# --------------------------------------------------------------------------
+# run_shell hardening (issue #14): environment scrubbing + --no-network
+#
+# Shell commands used to inherit the agent's full process environment,
+# so every provider API key in it was one `env` away from the model.
+# Child processes now get a scrubbed copy: variables whose names look
+# secret (a KEY / TOKEN / SECRET / PASSWORD / ... word in the name, or
+# a known credential-bearing name like DATABASE_URL) are removed unless
+# the user allowlisted that exact name — "shell_env_allowlist" in
+# .nexvora.json, or --allow-shell-env NAME (repeatable) on the CLI.
+# Non-secret variables (PATH, HOME, ...) pass through unchanged, and
+# project confinement is untouched. The scrub applies to every child
+# process the agent spawns — foreground and background shell, hooks,
+# the scanner, git, media tools and stdio MCP servers (whose explicit
+# per-server "env" entries are still applied on top, since the user
+# wrote those for that server).
+#
+# --no-network (or "no_network": true in .nexvora.json) additionally
+# blocks outbound network access for shell commands and hooks where
+# the platform supports it: a fresh network namespace via unshare(1)
+# on Linux, a sandbox-exec profile denying network operations on
+# macOS. Where neither mechanism works (Windows, a Linux host without
+# unshare or with user namespaces disabled, ...) the command is
+# REFUSED with an explanation instead of running with network access
+# while claiming otherwise. The web tools (read_url, web_search,
+# site_info), make_audio and remote MCP servers are refused/skipped
+# outright in this mode. What --no-network does NOT block: the model
+# provider call itself (that is how the agent runs — pair it with a
+# local provider such as Ollama for a fully offline run) and anything
+# the agent process itself does outside these paths.
+# --------------------------------------------------------------------------
+
+# A name is secret-looking when one of its underscore/dash separated
+# words is in this set: ANTHROPIC_API_KEY, GITHUB_TOKEN,
+# AWS_SECRET_ACCESS_KEY, SSH_AUTH_SOCK and DB_PASSWORD all match,
+# while MONKEY, KEYBOARD_LAYOUT and AUTHOR do not.
+_SECRET_ENV_WORDS = {"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+                     "CREDENTIAL", "CREDENTIALS", "AUTH", "PRIVATE",
+                     "SESSION", "COOKIE", "BEARER"}
+# Credential-bearing names whose words do not give them away (a
+# database/queue URL commonly embeds a password).
+_KNOWN_SECRET_ENV = {"DATABASE_URL", "REDIS_URL", "MONGODB_URI",
+                     "MONGO_URL", "AMQP_URL", "CELERY_BROKER_URL",
+                     "SENTRY_DSN"}
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _is_secret_env_name(name):
+    """True when an environment variable name looks like a secret."""
+    upper = str(name).upper()
+    if upper in _KNOWN_SECRET_ENV:
+        return True
+    return bool(set(re.split(r"[^A-Z0-9]+", upper)) & _SECRET_ENV_WORDS)
+
+
+def scrubbed_env(allowlist=None, environ=None):
+    """Copy of the environment with secret-looking variables removed.
+
+    Names in `allowlist` (exact names, matched case-insensitively so
+    the same config works on Windows) are kept even when they look
+    secret — that is the user's explicit override. Everything else
+    passes through unchanged.
+    """
+    allowed = {str(name).upper() for name in (allowlist or [])}
+    source = os.environ if environ is None else environ
+    return {name: value for name, value in source.items()
+            if name.upper() in allowed or not _is_secret_env_name(name)}
+
+
+def _child_env(ctx):
+    """Scrubbed environment for a child process spawned for `ctx`."""
+    return scrubbed_env(getattr(ctx, "shell_env_allowlist", None))
+
+
+def _ctx_no_network(ctx):
+    return bool(getattr(ctx, "no_network", False))
+
+
+def _require_network(ctx, tool):
+    """Refuse an outbound-network tool in --no-network mode."""
+    if _ctx_no_network(ctx):
+        raise ToolError(
+            "%s is disabled in --no-network mode: outbound network "
+            "access is blocked for this run" % tool)
+
+
+# Probed once per process: the argv prefix that runs a command with
+# outbound network blocked, or None when this platform cannot. The
+# sentinel distinguishes "not probed yet" from a probed None.
+_NO_NETWORK_PREFIX_UNSET = object()
+_no_network_prefix_cache = _NO_NETWORK_PREFIX_UNSET
+
+
+def _probe_no_network_prefix():
+    if sys.platform.startswith("linux"):
+        unshare = shutil.which("unshare")
+        if not unshare:
+            return None
+        # -n alone needs privilege or a permissive sysctl; -rn adds a
+        # user namespace (the command then sees uid 0 inside it, mapped
+        # to the real user outside) and works unprivileged where user
+        # namespaces are allowed. Prefer -n, fall back to -rn, and
+        # verify by actually running `true` under each — an unshare
+        # binary that exists but is blocked by policy must not be
+        # reported as enforcement.
+        for flags in ("-n", "-rn"):
+            try:
+                proc = subprocess.run([unshare, flags, "true"],
+                                      capture_output=True, timeout=10,
+                                      env=scrubbed_env())
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                return [unshare, flags]
+        return None
+    if sys.platform == "darwin":
+        sandbox = shutil.which("sandbox-exec")
+        if not sandbox:
+            return None
+        profile = "(version 1) (allow default) (deny network*)"
+        try:
+            proc = subprocess.run([sandbox, "-p", profile, "/usr/bin/true"],
+                                  capture_output=True, timeout=10,
+                                  env=scrubbed_env())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode == 0:
+            return [sandbox, "-p", profile]
+        return None
+    return None
+
+
+def _no_network_prefix():
+    """Argv prefix enforcing --no-network, or None when unsupported."""
+    global _no_network_prefix_cache
+    if _no_network_prefix_cache is _NO_NETWORK_PREFIX_UNSET:
+        _no_network_prefix_cache = _probe_no_network_prefix()
+    return _no_network_prefix_cache
+
+
+def _shell_invocation(ctx, command):
+    """(argv_or_command, shell) for running `command` under `ctx`.
+
+    Normally the command string with shell=True, exactly as before.
+    In --no-network mode an argv list wrapping /bin/sh -c in the
+    platform's network block; when the platform cannot block, raise
+    ToolError so the command is refused rather than run online.
+    """
+    if not _ctx_no_network(ctx):
+        return command, True
+    prefix = _no_network_prefix()
+    if not prefix:
+        raise ToolError(
+            "refusing to run this command: --no-network is on, but "
+            "outbound network access cannot be blocked on this "
+            "platform (%s) — no working unshare network namespace "
+            "(Linux) or sandbox-exec (macOS). The command was NOT "
+            "run. Re-run without --no-network to allow it."
+            % sys.platform)
+    shell = "/bin/sh" if os.path.exists("/bin/sh") else shutil.which("sh")
+    if not shell:
+        raise ToolError(
+            "refusing to run this command: --no-network is on and no "
+            "POSIX shell was found to wrap. The command was NOT run.")
+    return prefix + [shell, "-c", command], False
+
+
 class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
                  depth=0, provider=None, system_prompt=None,
-                 append_system_prompt=None, require_prior_read=True):
+                 append_system_prompt=None, require_prior_read=True,
+                 max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                 shell_env_allowlist=None, no_network=False):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -513,7 +701,17 @@ class Context:
         self.shell_timeout = shell_timeout
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
+        # run_shell hardening (issue #14): exact env names the user
+        # allowlisted past the secret scrub, and the --no-network
+        # run mode. Sub-agents inherit both (see _run_child_agent).
+        self.shell_env_allowlist = list(shell_env_allowlist or [])
+        self.no_network = bool(no_network)
         self.hooks = dict(hooks or {})
+        # Permission rules (issue #6): cached by _permission_rules with
+        # the file's mtime, so edits to .nexvora/permissions.json take
+        # effect without restarting the session.
+        self._perm_rules = []
+        self._perm_rules_mtime = None
         self.checkpoints = []  # [(seq, path, old)] — /undo stack; old is bytes, None, or a ("__moved_from__", src) move record
         self._file_checkpoint_seq = 0
         # Conversation checkpoints (fixes #10): one snapshot per user turn,
@@ -531,50 +729,103 @@ class Context:
         # Prior-read enforcement (issue #23): edit_file / overwriting
         # write_file refuse files the agent has not read since they last
         # changed on disk. read_registry maps resolved path -> the
-        # (mtime_ns, size) stamp seen when the file was read (or written
-        # by the agent itself, which knows the content it wrote). A
-        # later change that bypasses read tracking — a shell command,
-        # another editor — moves the stamp, so the next edit is refused
-        # until the file is re-read, as far as mtime/size can detect it.
+        # (mtime_ns, size, device, inode, SHA-256) stamp of the content
+        # that was read (or written by the agent itself, which knows what
+        # it wrote). The hash catches edits that keep size and mtime; the
+        # device/inode pair catches a file swapped for another one.
         # Disable with "require_prior_read": false in .nexvora.json.
         self.require_prior_read = require_prior_read
         self.read_registry = {}
+        # Bound for a tool result kept in the transcript (issue #22):
+        # results longer than this are spilled to a file (see
+        # _bound_tool_output). Spill files are numbered per context.
+        self.max_tool_output_chars = max_tool_output_chars
+        self._spill_seq = 0
         # Background shell tasks (issue #17): run_shell with
         # run_in_background stores the live Popen here, keyed by task
         # id ("bg-1", "bg-2", ...). finish_background_tasks kills any
         # still running when the session ends.
         self.background_tasks = {}
         self._bg_task_seq = 0
+        # Session token usage (issue #55): accumulated across turns by
+        # agent_turn and saved with the session so exports can report
+        # totals. Restored on resume by restore_session_checkpoints.
+        self.usage_input = 0
+        self.usage_output = 0
 
     @staticmethod
-    def _file_stamp(path):
+    def _registry_key(path):
+        return os.path.normcase(str(Path(path).resolve()))
+
+    @staticmethod
+    def _file_stamp(path, digest=None):
+        """Version stamp of a regular file, or None if there is none.
+
+        Pass ``digest`` (a SHA-256 hex digest) when the content is already
+        known; otherwise the file is hashed in bounded chunks.
+        """
         try:
             st = Path(path).stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if digest is None:
+                hasher = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(READ_FILE_CHUNK_SIZE), b""):
+                        hasher.update(chunk)
+                digest = hasher.hexdigest()
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, digest)
 
-    def note_read(self, path):
-        """Record that the agent has seen this file's current content."""
-        stamp = self._file_stamp(path)
+    def note_read(self, path, stamp=None):
+        """Record the version of this file that the agent has seen."""
+        if stamp is None:
+            stamp = self._file_stamp(path)
         if stamp is not None:
-            self.read_registry[str(Path(path).resolve())] = stamp
+            self.read_registry[self._registry_key(path)] = stamp
 
-    def check_prior_read(self, path, display_path):
-        """Refuse to modify a file not read since it last changed."""
+    def forget_read(self, path):
+        """Drop tracking for a path and anything beneath it."""
+        key = self._registry_key(path)
+        prefix = os.path.join(key, "")
+        for seen in list(self.read_registry):
+            if seen == key or seen.startswith(prefix):
+                del self.read_registry[seen]
+
+    def check_prior_read(self, path, display_path, force=False):
+        """Refuse to modify a file not read since it last changed.
+
+        ``force`` overrides a changed or deleted file, never the
+        requirement to have read an existing file at all. This is a
+        check-then-write guard, not a lock: a change made by another
+        process between this check and the write is still overwritten.
+        """
         if not self.require_prior_read:
             return
-        seen = self.read_registry.get(str(Path(path).resolve()))
+        seen = self.read_registry.get(self._registry_key(path))
+        exists = Path(path).is_file()
         if seen is None:
+            if not exists:
+                return  # creating a new file
             raise ToolError(
                 "refusing to edit %s: it has not been read in this "
                 "session. Read it first (read_file) so the edit is based "
                 "on its actual content, then retry." % display_path)
+        if force is True:
+            return
+        if not exists:
+            raise ToolError(
+                "refusing to write %s: it was deleted or replaced since it "
+                "was last read. Run read_file on it to acknowledge the "
+                "change, then retry, or use write_file with force=true."
+                % display_path)
         if seen != self._file_stamp(path):
             raise ToolError(
                 "refusing to edit %s: it changed on disk since it was "
                 "last read (possibly via run_shell or another editor). "
-                "Re-read it (read_file), then retry." % display_path)
+                "Re-read it (read_file), then retry, or pass force=true "
+                "to override." % display_path)
 
     def checkpoint(self, path):
         """Snapshot a file's current state before it is changed (for /undo).
@@ -652,7 +903,7 @@ class Context:
         p = Path(path)
         # Undo changes content outside read tracking: force a re-read
         # before the next edit of this file.
-        self.read_registry.pop(str(p.resolve()), None)
+        self.forget_read(p)
         if old is None:
             try:
                 p.unlink()
@@ -675,9 +926,14 @@ class Context:
         return "restored %s to its previous content" % path
 
 
+def _within_root(root, p):
+    # p must already be resolved (symlinks followed) for this to be a real check.
+    return p == root or root in p.parents
+
+
 def _resolve(ctx, path):
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
-    if p != ctx.root and ctx.root not in p.parents:
+    if not _within_root(ctx.root, p):
         raise ToolError("path escapes the project root: %s" % path)
     return p
 
@@ -734,13 +990,30 @@ def _inspect_read_file(p, size_limit=None):
     return size, looks_binary, utf8_valid
 
 
-def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
+class _HashingReader(io.RawIOBase):
+    """Raw binary reader that hashes every byte passing through it."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.sha256 = hashlib.sha256()
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = self._raw.readinto(buffer)
+        if count:
+            self.sha256.update(memoryview(buffer)[:count])
+        return count
+
+
+def _read_file_lines(p, encoding, start_line, end_line, prefix="", hasher=None):
+    """Format a line range. If ``hasher`` (a list) is given, append the
+    SHA-256 of the whole file as seen by this same read."""
     start = max(1, start_line or 1)
     last_line = start + MAX_READ_LINES - 1
     if end_line:
         last_line = min(last_line, end_line)
-    if last_line < start:
-        return _truncate(prefix + "(empty file)")
 
     line_breaks = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
     output = []
@@ -772,8 +1045,11 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
             line_started = True
 
     try:
-        with p.open("r", encoding=encoding, errors="strict", newline="") as f:
-            while line_number <= last_line:
+        with p.open("rb", buffering=0) as raw:
+            reader = _HashingReader(raw)
+            f = io.TextIOWrapper(io.BufferedReader(reader), encoding=encoding,
+                                 errors="strict", newline="")
+            while last_line >= start and line_number <= last_line:
                 chunk = f.read(READ_FILE_CHUNK_SIZE)
                 if not chunk:
                     break
@@ -802,6 +1078,11 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
                         begin_line()
                         emit(chunk[index:end])
                     index = end
+            if hasher is not None:
+                # Hash the rest of the file in bounded chunks (undecoded).
+                while reader.read(READ_FILE_CHUNK_SIZE):
+                    pass
+                hasher.append(reader.sha256.hexdigest())
     except (OSError, UnicodeError) as e:
         raise ToolError("cannot read %s: %s" % (p, e))
 
@@ -815,6 +1096,8 @@ def _read_file_lines(p, encoding, start_line, end_line, prefix=""):
 def tool_read_file(ctx, path, start_line=None, end_line=None):
     p = _resolve(ctx, path)
     if not p.is_file():
+        if not p.exists():
+            ctx.forget_read(p)  # the agent has now seen that it is gone
         raise ToolError("no such file: %s" % path)
     ranged = start_line is not None or end_line is not None
     try:
@@ -839,10 +1122,18 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     prefix = ""
     if not utf8_valid:
         prefix = "Note: decoded non-UTF-8 text using ISO-8859-1 (Latin-1).\n"
-    result = _read_file_lines(p, encoding, start_line, end_line, prefix)
+    # Stat before reading, so a change made during the read shows up as
+    # stale later; the digest comes from the bytes actually read.
+    try:
+        before = p.stat()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    digest = []
+    result = _read_file_lines(p, encoding, start_line, end_line, prefix, digest)
     # A ranged read still counts: it is the only way to inspect a file
     # over the size limit, and edit_file verifies old_text exactly.
-    ctx.note_read(p)
+    ctx.note_read(p, (before.st_mtime_ns, before.st_size, before.st_dev,
+                      before.st_ino, digest[0]))
     return result
 
 
@@ -883,16 +1174,53 @@ def tool_read_many_files(ctx, files):
     return _truncate("\n\n".join(sections))
 
 
-def tool_write_file(ctx, path, content):
+def _atomic_write_text(p, content):
+    """Write text via temp file + rename so an interrupted write never
+    leaves a truncated target (issue #81). The temp file is removed on any
+    failure, including Ctrl+C."""
+    # Write through symlinks so the link is kept and its target is updated.
+    target = Path(os.path.realpath(str(p)))
+    try:
+        st = os.stat(str(target))
+    except FileNotFoundError:
+        st = None
+    # O_CREAT with 0o666 lets the umask pick the mode for new files, as a
+    # plain write would; existing files keep their mode and owner below.
+    tmp = str(target.parent / ("." + target.name + "." + os.urandom(8).hex() + ".tmp"))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            if st is not None:
+                os.fchmod(f.fileno(), st.st_mode & 0o7777)
+                try:
+                    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                except OSError:
+                    pass  # not permitted for non-root; keep current owner
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(target))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def tool_write_file(ctx, path, content, force=False):
     p = _resolve(ctx, path)
-    if p.is_file():
-        # Overwriting an existing file is an edit: it needs a prior
-        # read. Creating a brand-new file is unaffected.
-        ctx.check_prior_read(p, path)
+    # Overwriting an existing file is an edit: it needs a prior read, and
+    # a file deleted since it was read is not silently recreated. Creating
+    # a brand-new file is unaffected.
+    ctx.check_prior_read(p, path, force)
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    ctx.note_read(p)  # the agent knows the content it just wrote
+    _atomic_write_text(p, content)
+    # Record what was written (write_text translates "\n" to os.linesep),
+    # not whatever may be on disk by now.
+    written = content.replace("\n", os.linesep).encode("utf-8")
+    ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(written).hexdigest()))
     return "wrote %s (%d bytes)" % (path, len(content.encode("utf-8")))
 
 
@@ -942,12 +1270,17 @@ def _closest_region_hint(text, old_text):
             % (best_idx + 1, "\n".join(shown)))
 
 
-def tool_edit_file(ctx, path, old_text, new_text):
+def tool_edit_file(ctx, path, old_text, new_text, force=False):
     p = _resolve(ctx, path)
     if not p.is_file():
+        if ctx.require_prior_read and ctx._registry_key(p) in ctx.read_registry:
+            raise ToolError(
+                "refusing to edit %s: it was deleted or replaced since it "
+                "was last read." % path)
         raise ToolError("no such file: %s" % path)
-    ctx.check_prior_read(p, path)
+    # Load first, check second: a change landing in between is then caught.
     raw = p.read_bytes()
+    ctx.check_prior_read(p, path, force)
     try:
         text = raw.decode("utf-8")
         encoding = "utf-8"
@@ -972,12 +1305,14 @@ def tool_edit_file(ctx, path, old_text, new_text):
             "include more context to make it unique" % (count, path, shown))
     ctx.checkpoint(p)
     try:
-        p.write_bytes(text.replace(old_text, new_text).encode(encoding))
+        data = text.replace(old_text, new_text).encode(encoding)
+        p.write_bytes(data)
     except UnicodeEncodeError:
         raise ToolError(
             "new_text contains characters that cannot be stored in %s, "
             "which is not UTF-8 (decoded as ISO-8859-1)" % path)
-    ctx.note_read(p)  # the agent knows the content it just produced
+    # the agent knows the content it just produced
+    ctx.note_read(p, ctx._file_stamp(p, hashlib.sha256(data).hexdigest()))
     if encoding == "latin-1":
         return "edited %s (decoded as ISO-8859-1; bytes outside the edit preserved)" % path
     return "edited %s" % path
@@ -997,6 +1332,7 @@ def tool_delete_file(ctx, path):
         p.unlink()
     except OSError as e:
         raise ToolError("cannot delete %s: %s" % (path, e))
+    ctx.forget_read(p)
     return "deleted %s (undo restores it)" % path
 
 
@@ -1021,6 +1357,9 @@ def tool_move_file(ctx, src, dst):
     except OSError as e:
         ctx.checkpoints.pop()
         raise ToolError("cannot move %s to %s: %s" % (src, dst, e))
+    # Neither path holds content the agent has read under that name now.
+    ctx.forget_read(src_p)
+    ctx.forget_read(dst_p)
     return "moved %s to %s (undo moves it back)" % (src, dst)
 
 
@@ -1161,6 +1500,10 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
             keep.append(d)
         dirnames[:] = keep
         for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            # A file symlink inside the project may point outside it: don't list it.
+            if not _within_root(ctx.root, f.resolve()):
+                continue
             rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
             if _is_ignored(rel, False, rules):
                 continue
@@ -1174,17 +1517,83 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
     return "\n".join(out) or "(no files)"
 
 
+def _check_grep_pattern(pattern):
+    """Reject a grep pattern whose quantifier is applied to a group that
+    itself contains a quantifier — the classic catastrophic-backtracking
+    shape (e.g. ``(a+)+$``). Python's ``re`` has no timeout, so one such
+    call can stall the agent loop forever; fail fast with a clear message
+    instead. Normal patterns (``def foo``, ``class \\w+``, ``(ab|cd)+``)
+    are unaffected."""
+    stack = []  # per open group: True once a quantifier appears inside it
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_class:
+            if c == "]":
+                in_class = False
+            i += 1
+            continue
+        if c == "[":
+            in_class = True
+            i += 1
+            continue
+        if c == "(":
+            if pattern[i + 1:i + 2] == "?":
+                j = i + 2
+                if pattern[j:j + 1] == "P" and pattern[j + 1:j + 2] == "<":
+                    j = pattern.find(">", j + 2)
+                    j = n if j < 0 else j + 1
+                elif pattern[j:j + 1] == "#":
+                    # (?#comment) — not a group, skip past its close.
+                    j = pattern.find(")", j + 1)
+                    i = n if j < 0 else j + 1
+                    continue
+                stack.append(False)
+                i = j
+                continue
+            stack.append(False)
+            i += 1
+            continue
+        if c == ")":
+            has_quant = stack.pop() if stack else False
+            nxt = pattern[i + 1:i + 2]
+            if has_quant and (nxt in ("*", "+", "?")
+                             or (nxt == "{" and re.match(r"\{(\d+\s*,|,\d)", pattern[i + 1:]))):
+                raise ToolError(
+                    "pattern too expensive: nested quantifier in %r — a "
+                    "quantifier applied to a group that itself contains a "
+                    "quantifier can hang the search; simplify the pattern"
+                    % pattern)
+            if stack and has_quant:
+                stack[-1] = True
+            i += 1
+            continue
+        if c in "*+?" or (c == "{" and re.match(r"\{(\d+\s*,|,\d)", pattern[i:])):
+            if stack:
+                stack[-1] = True
+            i += 1
+            continue
+        i += 1
+
+
 def tool_grep(ctx, pattern, path="."):
     try:
         rx = re.compile(pattern)
     except re.error as e:
         raise ToolError("bad regex: %s" % e)
+    _check_grep_pattern(pattern)
     base = _resolve(ctx, path)
     targets = [base] if base.is_file() else [
         Path(dp) / fn
         for dp, dns, fns in os.walk(base)
         for dn in [dns.__setitem__(slice(None), [d for d in dns if d not in _SKIP_DIRS])]
         for fn in fns
+        if _within_root(ctx.root, (Path(dp) / fn).resolve())
     ]
     hits = []
     for f in targets:
@@ -1481,16 +1890,64 @@ class _TextExtractor:
         return self.parser.title.strip(), text, links[:40]
 
 
+def _check_public_url(url):
+    """Refuse a URL that resolves to a non-public address (issue #167).
+
+    `read_url` / `site_info` fetch URLs the model (or text the model
+    reads) can choose, so a fetch must never reach the machine itself:
+    loopback, RFC 1918, link-local (including the cloud-metadata address
+    169.254.169.254) and every other non-public address are refused.
+    The hostname is resolved first — checking the literal host is not
+    enough, since a public-looking name can point at a private address —
+    and every resolved address must be public, so a name with one public
+    and one private answer is still refused.
+    """
+    from urllib.parse import urlparse
+    parsed = urlparse(url or "")
+    host = parsed.hostname
+    if not host:
+        raise ToolError("cannot fetch %r: no host in URL" % url)
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ToolError("cannot fetch %r: invalid port" % url)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise ToolError("cannot resolve %s: %s" % (host, e))
+    for _family, _type, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if not ip.is_global:
+            raise ToolError(
+                "refusing to fetch %s: %s resolves to non-public address %s"
+                % (url, host, ip))
+
+
+class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-checks every hop (issue #167).
+
+    `urllib` follows redirects by default, so a public URL that redirects
+    to a private address would bypass a check on the original URL alone.
+    Each redirect target is validated before it is followed.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_raw(url, limit=2 * 1024 * 1024):
     """Fetch a URL, return (raw_bytes, content_type, headers_dict, final_url)."""
     if not re.match(r"^https?://", url or ""):
         raise ToolError("only http(s) URLs can be read: %r" % url)
+    _check_public_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (compatible; Nexvora/%s; +https://github.com/loophalt/nexvora)" % VERSION,
         "Accept": "text/html,application/json,text/plain,*/*",
     })
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        opener = urllib.request.build_opener(_SSRFRedirectHandler())
+        with opener.open(req, timeout=30) as resp:
             return (resp.read(limit), resp.headers.get_content_type(),
                     dict(resp.headers), resp.geturl())
     except urllib.error.HTTPError as e:
@@ -1515,6 +1972,7 @@ def fetch_url_text(url, max_chars=12000):
 
 
 def tool_read_url(ctx, url):
+    _require_network(ctx, "read_url")
     title, text, links, final_url = fetch_url_text(url)
     head = "URL: %s" % final_url
     if title:
@@ -1530,6 +1988,7 @@ def tool_web_search(ctx, query, limit=8):
     Key sources, in order: the YEP_API_KEY environment variable, or —
     inside the Muse environment — the user's connected Yep account.
     """
+    _require_network(ctx, "web_search")
     query = (query or "").strip()
     if not query:
         raise ToolError("web_search needs a non-empty query")
@@ -1633,6 +2092,7 @@ def _site_pages(base_url):
 
 def tool_site_info(ctx, url):
     """Full profile of a website from its homepage + sitemap + robots."""
+    _require_network(ctx, "site_info")
     raw, ctype, headers, final_url = _fetch_raw(url)
     if ctype not in ("text/html", "application/xhtml+xml"):
         raise ToolError("%s did not return an HTML page (got %s)" % (url, ctype))
@@ -1896,22 +2356,145 @@ def _shell_allowlisted(command, allow_shell):
             and not _shell_has_chaining(command))
 
 
+# --------------------------------------------------------------------------
+# Fine-grained approval rules (issue #6)
+#
+# Rules live in <project root>/.nexvora/permissions.json:
+#   {"rules": [
+#     {"tool": "run_shell", "action": "deny", "args": "rm *"},
+#     {"tool": "run_shell", "action": "allow", "args": "git *"},
+#     {"tool": "write_file", "action": "deny", "args": "src/secrets/*"},
+#     {"tool": "*", "action": "ask"}
+#   ]}
+# Each rule names a tool ("*" matches every tool), an action
+# ("deny" / "allow" / "ask"), and an optional "args" glob matched
+# against the call's primary argument: run_shell matches the command,
+# move_file the source path, any tool with a "path" argument that
+# path, and every other tool the JSON of its arguments. When several
+# rules match one call, deny wins over allow, and "ask" is the
+# fallback when nothing matches (the tool's normal behaviour: the
+# shell prompt for run_shell, unchanged for everything else). Plan
+# mode still blocks writes regardless of rules.
+# --------------------------------------------------------------------------
+
+_PERMISSIONS_DIRNAME = ".nexvora"
+_PERMISSIONS_FILENAME = "permissions.json"
+
+
+def _permission_arg_string(name, args):
+    """Canonical string a rule's "args" glob is matched against."""
+    args = args or {}
+    if name == "run_shell":
+        return str(args.get("command", ""))
+    if name == "move_file":
+        return str(args.get("src", ""))
+    if "path" in args:
+        return str(args.get("path", ""))
+    return json.dumps(args, sort_keys=True, default=str)
+
+
+def _load_permission_rules(root):
+    """Parse .nexvora/permissions.json into [(tool, action, args_glob)].
+
+    A missing or malformed file, or malformed rules, yields no rules
+    rather than an error: permissions must never break a session.
+    """
+    path = Path(root) / _PERMISSIONS_DIRNAME / _PERMISSIONS_FILENAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    rules = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        tool = entry.get("tool")
+        action = entry.get("action")
+        if not isinstance(tool, str) or not tool:
+            continue
+        if action not in ("deny", "allow", "ask"):
+            continue
+        args_glob = entry.get("args")
+        if args_glob is not None and not isinstance(args_glob, str):
+            continue
+        rules.append((tool, action, args_glob))
+    return rules
+
+
+def _permission_rules(ctx):
+    """Rules for this context, reloaded when the file changes."""
+    path = Path(ctx.root) / _PERMISSIONS_DIRNAME / _PERMISSIONS_FILENAME
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = None
+    if getattr(ctx, "_perm_rules_mtime", None) != mtime \
+            or not hasattr(ctx, "_perm_rules"):
+        ctx._perm_rules = _load_permission_rules(ctx.root)
+        ctx._perm_rules_mtime = mtime
+    return ctx._perm_rules
+
+
+def check_permission(ctx, name, args):
+    """Decide a tool call under the permission rules: "deny", "allow" or "ask".
+
+    Deny wins over allow when both match; "ask" is the fallback when
+    nothing matches (or when only ask rules match).
+    """
+    arg_string = _permission_arg_string(name, args)
+    matched = []
+    for tool, action, args_glob in _permission_rules(ctx):
+        if tool != "*" and tool != name:
+            continue
+        if args_glob is not None \
+                and not fnmatch.fnmatchcase(arg_string, args_glob):
+            continue
+        matched.append(action)
+    if "deny" in matched:
+        return "deny"
+    if "allow" in matched:
+        return "allow"
+    return "ask"
+
+
 def tool_run_shell(ctx, command, run_in_background=False):
     allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:
         ctx.print_fn("[shell] %s" % command)
         try:
-            answer = ctx.input_fn("Allow this command? [y/N] ").strip().lower()
+            answer = ctx.input_fn("Allow this command? [y/N/e] ").strip().lower()
         except EOFError:
             answer = ""
-        if answer not in ("y", "yes"):
+        if answer in ("e", "edit"):
+            # Edit the command at the prompt, then run the edited
+            # version (re-checked against the deny rules first).
+            try:
+                edited = ctx.input_fn(
+                    "Edited command (empty cancels): ").strip()
+            except EOFError:
+                edited = ""
+            if not edited:
+                return "user declined to run this command"
+            if check_permission(ctx, "run_shell",
+                                {"command": edited}) == "deny":
+                return ("denied by permission rule in "
+                        ".nexvora/permissions.json: run_shell is not "
+                        "allowed here")
+            command = edited
+            allowed = _shell_allowlisted(command, ctx.allow_shell)
+        elif answer not in ("y", "yes"):
             return "user declined to run this command"
     if allowed and not ctx.auto_yes:
         ctx.print_fn("[shell · allowlisted] %s" % command)
     if run_in_background:
         return _bg_start(ctx, command)
+    argv, use_shell = _shell_invocation(ctx, command)
     try:
-        proc = subprocess.run(command, shell=True, cwd=str(ctx.root),
+        proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
+                              env=_child_env(ctx),
                               capture_output=True, text=True, timeout=ctx.shell_timeout)
     except subprocess.TimeoutExpired:
         raise ToolError("command timed out after %ds" % ctx.shell_timeout)
@@ -1974,14 +2557,16 @@ def _bg_start(ctx, command):
     fd, outfile = tempfile.mkstemp(prefix="nexvora-bg-", suffix=".log")
     fh = os.fdopen(fd, "wb")
     try:
-        kwargs = {"shell": True, "cwd": str(ctx.root),
+        argv, use_shell = _shell_invocation(ctx, command)
+        kwargs = {"shell": use_shell, "cwd": str(ctx.root),
+                  "env": _child_env(ctx),
                   "stdout": fh, "stderr": subprocess.STDOUT}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(command, **kwargs)
+        proc = subprocess.Popen(argv, **kwargs)
     except Exception:
         fh.close()
         try:
@@ -2125,7 +2710,8 @@ def tool_loophalt_scan(ctx, path="."):
             cmd = [sys.executable, scanner, "scan", str(target), "--json", tmp]
         else:
             cmd = [scanner, "scan", str(target), "--json", tmp]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(ctx.root))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                              cwd=str(ctx.root), env=_child_env(ctx))
         if not Path(tmp).is_file() or Path(tmp).stat().st_size == 0:
             raise ToolError("scanner produced no report (exit %d): %s"
                             % (proc.returncode, (proc.stderr or proc.stdout or "")[:500]))
@@ -2187,8 +2773,18 @@ def _run_child_agent(ctx, task, steps, index=None):
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
                     depth=ctx.depth + 1, provider=provider,
-                    require_prior_read=ctx.require_prior_read)
-    system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
+                    require_prior_read=ctx.require_prior_read,
+                    shell_env_allowlist=list(ctx.shell_env_allowlist),
+                    no_network=ctx.no_network)
+    # Issue #137: children inherit the parent's --system-prompt /
+    # --append-system-prompt overrides. Without overrides the child keeps
+    # the built-in prompt, so default behaviour is unchanged.
+    if (getattr(ctx, "system_prompt", None) is not None
+            or getattr(ctx, "append_system_prompt", None)):
+        base = build_system_prompt(ctx)
+    else:
+        base = SYSTEM_PROMPT
+    system = (base + "\n\nYou are a SUB-AGENT handling one delegated "
               "sub-task. Work only on that sub-task, use tools as needed, and "
               "finish with a concise summary of what you found or did — that "
               "summary is all the main agent will see.")
@@ -2276,6 +2872,7 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20):
 
 
 def tool_make_audio(ctx, text, out, voice=None):
+    _require_network(ctx, "make_audio")  # edge-tts is a cloud service
     engine = shutil.which("edge-tts")
     if not engine:
         return ("error: no TTS engine available — looked for `edge-tts` on PATH. "
@@ -2286,6 +2883,7 @@ def tool_make_audio(ctx, text, out, voice=None):
     if voice:
         cmd += ["--voice", voice]
     proc = subprocess.run(cmd, capture_output=True, text=True,
+                          env=_child_env(ctx),
                           timeout=max(ctx.shell_timeout, 120))
     if proc.returncode != 0 or not target.is_file():
         return "error: TTS failed: %s" % (proc.stderr.strip()[:400] or "no output file")
@@ -2317,7 +2915,8 @@ def tool_make_video(ctx, script_file, out):
         return "error: script file not found: %s" % script_file
     target = _resolve(ctx, out)
     cmd = cmd_prefix + ["build", "--script", str(script), "--out", str(target)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                          env=_child_env(ctx))
     tail = (proc.stdout.strip().splitlines() or [""])[-3:]
     if proc.returncode != 0 or not target.is_file():
         return "error: video build failed: %s" % (
@@ -2505,8 +3104,24 @@ def tool_make_automation(ctx, name, schedule, task, enabled=True):
                "enabled" if spec["enabled"] else "disabled"))
 
 
-def tool_list_automations(ctx):
+def tool_list_automations(ctx, history_for=None):
     specs = _load_automations(ctx)
+    if history_for is not None:
+        name = _validate_automation_name(history_for)
+        spec = next((spec for spec in specs if spec["name"] == name), None)
+        if spec is None:
+            raise ToolError("no automation named %r" % name)
+        history = spec.get("history", [])
+        if not history:
+            return "no runs recorded for %r" % name
+        lines = ["Run history for %s (newest first):" % name]
+        for run in reversed(history):
+            usage = run["usage"]
+            lines.append("- %s to %s [%s] %s; %d step(s); %d in / %d out — %s"
+                         % (run["started_at"], run["finished_at"], run["status"],
+                            run["stop_reason"], run["steps"], usage["input"],
+                            usage["output"], run["summary"]))
+        return "\n".join(lines)
     if not specs:
         return "no automations defined in this project (.nexvora/automations/ is empty)"
     now = datetime.now()
@@ -2514,10 +3129,13 @@ def tool_list_automations(ctx):
     for spec in specs:
         when = "DUE NOW" if automation_is_due(spec, now) else \
             "next due %s" % automation_next_due(spec, now).isoformat(timespec="minutes")
-        lines.append("- %s [%s] schedule %s — %s; last run: %s"
+        history = spec.get("history", [])
+        outcome = "; outcome: %s" % history[-1]["status"] if history else ""
+        lines.append("- %s [%s] schedule %s — %s; last run: %s%s"
                      % (spec["name"],
                         "enabled" if spec.get("enabled", True) else "disabled",
-                        spec.get("schedule"), when, spec.get("last_run") or "never"))
+                        spec.get("schedule"), when, spec.get("last_run") or "never",
+                        outcome))
     return "\n".join(lines)
 
 
@@ -2534,7 +3152,7 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
     """Execute every due automation once through the normal agent loop.
 
     Appends one line per run to .nexvora/automations/logs/<name>.log and
-    stamps last_run in the spec — also on failure, so a broken job does
+    stores the last 50 runs and stamps last_run in the spec — also on failure, so a broken job does
     not hot-loop on every scheduler tick. A job that fails — with a
     ToolError or any unexpected exception — is recorded as an error and
     the remaining due jobs still run. Returns a list of
@@ -2545,11 +3163,16 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
     for spec in _load_automations(ctx):
         if not automation_is_due(spec, now):
             continue
-        messages = []
+        started_at = datetime.now()
+        stats = {"steps": 0, "usage": {"input": 0, "output": 0},
+                 "stop_reason": "error"}
         try:
-            final = agent_turn(provider, ctx, messages, spec["task"],
-                               max_steps=max_steps, system=system)
+            final = agent_turn(provider, ctx, [], spec["task"],
+                               max_steps=max_steps, system=system, stats=stats)
             status, summary = "ok", (final or "").strip()
+            stats["stop_reason"] = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+            if stats["stop_reason"] != TURN_COMPLETED:
+                status = "stopped"
         except ToolError as e:
             status, summary = "error", str(e)
         except Exception as e:
@@ -2561,13 +3184,22 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
             finish_background_tasks(ctx)
         stamp = now.isoformat(timespec="seconds")
         spec["last_run"] = stamp
+        entry = {
+            "name": spec["name"],
+            "started_at": started_at.isoformat(timespec="seconds"),
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "status": status,
+            "summary": " ".join(summary.split())[:300],
+            **stats,
+        }
+        spec["history"] = (spec.get("history", []) + [entry])[-50:]
         _save_automation(ctx, spec)
         log_path = _resolve(ctx, ".nexvora/automations/logs/%s.log" % spec["name"])
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write("%s [%s] schedule=%s status=%s — %s\n"
                      % (stamp, spec["name"], spec.get("schedule"), status,
-                        " ".join(summary.split())[:300]))
+                        entry["summary"]))
         results.append({"name": spec["name"], "status": status, "summary": summary})
     return results
 
@@ -2646,7 +3278,9 @@ def _run_hook(ctx, hook_name):
     if not cmd:
         return ""
     try:
-        proc = subprocess.run(cmd, shell=True, cwd=str(ctx.root),
+        argv, use_shell = _shell_invocation(ctx, cmd)
+        proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
+                              env=_child_env(ctx),
                               capture_output=True, text=True, timeout=60)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         return "\n[hook %s exit %d] %s" % (hook_name, proc.returncode, out[:800]) if out \
@@ -2655,8 +3289,119 @@ def _run_hook(ctx, hook_name):
         return "\n[hook %s failed: %s]" % (hook_name, e)
 
 
+def _bound_tool_output(ctx, name, result):
+    """Bound an oversized tool result at capture time (issue #22).
+
+    Results longer than `ctx.max_tool_output_chars` are written in full
+    to a spill file under the session directory, and the transcript
+    keeps the first and last chunk plus the spill path and total size,
+    so the model can read the middle back if it needs it. Results
+    within the limit pass through untouched.
+    """
+    limit = getattr(ctx, "max_tool_output_chars", None) or DEFAULT_MAX_TOOL_OUTPUT_CHARS
+    if len(result) <= limit:
+        return result
+    ctx._spill_seq += 1
+    spills = _session_dir() / "spills"
+    spills.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", name or "tool")
+    path = spills / ("%s-%d.txt" % (safe_name, ctx._spill_seq))
+    path.write_text(result, encoding="utf-8")
+    half = max(1, limit // 2)
+    return ("%s\n[... output truncated: %d chars total — full output saved to %s; "
+            "read it back if you need the middle ...]\n%s"
+            % (result[:half], len(result), path, result[-half:]))
+
+
+# Lifecycle hooks (issue #71): config-defined commands that fire at
+# tool, prompt and session boundaries, in the style of Claude Code's
+# hook system. The command receives one JSON event on stdin:
+#   {"hook_event_name": "PreToolUse", "tool_name": ..., "tool_input": ...}
+#   {"hook_event_name": "PostToolUse", "tool_name": ..., "tool_input": ...,
+#    "tool_response": ...}
+#   {"hook_event_name": "UserPromptSubmit", "prompt": ...}
+#   {"hook_event_name": "Stop", "stop_reason": ...}
+#   {"hook_event_name": "SessionStart", "cwd": ...}
+# A PreToolUse hook that exits with HOOK_BLOCK_EXIT_CODE (2) prevents
+# the call; its stderr is shown to the model as the reason. Any other
+# non-zero exit, a timeout, or a spawn failure never blocks the call
+# and never crashes the loop: it is warned about once per session and
+# (for PostToolUse) noted on the tool result. "after_write" is the
+# older hook above and keeps its own behaviour.
+HOOK_EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop",
+               "SessionStart")
+HOOK_BLOCK_EXIT_CODE = 2
+HOOK_TIMEOUT = 60  # seconds per hook invocation
+
+
+def _warn_hook_once(ctx, event, message):
+    """Warn about a failing hook once per session (issue #71)."""
+    warned = getattr(ctx, "_hook_warned", None)
+    if warned is None:
+        warned = ctx._hook_warned = set()
+    if event in warned:
+        return
+    warned.add(event)
+    try:
+        ctx.print_fn("warning: %s hook failed (%s)" % (event, message))
+    except Exception:
+        pass
+
+
+def run_lifecycle_hook(ctx, event, payload):
+    """Run the configured command for one lifecycle event (issue #71).
+
+    Returns {"blocked": bool, "reason": str, "output": str}. "blocked"
+    is True only for a PreToolUse hook exiting with
+    HOOK_BLOCK_EXIT_CODE; "reason" is its stderr (or stdout). A hook
+    that fails any other way returns blocked False and warns once via
+    _warn_hook_once — the loop never crashes on a hook. No configured
+    command returns {"blocked": False, "reason": "", "output": ""}.
+    """
+    cmd = (ctx.hooks or {}).get(event)
+    if not cmd:
+        return {"blocked": False, "reason": "", "output": ""}
+    event_payload = dict(payload)
+    event_payload.setdefault("hook_event_name", event)
+    try:
+        argv, use_shell = _shell_invocation(ctx, cmd)
+        proc = subprocess.run(
+            argv, shell=use_shell, cwd=str(ctx.root), env=_child_env(ctx),
+            input=json.dumps(event_payload),
+            capture_output=True, text=True, timeout=HOOK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _warn_hook_once(ctx, event, "timed out after %ds" % HOOK_TIMEOUT)
+        return {"blocked": False, "reason": "", "output": ""}
+    except Exception as e:
+        _warn_hook_once(ctx, event, str(e))
+        return {"blocked": False, "reason": "", "output": ""}
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode == HOOK_BLOCK_EXIT_CODE and event == "PreToolUse":
+        return {"blocked": True, "reason": err or out,
+                "output": out}
+    if proc.returncode != 0:
+        _warn_hook_once(ctx, event,
+                        "exit %d%s" % (proc.returncode,
+                                       (": " + err[:200]) if err else ""))
+    return {"blocked": False, "reason": "", "output": out}
+
+
 def run_tool(ctx, name, args):
     debug_log("tool", _describe_call(name, args or {}))
+    if not _tool_exposed(name) and (name in MCP_DISPATCH or name in TOOL_FUNCS):
+        # The model should never see these, but refuse a call to one anyway.
+        return ("error: tool %s is not enabled for this run "
+                "(see --allowed-tools / --disallowed-tools)" % name)
+    if check_permission(ctx, name, args) == "deny":
+        return ("error: denied by permission rule in "
+                ".nexvora/permissions.json: %s is not allowed here" % name)
+    pre = run_lifecycle_hook(ctx, "PreToolUse",
+                             {"tool_name": name, "tool_input": args or {}})
+    if pre["blocked"]:
+        return ("error: blocked by PreToolUse hook: %s"
+                % (pre["reason"] or "hook exited %d"
+                   % HOOK_BLOCK_EXIT_CODE))
     if name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
@@ -2665,51 +3410,91 @@ def run_tool(ctx, name, args):
         try:
             result = server.call(remote, args or {})
         except Exception as e:  # a dead server must never crash the loop
-            return "error: MCP call failed: %s" % e
-        if isinstance(result, str) and not result.startswith("error"):
-            # MCP output (tool results and any resource content returned
-            # through them) comes from an external server: label it.
-            return wrap_untrusted_content(name, result)
-        return result
-    fn = TOOL_FUNCS.get(name)
-    if fn is None:
-        return "error: unknown tool %s" % name
-    if ctx.plan_mode and name in WRITE_TOOLS:
-        return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
-                "writes, edits, shell commands and scaffolding unlock when the user "
-                "approves the plan (they toggle plan mode off)." % name)
-    try:
-        result = fn(ctx, **(args or {}))
-    except ToolError as e:
-        return "error: %s" % e
-    except TypeError as e:
-        return "error: bad arguments for %s: %s" % (name, e)
-    except Exception as e:  # a tool must never crash the loop
-        return "error: %s: %s" % (type(e).__name__, e)
-    if name in ("write_file", "edit_file") and not result.startswith("error"):
-        result += _run_hook(ctx, "after_write")
-    if name in UNTRUSTED_TOOLS and not result.startswith("error"):
-        result = wrap_untrusted_content(name, result)
+            result = "error: MCP call failed: %s" % e
+        else:
+            if isinstance(result, str) and not result.startswith("error"):
+                # MCP output (tool results and any resource content returned
+                # through them) comes from an external server: label it.
+                result = wrap_untrusted_content(name, result)
+    else:
+        fn = TOOL_FUNCS.get(name)
+        if fn is None:
+            return "error: unknown tool %s" % name
+        if ctx.plan_mode and name in WRITE_TOOLS:
+            return ("error: plan mode is ON — %s is blocked. Present your plan to the user; "
+                    "writes, edits, shell commands and scaffolding unlock when the user "
+                    "approves the plan (they toggle plan mode off)." % name)
+        # An "allow" rule skips the tool's own prompt (run_shell asks first):
+        # auto_yes is restored afterwards so one rule never leaks into the
+        # next call.
+        saved_auto_yes = ctx.auto_yes
+        if check_permission(ctx, name, args) == "allow":
+            ctx.auto_yes = True
+        try:
+            result = fn(ctx, **(args or {}))
+        except ToolError as e:
+            result = "error: %s" % e
+        except TypeError as e:
+            result = "error: bad arguments for %s: %s" % (name, e)
+        except Exception as e:  # a tool must never crash the loop
+            result = "error: %s: %s" % (type(e).__name__, e)
+        finally:
+            ctx.auto_yes = saved_auto_yes
+        if name in ("write_file", "edit_file") and not result.startswith("error"):
+            result += _run_hook(ctx, "after_write")
+        if name in UNTRUSTED_TOOLS and not result.startswith("error"):
+            result = wrap_untrusted_content(name, result)
+    post = run_lifecycle_hook(ctx, "PostToolUse",
+                              {"tool_name": name, "tool_input": args or {},
+                               "tool_response": result})
+    if post["output"]:
+        result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
 
-
 # --------------------------------------------------------------------------
-# MCP client (stdio transport, JSON-RPC 2.0, newline-delimited)
+# MCP client (JSON-RPC 2.0; stdio and remote HTTP transports)
 #
-# Servers are declared in .nexvora.json:
+# Servers are declared in .nexvora.json, one transport each:
 #   "mcp_servers": {"docs": {"command": ["npx", "-y", "some-mcp-server"],
 #                            "env": {"KEY": "value"},
-#                            "timeout": 30}}
+#                            "timeout": 30},
+#                   "remote": {"url": "https://mcp.example.com/mcp",
+#                              "transport": "streamable-http",  # or "sse"
+#                              "headers": {"Authorization": "Bearer ..."},
+#                              "timeout": 30}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
 # "timeout" is the per-call limit in seconds (default 60); a call that
 # exceeds it fails with a model-readable error naming the server and
-# tool. A crashed server is restarted once automatically; if it crashes
-# again it is marked down and its tools are withdrawn. Server stderr
-# goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
+# tool. A crashed stdio server is restarted once automatically; if it
+# crashes again it is marked down and its tools are withdrawn. Server
+# stderr goes to a per-server temp log (nexvora-mcp-<name>-stderr.log).
+# Remote servers use the same registration and dispatch: streamable
+# HTTP POSTs JSON-RPC to the URL and accepts a plain JSON reply or an
+# SSE stream of frames; the legacy "sse" transport opens a GET event
+# stream, learns the message endpoint from it, and POSTs requests
+# there. A non-200 response or a connection failure at startup skips
+# the server with a per-server error naming the URL and the status,
+# never a mid-turn surprise.
 # --------------------------------------------------------------------------
 
 
 MCP_DEFAULT_TIMEOUT = 60  # seconds per MCP call
+
+
+def _format_mcp_result(result):
+    """Render a tools/call result as model-facing text (shared by both
+    transports). Non-text content blocks are labelled, not dropped, and
+    a server-reported error is returned as an "error: ..." string."""
+    parts = []
+    for block in result.get("content", []):
+        if block.get("type") == "text":
+            parts.append(block.get("text", ""))
+        else:
+            parts.append("[%s content]" % block.get("type", "unknown"))
+    text = "\n".join(parts) if parts else "(no content returned)"
+    if result.get("isError"):
+        return "error: %s" % text
+    return _truncate(text)
 
 
 class McpServer:
@@ -2729,10 +3514,13 @@ class McpServer:
       down note includes.
     """
 
-    def __init__(self, name, command, env=None, timeout=None, print_fn=None):
+    def __init__(self, name, command, env=None, timeout=None, print_fn=None,
+                 env_allowlist=None, no_network=False):
         self.name = name
         self.command = command
         self.env = env
+        self.env_allowlist = list(env_allowlist or [])
+        self.no_network = bool(no_network)
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
         self.tools = []
@@ -2744,14 +3532,26 @@ class McpServer:
         self._start()
 
     def _start(self):
-        full_env = dict(os.environ)
+        # Scrubbed base environment (issue #14); the server's own
+        # configured "env" entries are applied on top, since the user
+        # wrote those for this server specifically.
+        full_env = scrubbed_env(self.env_allowlist)
         full_env.update(self.env or {})
+        command = list(self.command)
+        if self.no_network:
+            prefix = _no_network_prefix()
+            if not prefix:
+                raise ToolError(
+                    "--no-network is on, but outbound network access "
+                    "cannot be blocked on this platform (%s); MCP "
+                    "server %r was NOT started" % (sys.platform, self.name))
+            command = prefix + command
         self._stderr = open(self._stderr_path, "ab")
         try:
             # Own process group: shutdown can signal the server and any
             # children it spawned, without touching the agent itself.
             self.proc = subprocess.Popen(
-                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self._stderr, text=True, bufsize=1, env=full_env,
                 start_new_session=True)
         except Exception:
@@ -2914,16 +3714,8 @@ class McpServer:
                         "MCP server '%s' crashed again after restart; its "
                         "tools were withdrawn" % self.name)
                 raise
-        parts = []
-        for block in result.get("content", []):
-            if block.get("type") == "text":
-                parts.append(block.get("text", ""))
-            else:
-                parts.append("[%s content]" % block.get("type", "unknown"))
-        text = "\n".join(parts) if parts else "(no content returned)"
-        if result.get("isError"):
-            return "error: %s" % text
-        return _truncate(text)
+        parts = _format_mcp_result(result)
+        return parts
 
     def close(self):
         """Terminate the server process, escalating SIGTERM -> SIGKILL.
@@ -2984,24 +3776,378 @@ class McpServer:
                 pass
 
 
-def connect_mcp_servers(config, print_fn=print):
+MCP_HTTP_TRANSPORTS = ("streamable-http", "sse")
+
+
+class McpHttpServer:
+    """One remote MCP server: JSON-RPC 2.0 over HTTP (issue #63).
+
+    Two transports, selected by config ("transport"):
+    - "streamable-http" (default): POST each JSON-RPC message to the
+      URL and read the reply from the same response — either a plain
+      JSON body or a text/event-stream of frames. Notifications (no
+      id) expect a 202 with an empty body.
+    - "sse" (legacy): GET the URL once to open an event stream, learn
+      the message endpoint from its `endpoint` event, then POST each
+      JSON-RPC message there and read the matching reply off the
+      stream in a background thread (the same bounded-queue wait the
+      stdio transport uses).
+
+    The interface mirrors McpServer — connect(), call(), close(),
+    .tools, .down, .name — so registration and dispatch treat both
+    transports identically. There is no process to restart: a failed
+    call raises ToolError naming the server, the URL and (for HTTP
+    errors) the status, and run_tool turns it into a model-readable
+    error. A non-200 response or a connection failure during
+    connect() raises before any tool is registered, so
+    connect_mcp_servers reports it as a clear per-server startup
+    error and skips the server.
+    """
+
+    def __init__(self, name, url, transport="streamable-http", headers=None,
+                 timeout=None, print_fn=None):
+        if not isinstance(url, str) or not re.match(r"^https?://", url):
+            raise ToolError(
+                "MCP server '%s': url must be an http(s) URL, got %r"
+                % (name, url))
+        if transport not in MCP_HTTP_TRANSPORTS:
+            raise ToolError(
+                "MCP server '%s': transport must be one of %s, got %r"
+                % (name, ", ".join(MCP_HTTP_TRANSPORTS), transport))
+        self.name = name
+        self.url = url
+        self.transport = transport
+        self.headers = dict(headers or {})
+        self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
+        self.print_fn = print_fn or print
+        self.tools = []
+        self.down = False
+        self._id = 0
+        self._session_id = None
+        self._endpoint = None
+        self._events = queue.Queue()
+        self._stream = None
+        self._stream_thread = None
+        self._closed = False
+
+    # -- low-level HTTP -------------------------------------------------
+
+    def _http_headers(self, extra=None):
+        headers = {"User-Agent": "nexvora/%s" % VERSION}
+        headers.update(self.headers)
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _post(self, url, payload, accept="application/json, text/event-stream"):
+        """POST a JSON-RPC message; return (status, content_type, body, headers).
+
+        HTTP errors raise ToolError naming the server, the URL and the
+        status with a snippet of the body; transport errors name the
+        URL and the reason.
+        """
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers=self._http_headers({
+                "Content-Type": "application/json", "Accept": accept}))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = resp.read()
+                if resp.headers.get("Mcp-Session-Id"):
+                    self._session_id = resp.headers["Mcp-Session-Id"]
+                return (resp.status, resp.headers.get_content_type(),
+                        body, resp.headers)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:300]
+            raise ToolError(
+                "MCP '%s' HTTP %d from %s%s"
+                % (self.name, e.code, url,
+                   (": %s" % detail) if detail.strip() else ""))
+        except urllib.error.URLError as e:
+            raise ToolError("MCP '%s': cannot reach %s: %s"
+                            % (self.name, url, e.reason))
+        except (TimeoutError, socket.timeout) as e:
+            raise ToolError("MCP '%s': timed out reaching %s: %s"
+                            % (self.name, url, e))
+
+    @staticmethod
+    def _parse_sse(body):
+        """Parse an SSE body into a list of (event, data) pairs."""
+        frames = []
+        event = "message"
+        data_lines = []
+        for line in body.decode("utf-8", errors="replace").splitlines():
+            if line.startswith(":"):
+                continue  # comment / heartbeat
+            if line.startswith("event:"):
+                event = line[len("event:"):].strip() or "message"
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:"):].lstrip())
+            elif not line.strip():
+                if data_lines:
+                    frames.append((event, "\n".join(data_lines)))
+                    event = "message"
+                    data_lines = []
+        if data_lines:
+            frames.append((event, "\n".join(data_lines)))
+        return frames
+
+    @staticmethod
+    def _check_rpc(msg, rid, label):
+        """Validate one JSON-RPC response object and return its result."""
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            raise ToolError("MCP server sent a malformed response for %s"
+                            % label)
+        if msg.get("id") != rid:
+            raise ToolError("MCP server answered %s with the wrong id "
+                            "(got %r, want %r)" % (label, msg.get("id"), rid))
+        if "error" in msg:
+            raise ToolError("MCP '%s' error: %s" % (self.name, msg["error"]))
+        return msg.get("result") or {}
+
+    # -- streamable HTTP ------------------------------------------------
+
+    def _request_streamable(self, method, params, label):
+        self._id += 1
+        rid = self._id
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        is_notification = method == "notifications/initialized"
+        if not is_notification:
+            payload["id"] = rid
+        status, ctype, body, _headers = self._post(self.url, payload)
+        if is_notification:
+            if status not in (200, 202):
+                raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                                % (self.name, status, self.url, label))
+            return {}
+        if status not in (200, 202):
+            raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                            % (self.name, status, self.url, label))
+        if not body.strip():
+            raise ToolError(
+                "MCP '%s': empty response for %s from %s (the server "
+                "accepted the request but sent no reply)"
+                % (self.name, label, self.url))
+        if ctype == "text/event-stream":
+            for _event, data in self._parse_sse(body):
+                try:
+                    msg = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == rid:
+                    return self._check_rpc(msg, rid, label)
+            raise ToolError("MCP '%s': no response for %s in the SSE stream"
+                            % (self.name, label))
+        try:
+            msg = json.loads(body.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            raise ToolError("MCP '%s': non-JSON response for %s from %s"
+                            % (self.name, label, self.url))
+        return self._check_rpc(msg, rid, label)
+
+    # -- legacy SSE transport -------------------------------------------
+
+    def _ensure_sse_stream(self):
+        """Open the GET event stream once and learn the POST endpoint.
+
+        The stream is read by a background thread into self._events;
+        the `endpoint` event carries the URL requests are POSTed to.
+        """
+        if self._stream_thread is not None:
+            return
+        req = urllib.request.Request(
+            self.url, method="GET",
+            headers=self._http_headers({"Accept": "text/event-stream"}))
+        try:
+            self._stream = urllib.request.urlopen(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:300]
+            raise ToolError(
+                "MCP '%s' HTTP %d from %s%s"
+                % (self.name, e.code, self.url,
+                   (": %s" % detail) if detail.strip() else ""))
+        except urllib.error.URLError as e:
+            raise ToolError("MCP '%s': cannot reach %s: %s"
+                            % (self.name, self.url, e.reason))
+        if self._stream.status != 200:
+            raise ToolError("MCP '%s' HTTP %d from %s opening the SSE stream"
+                            % (self.name, self._stream.status, self.url))
+        self._stream_thread = threading.Thread(target=self._sse_read_loop,
+                                               daemon=True)
+        self._stream_thread.start()
+        deadline = time.monotonic() + self.timeout
+        while self._endpoint is None:
+            if not self._stream_thread.is_alive():
+                raise ToolError(
+                    "MCP '%s': SSE stream from %s closed before an "
+                    "endpoint event" % (self.name, self.url))
+            if time.monotonic() > deadline:
+                raise ToolError(
+                    "MCP '%s': no endpoint event from %s within %ds"
+                    % (self.name, self.url, self.timeout))
+            time.sleep(0.05)
+
+    def _sse_read_loop(self):
+        """Feed SSE frames from the GET stream into self._events.
+
+        `endpoint` frames set self._endpoint (urljoin handles relative
+        paths); `message` frames are queued as parsed JSON for
+        _request_sse. A None sentinel marks a closed stream.
+        """
+        try:
+            event = "message"
+            data_lines = []
+            for raw in self._stream:
+                line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event = line[len("event:"):].strip() or "message"
+                elif line.startswith("data:"):
+                    data_lines.append(line[len("data:"):].lstrip())
+                elif not line.strip() and data_lines:
+                    data = "\n".join(data_lines)
+                    data_lines = []
+                    if event == "endpoint":
+                        from urllib.parse import urljoin
+                        self._endpoint = urljoin(self.url, data.strip())
+                    else:
+                        try:
+                            self._events.put(json.loads(data))
+                        except json.JSONDecodeError:
+                            pass
+                    event = "message"
+        except Exception:
+            pass
+        finally:
+            self._events.put(None)
+
+    def _request_sse(self, method, params, label):
+        self._ensure_sse_stream()
+        self._id += 1
+        rid = self._id
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        is_notification = method == "notifications/initialized"
+        if not is_notification:
+            payload["id"] = rid
+        status, _ctype, _body, _headers = self._post(
+            self._endpoint, payload, accept="application/json")
+        if status not in (200, 202):
+            raise ToolError("MCP '%s' HTTP %d from %s during %s"
+                            % (self.name, status, self._endpoint, label))
+        if is_notification:
+            return {}
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, self.timeout, label))
+            try:
+                msg = self._events.get(timeout=remaining)
+            except queue.Empty:
+                raise ToolError(
+                    "MCP server '%s' timed out after %ds waiting for %s"
+                    % (self.name, self.timeout, label))
+            if msg is None:
+                raise ToolError("MCP server '%s' closed the connection"
+                                % self.name)
+            if not isinstance(msg, dict) or msg.get("id") != rid:
+                continue
+            return self._check_rpc(msg, rid, label)
+
+    # -- shared interface (mirrors McpServer) --------------------------
+
+    def _request(self, method, params=None, timeout=None, label="request"):
+        if timeout is not None:
+            saved, self.timeout = self.timeout, timeout
+            try:
+                return self._dispatch_request(method, params, label)
+            finally:
+                self.timeout = saved
+        return self._dispatch_request(method, params, label)
+
+    def _dispatch_request(self, method, params, label):
+        if self.transport == "sse":
+            return self._request_sse(method, params, label)
+        return self._request_streamable(method, params, label)
+
+    def connect(self):
+        self._request("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "nexvora", "version": VERSION},
+        })
+        self._request("notifications/initialized")
+        result = self._request("tools/list")
+        self.tools = result.get("tools", [])
+        return self.tools
+
+    def call(self, tool, args):
+        if self.down:
+            return ("error: MCP server '%s' is down — its tools were "
+                    "withdrawn" % self.name)
+        label = "tool '%s'" % tool
+        result = self._request("tools/call",
+                               {"name": tool, "arguments": args},
+                               label=label)
+        return _format_mcp_result(result)
+
+    def close(self):
+        """Close the SSE stream (if any). Returns "closed"; safe to call
+        twice. Streamable-HTTP servers hold no connection between calls,
+        so there is nothing else to release."""
+        if self._closed:
+            return "closed"
+        self._closed = True
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        return "closed"
+
+
+def connect_mcp_servers(config, print_fn=print, no_network=False,
+                        shell_env_allowlist=None):
     """Spawn every configured MCP server and register its tools.
 
-    Returns the list of live McpServer objects. A server that fails to
-    start is reported and skipped — it never blocks the session. Each
-    server takes an optional "timeout" (seconds per call, default 60).
+    Returns the list of live McpServer/McpHttpServer objects. A server
+    that fails to start is reported and skipped — it never blocks the
+    session. Each server takes an optional "timeout" (seconds per call,
+    default 60); remote servers take "url" (+ "transport" and
+    "headers") instead of "command".
     """
     servers = []
     for name, cfg in (config.get("mcp_servers") or {}).items():
-        command = (cfg or {}).get("command")
-        if not command:
-            print_fn("MCP '%s': no command configured — skipped" % name)
-            continue
+        cfg = cfg or {}
         server = None
         try:
-            server = McpServer(name, command, (cfg or {}).get("env"),
-                               timeout=(cfg or {}).get("timeout"),
-                               print_fn=print_fn)
+            if cfg.get("url") and no_network:
+                print_fn("MCP '%s': remote server skipped — "
+                         "--no-network is on" % name)
+                continue
+            if cfg.get("url"):
+                server = McpHttpServer(
+                    name, cfg["url"],
+                    transport=cfg.get("transport") or "streamable-http",
+                    headers=cfg.get("headers"),
+                    timeout=cfg.get("timeout"), print_fn=print_fn)
+            elif cfg.get("command"):
+                server = McpServer(name, cfg["command"], cfg.get("env"),
+                                   timeout=cfg.get("timeout"),
+                                   print_fn=print_fn,
+                                   env_allowlist=shell_env_allowlist,
+                                   no_network=no_network)
+            else:
+                print_fn("MCP '%s': no command or url configured — skipped"
+                         % name)
+                continue
             tools = server.connect()
         except Exception as e:
             print_fn("MCP '%s': failed to start (%s) — skipped" % (name, e))
@@ -3203,19 +4349,124 @@ def debug_log(event, detail=""):
         pass
 
 
-def _http_json(url, payload, headers, timeout=300, retries=3):
+# Provider error classes (fixes #82). A provider failure is classified
+# into one of these kinds so the user can tell "your key is wrong" from
+# "you are rate-limited" from "the conversation overflowed the model" —
+# the response each one needs differs completely.
+PROVIDER_ERROR_KINDS = ("auth", "rate-limit", "context-overflow",
+                        "model-not-found", "network", "unknown")
+
+# kind -> (one-line human explanation, concrete next step)
+PROVIDER_ERROR_HELP = {
+    "auth": ("The provider rejected the API key.",
+             "Check the key for this provider (docs/providers.md) and retry."),
+    "rate-limit": ("The provider rate-limited the request.",
+                   "Wait a minute and retry."),
+    "context-overflow": ("The conversation no longer fits the model's "
+                         "context window.",
+                         "Run /compact to shrink the conversation, then retry."),
+    "model-not-found": ("The provider does not know this model.",
+                        "Pick another model with --model or in the project config."),
+    "network": ("The provider could not be reached.",
+                "Check the network connection and retry."),
+    "unknown": ("The provider returned an error.",
+                "Retry the turn; if it repeats, see docs/providers.md "
+                "troubleshooting."),
+}
+
+# Body fragments that mark a context-overflow, across providers:
+# OpenAI `context_length_exceeded`, Anthropic "prompt is too long",
+# Gemini "exceeds the maximum number of tokens".
+_CONTEXT_MARKERS = ("context_length_exceeded", "maximum context length",
+                    "context length", "too many tokens", "input too long",
+                    "prompt is too long", "exceeds the maximum",
+                    "context window")
+
+
+def classify_provider_error(status=None, body="", exc=None):
+    """Classify a provider failure from its HTTP status and error body.
+
+    `status` is the HTTP status (None when the request never got one),
+    `body` the response body (or the exception text), `exc` the raised
+    exception. Covers the recorded error shapes of all providers:
+    Anthropic (`authentication_error`, `rate_limit_error`, "prompt is too
+    long"), OpenAI (`context_length_exceeded`, "model ... does not
+    exist", `insufficient_quota`), Gemini (`RESOURCE_EXHAUSTED`,
+    "exceeds the maximum"). A URLError is a network failure. Anything
+    unrecognised is "unknown" — never guessed at.
+    """
+    if isinstance(exc, urllib.error.URLError):
+        return "network"
+    text = (body or "").lower()
+    if (status in (401, 403) or "invalid api key" in text
+            or "invalid x-api-key" in text or "authentication" in text
+            or "unauthorized" in text):
+        return "auth"
+    if (status == 429 or "rate limit" in text or "rate_limit" in text
+            or "too many requests" in text or "resource_exhausted" in text
+            or "insufficient_quota" in text or "quota" in text):
+        return "rate-limit"
+    if ("model_not_found" in text or "model not found" in text
+            or "does not exist" in text):
+        return "model-not-found"
+    if any(marker in text for marker in _CONTEXT_MARKERS):
+        return "context-overflow"
+    return "unknown"
+
+
+def format_provider_error(kind, detail=""):
+    """One-line human rendering of a classified provider error."""
+    explanation, next_step = PROVIDER_ERROR_HELP.get(
+        kind, PROVIDER_ERROR_HELP["unknown"])
+    msg = "provider error (%s): %s" % (kind, explanation)
+    if detail:
+        msg += " (%s)" % detail
+    return msg + " Next step: %s" % next_step
+
+
+class ProviderError(ToolError):
+    """A provider failure classified into a user-actionable kind.
+
+    A ToolError subclass, so existing `except ToolError` handling keeps
+    working; `.kind` is one of PROVIDER_ERROR_KINDS and the message is
+    the one-line explanation plus the concrete next step.
+    """
+
+    def __init__(self, kind, detail=""):
+        self.kind = kind if kind in PROVIDER_ERROR_KINDS else "unknown"
+        self.detail = detail or ""
+        super().__init__(format_provider_error(self.kind, self.detail))
+
+
+def _http_json(url, payload, headers, timeout=300, retries=3, budget=None):
     """POST JSON with retry on transient failures (429 / 5xx / network).
 
     Backoff: 1s, 2s, 4s between attempts, raised to the server's
     Retry-After when present, capped at RETRY_MAX_DELAY, plus jitter.
     Set NEXVORA_DEBUG to see each retry and its wait reason on stderr.
     A 4xx other than 429 is a real error (bad key, bad request) and is
-    raised immediately.
+    raised immediately. Failures raise ProviderError, classified into
+    auth / rate-limit / context-overflow / model-not-found / network /
+    unknown (see classify_provider_error) with the next step in the
+    message.
+
+    Bounded stall: `budget` (seconds, default PROVIDER_CALL_BUDGET) is an
+    overall deadline across every attempt and backoff of this call. Each
+    attempt's socket timeout is clipped to the time left, and no retry is
+    started or slept for once the deadline has passed, so a black-holed
+    endpoint fails within about `budget` seconds instead of
+    (retries + 1) x timeout plus backoff.
     """
+    if budget is None:
+        budget = PROVIDER_CALL_BUDGET
+    deadline = time.monotonic() + budget
     last_err = None
     debug_log("provider request", "POST %s headers=%s"
               % (url, ",".join(sorted(headers))))
     for attempt in range(retries + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and last_err is not None:
+            break
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json",
@@ -3223,14 +4474,16 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
         retry_after = None
         reason = "network error"
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=max(0.001, min(timeout, remaining))) as resp:
                 try:
                     data = json.loads(resp.read().decode("utf-8"))
                 except (json.JSONDecodeError, UnicodeDecodeError) as e:
                     # A 200 with a non-JSON body (e.g. an HTML error page
                     # from a proxy) is a provider error, not a crash:
                     # retrying cannot help, so fail cleanly at once.
-                    raise ToolError(
+                    raise ProviderError(
+                        "unknown",
                         "provider returned invalid JSON: %s" % e)
                 debug_log("provider response", "ok")
                 return data
@@ -3238,8 +4491,10 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
             body = e.read().decode("utf-8", errors="replace")[:600]
             if e.code != 429 and e.code < 500:
                 debug_log("provider response", "error HTTP %d" % e.code)
-                raise ToolError("provider HTTP %d: %s" % (e.code, body))
-            last_err = ToolError("provider HTTP %d: %s" % (e.code, body))
+                raise ProviderError(classify_provider_error(e.code, body),
+                                    "provider HTTP %d: %s" % (e.code, body))
+            last_err = ProviderError(classify_provider_error(e.code, body),
+                                     "provider HTTP %d: %s" % (e.code, body))
             debug_log("provider response", "error HTTP %d" % e.code)
             header = e.headers.get("Retry-After") if e.headers else None
             retry_after = _parse_retry_after(header)
@@ -3248,9 +4503,14 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
                 reason += ", Retry-After honoured"
         except urllib.error.URLError as e:
             debug_log("provider response", "error unreachable")
-            last_err = ToolError("provider unreachable: %s" % e.reason)
+            last_err = ProviderError(
+                "network", "provider unreachable: %s" % e.reason)
         if attempt < retries:
             delay = _retry_delay(attempt, retry_after)
+            if time.monotonic() + delay >= deadline:
+                _retry_log("no retry: call budget of %.0fs exhausted (%s)"
+                           % (budget, reason))
+                break
             _retry_log("retry %d/%d after %.2fs (%s)"
                        % (attempt + 1, retries, delay, reason))
             time.sleep(delay)
@@ -3267,9 +4527,11 @@ def _http_sse(url, payload, headers, timeout=300):
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")[:600]
-        raise ToolError("provider HTTP %d: %s" % (e.code, body))
+        raise ProviderError(classify_provider_error(e.code, body),
+                            "provider HTTP %d: %s" % (e.code, body))
     except urllib.error.URLError as e:
-        raise ToolError("provider unreachable: %s" % e.reason)
+        raise ProviderError(
+            "network", "provider unreachable: %s" % e.reason)
     with resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -3297,13 +4559,45 @@ def _spec_schema(t):
     return t.get("properties", {}), t.get("required", [])
 
 
-def all_tool_specs():
-    """Built-in specs plus any dynamically registered (MCP) tools."""
-    return TOOL_SPECS + DYNAMIC_TOOLS
-
-
 DYNAMIC_TOOLS = []   # specs registered at runtime (MCP servers)
 MCP_DISPATCH = {}    # full tool name -> (McpServer, remote tool name)
+
+# Per-run tool restriction (--allowed-tools / --disallowed-tools). Set once by
+# main(). It is process-wide, like DYNAMIC_TOOLS, so sub-agents share it.
+# TOOL_ALLOW None means every tool is a candidate.
+TOOL_ALLOW = None
+TOOL_DENY = frozenset()
+
+
+def set_tool_policy(allowed=None, disallowed=()):
+    global TOOL_ALLOW, TOOL_DENY
+    TOOL_ALLOW = None if allowed is None else frozenset(allowed)
+    TOOL_DENY = frozenset(disallowed or ())
+
+
+def _tool_exposed(name):
+    if TOOL_ALLOW is not None and name not in TOOL_ALLOW:
+        return False
+    return name not in TOOL_DENY
+
+
+def all_tool_specs():
+    """Built-in specs plus any dynamically registered (MCP) tools, minus
+    whatever the run's --allowed-tools / --disallowed-tools exclude."""
+    return [t for t in TOOL_SPECS + DYNAMIC_TOOLS if _tool_exposed(t["name"])]
+
+
+def parse_tool_names(text, flag):
+    """Split a comma-separated --allowed-tools / --disallowed-tools value.
+    Every name must be a known built-in or a connected MCP tool."""
+    names = [n.strip() for n in (text or "").split(",") if n.strip()]
+    if not names:
+        raise ToolError("%s needs at least one tool name" % flag)
+    known = {t["name"] for t in TOOL_SPECS + DYNAMIC_TOOLS}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        raise ToolError("%s: unknown tool(s): %s" % (flag, ", ".join(unknown)))
+    return names
 
 
 class AnthropicProvider:
@@ -3379,6 +4673,15 @@ class AnthropicProvider:
         text, calls = "", []
         usage = {"input": 0, "output": 0}
         cur = None
+
+        def _flush(block):
+            args, err = _decode_call_args(block["args_str"])
+            call = {"id": block["id"], "name": block["name"], "args": args}
+            if err:
+                call["args_error"] = err
+                call["args_raw"] = block["args_str"]
+            calls.append(call)
+
         for ev in events:
             kind = ev.get("type")
             if kind == "message_start":
@@ -3399,17 +4702,27 @@ class AnthropicProvider:
                     cur["args_str"] += d.get("partial_json", "")
             elif kind == "content_block_stop":
                 if cur is not None:
-                    args, err = _decode_call_args(cur["args_str"])
-                    call = {"id": cur["id"], "name": cur["name"], "args": args}
-                    if err:
-                        call["args_error"] = err
-                        call["args_raw"] = cur["args_str"]
-                    calls.append(call)
+                    _flush(cur)
                     cur = None
             elif kind == "message_delta":
                 u = ev.get("usage") or {}
                 if u.get("output_tokens"):
                     usage["output"] = u["output_tokens"]
+            elif kind == "error":
+                # A mid-stream provider failure (e.g. overloaded_error)
+                # must not come back as a completed turn with partial text.
+                err = ev.get("error") or {}
+                raise ToolError("provider error: %s: %s"
+                                % (err.get("type", "error"),
+                                   err.get("message", "stream failed")))
+        if cur is not None:
+            # Stream ended with a tool call still in progress (connection
+            # cut, no content_block_stop / message_stop): never silently
+            # drop the call. Flush it like the OpenAI parser does — a
+            # complete JSON executes normally, an incomplete one surfaces
+            # as args_error so the loop requeries instead of proceeding
+            # as if the model said nothing (issue #170).
+            _flush(cur)
         return {"text": text, "tool_calls": calls, "usage": usage}
 
     def chat_stream(self, system, messages, on_text):
@@ -3488,6 +4801,12 @@ class OpenAIProvider:
         text, usage = "", {"input": 0, "output": 0}
         pending = {}  # index -> {id, name, args_str}
         for ev in events:
+            if ev.get("error"):
+                # An event with an error field and no choices is a provider
+                # failure, not an empty chunk — surface it, don't swallow it.
+                err = ev["error"] or {}
+                raise ToolError("provider error: %s"
+                                % (err.get("message") or err))
             if ev.get("usage"):
                 usage = {"input": ev["usage"].get("prompt_tokens", 0),
                          "output": ev["usage"].get("completion_tokens", 0)}
@@ -3581,6 +4900,12 @@ class GeminiProvider:
         return contents
 
     def _parse(self, data):
+        if data.get("error"):
+            # Gemini error payloads (streamed or not) carry no candidates;
+            # surface the provider's message instead of an empty turn.
+            err = data["error"] or {}
+            raise ToolError("provider error: %s"
+                            % (err.get("message") or err))
         cand = (data.get("candidates") or [{}])[0]
         parts = (cand.get("content") or {}).get("parts") or []
         text, calls = "", []
@@ -3853,7 +5178,7 @@ _COMPACT_SYSTEM = (
 
 
 def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
-                     keep_head=2, keep_tail=10, focus=""):
+                     keep_head=2, keep_tail=10, focus="", force=False):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
 
@@ -3862,8 +5187,12 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     an assistant tool-call whose results were summarised away. If the
     provider call fails, a structural digest is used instead — compaction
     must never break the turn. Returns True when compaction happened.
+
+    With force=True the budget check is skipped: a provider that reports
+    context-overflow has a stricter effective limit than our estimate,
+    so the transcript must shrink even when it looks inside budget.
     """
-    if _estimate_tokens(messages) <= budget:
+    if _estimate_tokens(messages) <= budget and not force:
         return False
     if len(messages) <= keep_head + keep_tail + 2:
         return False
@@ -3930,19 +5259,27 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
-def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
+def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
+               stats=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
     Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
     the agent finishes its turn normally, "step_cap" when it stops after
     ``max_steps`` without finishing, "malformed_call" when tool calls stay
     unparseable after MAX_REQUERIES requeries (``ctx.last_turn_requeries``
-    counts the requeries made this turn). Provider failures raise (ToolError or
-    the provider's own exception) and leave the outcome unset.
+    counts the requeries made this turn). Provider failures raise (ToolError
+    or the provider's own exception) and leave the outcome unset — except
+    a context-overflow (ProviderError kind "context-overflow"), which
+    compacts the conversation and retries the call once instead of
+    ending the turn at a dead end.
     """
     ctx.provider = provider
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
+    # Lifecycle hook (issue #71): the prompt is submitted to the model
+    # only after this fires; a failing hook warns once and never blocks
+    # the turn (only PreToolUse can block, and only a tool call).
+    run_lifecycle_hook(ctx, "UserPromptSubmit", {"prompt": user_text})
     # Conversation checkpoint for this turn (fixes #10): snapshot the
     # message state and file-checkpoint seq before the turn starts, so
     # /rewind can undo the whole turn, files included.
@@ -3953,9 +5290,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     final_text = ""
     usage_in = usage_out = 0
     budget = _context_budget(provider)
+    overflow_retried = False
     if os.environ.get("NEXVORA_DEBUG"):
         print("context budget: %d tokens" % budget, file=sys.stderr)
-    for _ in range(max_steps):
+    for step in range(max_steps):
+        if stats is not None:
+            stats["steps"] = step + 1
         _guard_context(messages, budget)
         if _estimate_tokens(messages) > budget:
             _compact_context(provider, system or SYSTEM_PROMPT, messages,
@@ -3964,23 +5304,44 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         streamed = {"shown": False}
         stream_fn = getattr(ctx, "stream_fn", None)
         chat_stream = getattr(provider, "chat_stream", None)
-        if chat_stream is not None and stream_fn is not None:
-            def _on_text(chunk):
-                streamed["shown"] = True
-                stream_fn(chunk)
-            try:
-                resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
-                if streamed["shown"]:
-                    stream_fn("\n")
-            except Exception as e:
-                if streamed["shown"]:
-                    raise ToolError("stream interrupted: %s" % e)
-                resp = None  # nothing shown yet — fall back to a plain call
-        if resp is None:
-            resp = provider.chat(system or SYSTEM_PROMPT, messages)
+        try:
+            if chat_stream is not None and stream_fn is not None:
+                def _on_text(chunk):
+                    streamed["shown"] = True
+                    stream_fn(chunk)
+                try:
+                    resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
+                    if streamed["shown"]:
+                        stream_fn("\n")
+                except ProviderError:
+                    if streamed["shown"]:
+                        raise  # already shown: keep the classified error
+                    resp = None  # nothing shown yet — fall back to a plain call
+                except Exception as e:
+                    if streamed["shown"]:
+                        raise ToolError("stream interrupted: %s" % e)
+                    resp = None  # nothing shown yet — fall back to a plain call
+            if resp is None:
+                resp = provider.chat(system or SYSTEM_PROMPT, messages)
+        except ProviderError as e:
+            if (e.kind == "context-overflow" and not overflow_retried
+                    and _compact_context(provider, system or SYSTEM_PROMPT,
+                                         messages, budget=budget, force=True)):
+                # The provider's effective limit is stricter than our
+                # estimate, so compact even though the transcript looks
+                # inside budget — then retry the call once.
+                overflow_retried = True
+                ctx.print_fn("(context overflow — compacted the conversation "
+                             "and retrying; /compact shrinks it any time)")
+                continue
+            raise
         u = resp.get("usage") or {}
         usage_in += u.get("input", 0)
         usage_out += u.get("output", 0)
+        ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
+        ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
+        if stats is not None:
+            stats["usage"] = {"input": usage_in, "output": usage_out}
         msg = {"role": "assistant", "content": resp["text"]}
         if resp["tool_calls"]:
             msg["tool_calls"] = resp["tool_calls"]
@@ -4004,6 +5365,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
             else:
                 ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
                 result = run_tool(ctx, tc["name"], tc["args"])
+                result = _bound_tool_output(ctx, tc["name"], result)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
         if malformed:
@@ -4023,26 +5385,101 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         ctx.print_fn("(stopped after %d steps)" % max_steps)
     if usage_in or usage_out:
         ctx.print_fn("[tokens: %d in / %d out]" % (usage_in, usage_out))
+    # Lifecycle hook (issue #71): the turn is over — completed, step
+    # cap, or malformed-call stop. Provider errors raise out of here
+    # before this point, so Stop fires only for a finished turn.
+    run_lifecycle_hook(ctx, "Stop",
+                       {"stop_reason": ctx.last_turn_outcome})
     return final_text
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
-               "allow_shell", "hooks", "mcp_servers", "require_prior_read"}
+               "allow_shell", "hooks", "mcp_servers", "require_prior_read",
+               "max_tool_output_chars", "shell_env_allowlist", "no_network"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
+# User-level memory lives in the app's config home (~/.nexvora, where
+# sessions live too) — the platform equivalent of the ~/.hukix the
+# issue names, until the Nexvora -> Hukix rename (#97) lands.
+USER_MEMORY_DIR = ".nexvora"
+
+
+def _memory_file_in(directory):
+    """The first of NEXVORA.md / AGENTS.md / CLAUDE.md in a directory."""
+    for name in MEMORY_FILES:
+        p = Path(directory) / name
+        if p.is_file():
+            return p
+    return None
+
+
+def load_memory_files(root):
+    """Memory files for a project, in load order (fixes #51).
+
+    Returns a list of (label, text): the user-level file first
+    (~/.nexvora/NEXVORA.md etc., so cross-project preferences apply
+    everywhere), then one file per ancestor directory from the
+    filesystem root down to ``root`` — nearer directories later, so
+    they win on conflicts. Each directory contributes the first of
+    NEXVORA.md / AGENTS.md / CLAUDE.md found there; a file reached by
+    two paths (e.g. the project root inside the home directory) loads
+    once. Each file's @imports are expanded and its text capped at
+    12000 chars, as load_memory always did. The loaded set is
+    debug-logged so the order is visible with --verbose / --debug-file.
+    """
+    found = []
+    seen = set()
+
+    def _add(path, label):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved in seen:
+            return
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        seen.add(resolved)
+        found.append((label, expand_memory_imports(
+            text, path.parent, {resolved})[:12000]))
+
+    user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
+    if user_file is not None:
+        _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    root_path = Path(root).resolve()
+    for directory in reversed([root_path, *root_path.parents]):
+        candidate = _memory_file_in(directory)
+        if candidate is None:
+            continue
+        # Label relative to the project root, so a parent file reads
+        # as ../AGENTS.md and the project file as NEXVORA.md.
+        label = os.path.relpath(candidate, root_path)
+        _add(candidate, label)
+    if found:
+        debug_log("memory", "loaded: " + ", ".join(
+            label for label, _ in found))
+    else:
+        debug_log("memory", "loaded: (none)")
+    return found
+
 
 def load_memory(root):
-    """Project memory: the first of NEXVORA.md / AGENTS.md / CLAUDE.md found."""
-    for name in MEMORY_FILES:
-        p = Path(root) / name
-        if p.is_file():
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            return name, expand_memory_imports(text, p.parent, {p.resolve()})[:12000]
-    return None, ""
+    """Project memory, composed hierarchically (see load_memory_files).
+
+    Returns (name, text) as before: name lists every loaded file in
+    load order, text joins them under per-file headers, so a single
+    project file still reads exactly like it used to.
+    """
+    entries = load_memory_files(root)
+    if not entries:
+        return None, ""
+    name = ", ".join(label for label, _ in entries)
+    text = "\n\n".join("--- %s ---\n%s" % (label, body)
+                       for label, body in entries)
+    return name, text
 
 
 _IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
@@ -4131,18 +5568,37 @@ def _deserialize_file_checkpoints(entries):
 
 
 def save_session(name, messages, root=None, checkpoints=None,
-                 file_checkpoints=None, todos=None):
+                 file_checkpoints=None, todos=None, provider=None,
+                 model=None, usage=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
+    # provider/model/usage (issue #55) are recorded so a transcript
+    # export can show them in its header. Sessions saved before this
+    # have no such keys; the exporter reports them as not recorded
+    # rather than inventing values.
     payload = {"version": VERSION, "messages": messages,
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
+               "provider": provider or None,
+               "model": model or None,
+               "usage": ({"input": int(usage.get("input") or 0),
+                          "output": int(usage.get("output") or 0)}
+                         if isinstance(usage, dict) else None),
                "checkpoints": copy.deepcopy(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints),
                "todos": copy.deepcopy(todos or [])}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
+
+
+def _session_save_kwargs(ctx, provider=None):
+    """provider/model/usage kwargs for save_session from live state."""
+    provider = provider if provider is not None else getattr(ctx, "provider", None)
+    return {"provider": getattr(provider, "name", None),
+            "model": getattr(provider, "model", None),
+            "usage": {"input": getattr(ctx, "usage_input", 0),
+                      "output": getattr(ctx, "usage_output", 0)}}
 
 
 def load_session_data(name):
@@ -4181,6 +5637,10 @@ def restore_session_checkpoints(ctx, data):
         data.get("file_checkpoints"))
     ctx._file_checkpoint_seq = max(
         [seq for seq, _path, _old in ctx.checkpoints] or [0])
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        ctx.usage_input = int(usage.get("input") or 0)
+        ctx.usage_output = int(usage.get("output") or 0)
     todos = []
     for item in data.get("todos") or []:
         if not isinstance(item, dict) or "text" not in item:
@@ -4191,6 +5651,120 @@ def restore_session_checkpoints(ctx, data):
         todos.append({"text": str(item["text"]), "status": status})
     ctx.todos = todos
 
+
+# --------------------------------------------------------------------------
+# Session transcript export (issue #55)
+# --------------------------------------------------------------------------
+
+EXPORT_TRUNCATE_CHARS = 2000
+
+
+def _export_text(value):
+    """One rendered string for an export: display-clean and redacted."""
+    if value is None:
+        text = ""
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, indent=2, default=str)
+    return _redact_secrets(strip_untrusted_markers(text))
+
+
+def _md_fence(text, info=""):
+    """A fenced code block whose fence outlasts any backticks inside."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return "%s%s\n%s\n%s" % (fence, info, text, fence)
+
+
+def _truncate_for_export(text):
+    """(shown, note): cap long tool output, saying what was cut."""
+    if len(text) <= EXPORT_TRUNCATE_CHARS:
+        return text, ""
+    return (text[:EXPORT_TRUNCATE_CHARS],
+            "\n\n> … truncated (%d chars total; showing first %d)"
+            % (len(text), EXPORT_TRUNCATE_CHARS))
+
+
+def render_session_markdown(data, name=None):
+    """Render a saved-session payload as a Markdown transcript (#55).
+
+    Pure function of the payload, so the selftest can snapshot it
+    without a live session. Every rendered string passes through
+    _export_text (untrusted markers stripped, secrets redacted).
+    Long tool results and tool-call arguments are truncated with a
+    note. Header fields the payload does not carry (sessions saved
+    before provider/model/usage were recorded) say so plainly.
+    """
+    data = data if isinstance(data, dict) else {}
+    usage = data.get("usage")
+    lines = ["# Session transcript — %s" % _export_text(name or "session"),
+             "",
+             "- Date: %s" % _export_text(data.get("saved_at") or "unknown"),
+             "- Provider: %s" % _export_text(data.get("provider") or "unknown"),
+             "- Model: %s" % _export_text(data.get("model") or "unknown"),
+             "- Project: %s" % _export_text(data.get("root") or "unknown")]
+    if isinstance(usage, dict):
+        lines.append("- Usage: %d input tokens, %d output tokens"
+                     % (int(usage.get("input") or 0),
+                        int(usage.get("output") or 0)))
+        # No price table exists in this repo, so no dollar figure is
+        # invented here; token totals are the recorded cost basis.
+        lines.append("- Cost: not recorded (no price table)")
+    else:
+        lines.append("- Usage: not recorded")
+        lines.append("- Cost: not recorded")
+    lines.append("")
+    for message in data.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role") or "message"
+        content = _export_text(message.get("content"))
+        if role == "user":
+            lines += ["## User", "", content, ""]
+        elif role == "assistant":
+            lines += ["## Assistant", ""]
+            if content.strip():
+                lines += [content, ""]
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                lines += ["### Tool call: `%s`"
+                          % _export_text(call.get("name") or "tool"), ""]
+                args = _export_text(call.get("args"))
+                shown, note = _truncate_for_export(args)
+                lines += [_md_fence(shown, "json") + note, ""]
+                if call.get("args_error"):
+                    lines += ["> Malformed call (not run): %s"
+                              % _export_text(call["args_error"]), ""]
+        elif role == "tool":
+            lines += ["### Tool result: `%s`"
+                      % _export_text(message.get("name") or "tool"), ""]
+            shown, note = _truncate_for_export(content)
+            lines += [_md_fence(shown) + note, ""]
+        else:
+            lines += ["## %s" % _export_text(str(role).title()), "",
+                      content, ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_session(name, output=None):
+    """`nexvora sessions export <name>`: Markdown to stdout or a file.
+
+    Returns 0 on success, 2 when no such saved session exists.
+    """
+    data = load_session_data(name)
+    if data is None:
+        print("error: no saved session named %s" % (name or "last"),
+              file=sys.stderr)
+        return 2
+    text = render_session_markdown(data, name=name or "last")
+    if output:
+        Path(output).write_text(text, encoding="utf-8")
+        print("Exported to %s" % output)
+    else:
+        sys.stdout.write(text)
+    return 0
 
 def latest_session_for_root(root):
     """(name, messages) of the newest session saved for root, or None.
@@ -4328,7 +5902,8 @@ Be specific and brief. Do not invent issues to fill the list: an honest "no find
 
 def _git(root, args):
     proc = subprocess.run(["git", "-C", str(root)] + args,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60,
+                          env=scrubbed_env())
     if proc.returncode != 0:
         raise ToolError("git %s failed: %s" % (args[0], proc.stderr.strip()[:300]))
     return proc.stdout
@@ -4362,7 +5937,8 @@ def run_review(provider, ctx, base=""):
             try:
                 out = subprocess.run(
                     [sys.executable, scanner, str(ctx.root / f)],
-                    capture_output=True, text=True, timeout=120)
+                    capture_output=True, text=True, timeout=120,
+                    env=_child_env(ctx))
                 if out.stdout.strip():
                     scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
             except Exception:
@@ -4436,7 +6012,7 @@ def validate_config_data(data, path=".nexvora.json"):
         value = data["model"]
         if not isinstance(value, str) or not value.strip():
             error("model", "a non-empty string", value)
-    for key in ("max_steps", "shell_timeout"):
+    for key in ("max_steps", "shell_timeout", "max_tool_output_chars"):
         if key in data:
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -4451,13 +6027,27 @@ def validate_config_data(data, path=".nexvora.json"):
         if not isinstance(value, list) or any(
                 not isinstance(item, str) or not item.strip() for item in value):
             error("allow_shell", "an array of non-empty strings", value)
+    if "shell_env_allowlist" in data:
+        value = data["shell_env_allowlist"]
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) or not _ENV_NAME_RE.match(item)
+                for item in value):
+            error("shell_env_allowlist",
+                  "an array of environment variable names", value)
+    if "no_network" in data and not isinstance(data["no_network"], bool):
+        error("no_network", "a boolean", data["no_network"])
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
             error("hooks", "an object mapping hook names to command strings",
                   value)
         else:
+            known_hooks = {"after_write"} | set(HOOK_EVENTS)
             for name, command in value.items():
+                if name not in known_hooks:
+                    warnings.append(
+                        "%s: hooks.%s: unknown hook name (known: %s)"
+                        % (path, name, ", ".join(sorted(known_hooks))))
                 if not isinstance(command, str) or not command.strip():
                     error("hooks.%s" % name, "a non-empty command string",
                           command)
@@ -4470,19 +6060,43 @@ def validate_config_data(data, path=".nexvora.json"):
             for name, server in value.items():
                 prefix = "mcp_servers.%s" % name
                 if not isinstance(server, dict):
-                    error(prefix, "an object with command, env and timeout",
-                          server)
+                    error(prefix, "an object with command or url, env, "
+                           "headers and timeout", server)
                     continue
-                unknown_server = sorted(set(server) - {"command", "env", "timeout"})
+                unknown_server = sorted(set(server) - {
+                    "command", "env", "timeout", "url", "transport",
+                    "headers"})
                 if unknown_server:
                     warnings.append("%s: %s: unknown key(s): %s"
                                     % (path, prefix, ", ".join(unknown_server)))
                 command = server.get("command")
-                if not isinstance(command, list) or not command or any(
-                        not isinstance(item, str) or not item.strip()
-                        for item in command):
-                    error(prefix + ".command",
-                          "a non-empty array of command strings", command)
+                url = server.get("url")
+                if command and url:
+                    error(prefix, "command and url are mutually exclusive "
+                          "— use one transport", server)
+                elif command:
+                    if not isinstance(command, list) or not command or any(
+                            not isinstance(item, str) or not item.strip()
+                            for item in command):
+                        error(prefix + ".command",
+                              "a non-empty array of command strings", command)
+                elif url:
+                    if not isinstance(url, str) or not re.match(
+                            r"^https?://", url):
+                        error(prefix + ".url", "an http(s) URL", url)
+                    transport = server.get("transport", "streamable-http")
+                    if transport not in MCP_HTTP_TRANSPORTS:
+                        error(prefix + ".transport",
+                              '"streamable-http" or "sse"', transport)
+                    headers = server.get("headers", {})
+                    if not isinstance(headers, dict) or any(
+                            not isinstance(k, str) or not isinstance(v, str)
+                            for k, v in headers.items()):
+                        error(prefix + ".headers",
+                              "an object mapping names to string values",
+                              headers)
+                else:
+                    error(prefix, "an object with command or url", server)
                 env = server.get("env", {})
                 if not isinstance(env, dict) or any(
                         not isinstance(k, str) or not isinstance(v, str)
@@ -4542,6 +6156,7 @@ REPL_COMMANDS = [
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
+    ("/export [name]", "export a session transcript to Markdown (default: current session)"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
@@ -4596,8 +6211,9 @@ def build_system_prompt(ctx):
 
     1. Base prompt: the --system-prompt replacement when given, else
        the built-in SYSTEM_PROMPT.
-    2. Project memory file (NEXVORA.md / AGENTS.md / CLAUDE.md), when
-       present.
+    2. Project memory (load_memory_files): the user-level file, then
+       one memory file per ancestor directory down to the project
+       root, nearer directories later.
     3. Skills catalogue.
     4. The --append-system-prompt text, when given — always after the
        memory file, so appended instructions can build on it.
@@ -4648,7 +6264,8 @@ def handle_repl_command(line, session):
         save_session("last", session.messages, root=ctx.root,
                      checkpoints=ctx.conversation_checkpoints,
                      file_checkpoints=ctx.checkpoints,
-                     todos=ctx.todos)
+                     todos=ctx.todos,
+                     **_session_save_kwargs(ctx, session.provider))
         return "exit"
     if line == "/help":
         for name, desc in REPL_COMMANDS:
@@ -4677,6 +6294,8 @@ def handle_repl_command(line, session):
                 for name in key_envs))
         print("Python: %s" % sys.version.split()[0])
         print("Project: %s" % ctx.root)
+        mem_name, _ = load_memory(ctx.root)
+        print("Memory: %s" % (mem_name or "(none)"))
         print("Provider setup guide: docs/providers.md (per-provider "
               "setup, env vars and auth / rate-limit / model-not-found "
               "troubleshooting)")
@@ -4762,7 +6381,8 @@ def handle_repl_command(line, session):
         print("Saved to %s" % save_session(
             line[5:].strip() or "last", session.messages, root=ctx.root,
             checkpoints=ctx.conversation_checkpoints,
-            file_checkpoints=ctx.checkpoints, todos=ctx.todos))
+            file_checkpoints=ctx.checkpoints, todos=ctx.todos,
+            **_session_save_kwargs(ctx, session.provider)))
         return True
     if line == "/resume" or line.startswith("/resume "):
         data = load_session_data(line[7:].strip() or "last")
@@ -4772,6 +6392,25 @@ def handle_repl_command(line, session):
             session.messages[:] = data.get("messages") or []
             restore_session_checkpoints(ctx, data)
             print("Resumed (%d messages)." % len(session.messages))
+        return True
+    if line == "/export" or line.startswith("/export "):
+        name = line[len("/export"):].strip()
+        if name:
+            data = load_session_data(name)
+            if data is None:
+                print("No such saved session.")
+                return True
+        else:
+            name = "last"
+            data = {"messages": session.messages,
+                    "root": str(ctx.root),
+                    "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    **_session_save_kwargs(ctx, session.provider)}
+        out_path = ctx.root / (re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
+                               + ".md")
+        out_path.write_text(render_session_markdown(data, name=name),
+                            encoding="utf-8")
+        print("Exported to %s" % out_path)
         return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."
@@ -4847,7 +6486,10 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
                         file_checkpoints=ctx.checkpoints,
-                        todos=ctx.todos)
+                        todos=ctx.todos,
+                        provider=data.get("provider"),
+                        model=data.get("model"),
+                        usage=data.get("usage"))
     print_fn("Rewound to checkpoint %d (%d messages). Fork saved to %s; "
              "continue with --resume %s (original session untouched)."
              % (checkpoint_id, len(messages), path, fork_name))
@@ -4872,6 +6514,18 @@ def validate_config(root):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["sessions", "export"]:
+        export_ap = argparse.ArgumentParser(
+            prog="nexvora sessions export",
+            description="Render a saved session as a Markdown transcript "
+                        "(secrets redacted, long tool output truncated).")
+        export_ap.add_argument("name", nargs="?", default="last",
+                               help="saved session name (default: last)")
+        export_ap.add_argument("--output", default=None, metavar="PATH",
+                               help="write the transcript to PATH "
+                                    "instead of stdout")
+        export_ns = export_ap.parse_args(args[2:])
+        return export_session(export_ns.name, export_ns.output)
     if args[:2] == ["config", "validate"]:
         validate_ap = argparse.ArgumentParser(
             prog="nexvora config validate",
@@ -4897,12 +6551,20 @@ def main(argv=None):
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")
+    ap.add_argument("--no-network", action="store_true",
+                    help="block outbound network access for shell commands, hooks and web tools where the platform supports it (Linux unshare / macOS sandbox-exec); shell commands are refused where it cannot be blocked. The model provider call itself is not blocked. Same effect as no_network: true in .nexvora.json")
+    ap.add_argument("--allow-shell-env", action="append", default=[], metavar="NAME",
+                    help="let shell commands see the named environment variable even though it looks secret (repeatable; adds to shell_env_allowlist in .nexvora.json). Secret-looking variables are scrubbed from child processes by default")
     ap.add_argument("--plan", action="store_true", help="start in plan mode (read-only until you approve a plan)")
     resume_group = ap.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
     resume_group.add_argument("--continue", dest="continue_session", action="store_true", help="resume the most recent session for this project directory")
     ap.add_argument("--rewind", nargs="?", const="", default=None, metavar="ID",
                     help="list conversation checkpoints in the saved session (--resume NAME, default: last), restore messages and files to checkpoint ID, save the result as a new fork session and exit")
+    ap.add_argument("--allowed-tools", default=None, metavar="NAMES",
+                    help="comma-separated tool names; expose only these to the model (sub-agents included)")
+    ap.add_argument("--disallowed-tools", default=None, metavar="NAMES",
+                    help="comma-separated tool names to remove from the full set (MCP tools by full name, e.g. mcp__docs__search)")
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
@@ -4935,6 +6597,12 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
+    bad_env_names = [name for name in ns.allow_shell_env
+                     if not _ENV_NAME_RE.match(name)]
+    if bad_env_names:
+        print("error: --allow-shell-env needs environment variable "
+              "names, got: %s" % ", ".join(bad_env_names), file=sys.stderr)
+        return 2
     try:
         cfg = load_config(ns.cwd)
     except ToolError as e:
@@ -4962,7 +6630,14 @@ def main(argv=None):
                   hooks=cfg.get("hooks") or {},
                   system_prompt=system_prompt,
                   append_system_prompt=append_system_prompt,
-                  require_prior_read=cfg.get("require_prior_read", True))
+                  require_prior_read=cfg.get("require_prior_read", True),
+                  max_tool_output_chars=int(
+                      cfg.get("max_tool_output_chars")
+                      or DEFAULT_MAX_TOOL_OUTPUT_CHARS),
+                  shell_env_allowlist=list(
+                      cfg.get("shell_env_allowlist") or [])
+                  + list(ns.allow_shell_env),
+                  no_network=bool(ns.no_network or cfg.get("no_network")))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
@@ -4993,16 +6668,31 @@ def main(argv=None):
     system = build_system_prompt(ctx)
     _debug_system_prompt(system)
 
-    mcp_servers = connect_mcp_servers(cfg)
+    mcp_servers = connect_mcp_servers(
+        cfg, no_network=ctx.no_network,
+        shell_env_allowlist=ctx.shell_env_allowlist)
     if mcp_servers:
         import atexit
         atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)
+    try:
+        set_tool_policy(
+            allowed=(parse_tool_names(ns.allowed_tools, "--allowed-tools")
+                     if ns.allowed_tools is not None else None),
+            disallowed=(parse_tool_names(ns.disallowed_tools, "--disallowed-tools")
+                        if ns.disallowed_tools is not None else ()))
+    except ToolError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
 
-    print("Nexvora %s — provider %s, model %s, project %s%s%s"
+    print("Nexvora %s — provider %s, model %s, project %s%s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,
              ", memory: " + mem_name if mem_name else "",
-             ", PLAN MODE" if ctx.plan_mode else ""),
+             ", PLAN MODE" if ctx.plan_mode else "",
+             ", NO-NETWORK" if ctx.no_network else ""),
           file=sys.stderr if json_mode else sys.stdout)
+    # Lifecycle hook (issue #71): the session has started. A failing
+    # hook warns once and never blocks startup.
+    run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})
     messages = []
     if ns.review is not None:
         try:
@@ -5063,7 +6753,8 @@ def main(argv=None):
             save_session("last", messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,
-                         todos=ctx.todos)
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, provider))
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
             exit_code = EXIT_INTERRUPTED
@@ -5113,7 +6804,8 @@ def main(argv=None):
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,
-                         todos=ctx.todos)
+                         todos=ctx.todos,
+                         **_session_save_kwargs(ctx, session.provider))
         except ToolError as e:
             print("error: %s" % e)
         except KeyboardInterrupt:

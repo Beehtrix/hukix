@@ -34,6 +34,9 @@ For the built-in scanner, also install Loophalt (or point
 pip install loophalt
 ```
 
+Every flag, REPL command, config key and environment variable is
+documented in the [CLI reference](docs/cli-reference.md).
+
 ## Configure a model
 
 ```bash
@@ -96,11 +99,16 @@ own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
-in the repo. Project memory is read from `NEXVORA.md` (or
-`AGENTS.md` / `CLAUDE.md`) and injected into every session. A memory
-file can split instructions across focused files with an `@path` line
-(e.g. `@testing.md`), resolved relative to the memory file; import
-cycles are reported and missing files warn instead of crashing.
+in the repo. Project memory is hierarchical: a user-level file
+(`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
+project, then one memory file per parent directory from the filesystem
+root down to the project root, nearer directories later so they win on
+conflicts; the loaded set and order show in the startup banner, in
+`/doctor`, and in verbose output. Each file is injected into every
+session. A memory file can split instructions across focused files with
+an `@path` line (e.g. `@testing.md`), resolved relative to the memory
+file; import cycles are reported and missing files warn instead of
+crashing.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -134,7 +142,7 @@ Authorization headers are redacted from the log.
 |---|---|
 | `read_file` / `read_many_files` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
-| `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once |
+| `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
@@ -142,11 +150,25 @@ Authorization headers are redacted from the log.
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
+| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
 | `list_automations` | List automations with schedule, last run and next due |
 | `remove_automation` | Delete an automation by name |
+| `use_skill` | Load a project skill's full instructions by name — skills live in `.nexvora/skills/` and are listed in the system prompt with a one-line description each |
+| `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
+| `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
+
+The table is checked against the tool specs in code by the selftest (`TestReadmeToolsTable`), so a tool added in code without a row here fails the suite.
+
+`edit_file`, and `write_file` on an existing file, require that file to
+have been read in the session. The read is recorded with a SHA-256 of
+the content, so a file that was since changed, replaced or deleted is
+refused until it is re-read, or `force=true` is passed (which overrides
+staleness, not the requirement to read). `"require_prior_read": false`
+turns these checks off. The check is not atomic with the write: a change
+made by another process in between is still overwritten.
 
 ## Automations
 
@@ -187,16 +209,27 @@ nothing — an automation is never fabricated.
 
 Sessions auto-save (`last`) and can be named; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
-model, shell allowlist prefixes and after-write hooks. Run
+model, shell allowlist prefixes, the shell environment allowlist,
+`no_network`, after-write hooks and lifecycle hooks
+(`PreToolUse` can block a call by exiting 2, `PostToolUse`,
+`UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
+on stdin). Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
-MCP servers (`mcp_servers`: command, env, and an optional per-call
-`timeout` in seconds, default 60); a crashed server is restarted once
+MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
+`url` with `transport` (`streamable-http`, default, or legacy `sse`)
+and optional `headers`; plus an optional per-call `timeout` in
+seconds, default 60); a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
-tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
+tools withdrawn, with its stderr kept in a per-server temp log. A
+remote server that fails to connect or answers non-200 at startup is
+skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
-429/5xx. The guard's budget follows the provider: 150k tokens for hosted
+429/5xx. Oversized tool results (over `max_tool_output_chars` in
+`.nexvora.json`, default 8000 chars) are spilled in full to a file
+under the session directory, with only the head and tail kept in the
+transcript. The guard's budget follows the provider: 150k tokens for hosted
 models, 24k for the local Ollama provider (a 32k window). If your Ollama
 model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
 to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
@@ -214,7 +247,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 234 tests, no network or API key —
+python3 -m unittest tests.selftest   # 235 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

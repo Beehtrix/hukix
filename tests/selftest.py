@@ -4479,6 +4479,90 @@ class TestPriorReadEnforcement(unittest.TestCase):
                                     "require_prior_read: expected a boolean"):
             la.load_config(self.root)
 
+class TestToolPolicy(unittest.TestCase):
+    """--allowed-tools / --disallowed-tools: the tool specs each provider
+    would send, and refusal of a hidden tool if the model calls it anyway."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-policy-")
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=lambda *a, **k: None)
+        la.set_tool_policy()
+
+    def tearDown(self):
+        la.set_tool_policy()
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _sent(self):
+        """Tool names as each wire format would send them."""
+        anth = [t["name"] for t in la.AnthropicProvider("k", "m")._tools_payload()]
+        oai = [t["function"]["name"]
+               for t in la.OpenAIProvider("k", "m")._tools_payload()]
+        self.assertEqual(anth, oai)
+        return anth
+
+    def test_default_exposes_everything(self):
+        self.assertEqual(self._sent(), [t["name"] for t in la.TOOL_SPECS])
+
+    def test_allowed_tools_exposes_only_named_tools(self):
+        la.set_tool_policy(allowed=la.parse_tool_names(
+            "read_file, grep,list_files", "--allowed-tools"))
+        self.assertEqual(sorted(self._sent()), ["grep", "list_files", "read_file"])
+
+    def test_disallowed_tools_removes_named_tools(self):
+        la.set_tool_policy(disallowed=la.parse_tool_names(
+            "write_file,run_shell", "--disallowed-tools"))
+        sent = self._sent()
+        self.assertNotIn("write_file", sent)
+        self.assertNotIn("run_shell", sent)
+        self.assertIn("read_file", sent)
+        self.assertEqual(len(sent), len(la.TOOL_SPECS) - 2)
+
+    def test_both_flags_combine(self):
+        la.set_tool_policy(allowed=["read_file", "grep", "write_file"],
+                           disallowed=["write_file"])
+        self.assertEqual(sorted(self._sent()), ["grep", "read_file"])
+
+    def test_mcp_tool_addressed_by_full_name(self):
+        la.DYNAMIC_TOOLS.append({"name": "mcp__docs__search", "description": "d",
+                                 "properties": {}, "required": []})
+        self.assertEqual(la.parse_tool_names(
+            "mcp__docs__search", "--disallowed-tools"), ["mcp__docs__search"])
+        la.set_tool_policy(disallowed=["mcp__docs__search"])
+        self.assertNotIn("mcp__docs__search", self._sent())
+        la.set_tool_policy(allowed=["read_file", "mcp__docs__search"])
+        self.assertEqual(sorted(self._sent()), ["mcp__docs__search", "read_file"])
+
+    def test_hidden_tool_call_is_refused(self):
+        la.set_tool_policy(allowed=["read_file"])
+        result = la.run_tool(self.ctx, "write_file", {"path": "x.txt", "content": "x"})
+        self.assertIn("not enabled for this run", result)
+        self.assertFalse((Path(self.tmp) / "x.txt").exists())
+
+    def test_hidden_mcp_call_is_refused(self):
+        la.DYNAMIC_TOOLS.append({"name": "mcp__docs__search", "description": "d",
+                                 "properties": {}, "required": []})
+        la.MCP_DISPATCH["mcp__docs__search"] = (object(), "search")
+        la.set_tool_policy(disallowed=["mcp__docs__search"])
+        result = la.run_tool(self.ctx, "mcp__docs__search", {})
+        self.assertIn("not enabled for this run", result)
+
+    def test_unknown_names_are_rejected(self):
+        with self.assertRaises(la.ToolError) as cm:
+            la.parse_tool_names("read_file,nope", "--allowed-tools")
+        self.assertIn("unknown tool(s): nope", str(cm.exception))
+        with self.assertRaises(la.ToolError):
+            la.parse_tool_names(" , ", "--disallowed-tools")
+
+    def test_sub_agents_share_the_policy(self):
+        la.set_tool_policy(allowed=["read_file"])
+        child = la.Context(self.tmp, depth=1, input_fn=lambda p: "y",
+                           print_fn=lambda *a, **k: None)
+        result = la.run_tool(child, "list_files", {"path": "."})
+        self.assertIn("not enabled for this run", result)
+        self.assertEqual(self._sent(), ["read_file"])
 
 class TestStaleWriteProtection(unittest.TestCase):
     """Issue #102: content-aware stale-write detection on top of #23."""

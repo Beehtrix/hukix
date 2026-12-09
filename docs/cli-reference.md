@@ -49,6 +49,8 @@ interactive session.
 | `--system-prompt-file` | `PATH` | — | Replace the built-in system prompt with the contents of `PATH`. Mutually exclusive with `--system-prompt`. |
 | `--append-system-prompt` | `TEXT` | — | Append `TEXT` after the project memory file and skills catalogue. Mutually exclusive with `--append-system-prompt-file`. |
 | `--append-system-prompt-file` | `PATH` | — | Append the contents of `PATH` after the project memory file and skills catalogue. Mutually exclusive with `--append-system-prompt`. |
+| `--allowed-tools` | comma-separated tool names | all tools | Expose only these tools to the model (sub-agents included). Unknown names are rejected with exit 2. |
+| `--disallowed-tools` | comma-separated tool names | none | Remove these tools from the full set. MCP tools are named by their full name, e.g. `mcp__docs__search`. Unknown names are rejected with exit 2. |
 | `--review` | optional base ref | working-tree diff | Review the current diff (optionally against a base ref, e.g. `--review main`) and exit. |
 | `--automate` | `INSTRUCTION` | — | Design one automation from a plain instruction using the model, save it, print the spec and exit. |
 | `--run-automations` | — | off | Run every due automation once (meant for cron / Task Scheduler) and exit. |

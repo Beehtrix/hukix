@@ -74,6 +74,8 @@ cd your-project
 nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+nexvora --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
+nexvora --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --automate "check PRs every 15m"      # design + save an automation (see below)
 nexvora --run-automations                     # run every due automation once (for cron)

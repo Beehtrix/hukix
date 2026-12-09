@@ -660,6 +660,109 @@ class TestPermissionRules(unittest.TestCase):
         self.assertIn("exit code 0", out)
 
 
+class TestSearchCode(unittest.TestCase):
+    """search_code tool: ripgrep wrapper with pure-Python fallback (#9)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, content):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+    def test_search_code_finds_matches_with_context(self):
+        self._write("a.py", "one\nneedle here\nthree\n")
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("a.py:2: needle here", out)
+        # one line of context after the match, ripgrep -A1 style
+        self.assertIn("a.py:3-three", out)
+
+    def test_search_code_glob_filters(self):
+        self._write("a.py", "needle\n")
+        self._write("b.txt", "needle\n")
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "needle", "glob": "*.py"})
+        self.assertIn("a.py:1:", out)
+        self.assertNotIn("b.txt", out)
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "needle", "glob": "**/*.txt"})
+        self.assertIn("b.txt:1:", out)
+        self.assertNotIn("a.py", out)
+
+    def test_search_code_single_file(self):
+        self._write("a.py", "needle\n")
+        self._write("b.py", "needle\n")
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "needle", "path": "a.py"})
+        self.assertIn("a.py:1:", out)
+        self.assertNotIn("b.py", out)
+
+    def test_search_code_respects_confinement(self):
+        out = la.run_tool(self.ctx, "search_code",
+                          {"pattern": "x", "path": "../outside"})
+        self.assertIn("escapes the project root", out)
+
+    def test_search_code_bad_regex(self):
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "["})
+        self.assertIn("bad regex", out)
+
+    def test_search_code_no_matches(self):
+        self._write("a.py", "nothing here\n")
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertEqual(out, "(no matches)")
+
+    def test_search_code_cap(self):
+        self._write("a.py", "\n".join("needle %d" % i for i in range(150)) + "\n")
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("a.py:100:", out)
+        self.assertNotIn("a.py:101:", out)
+        self.assertIn("[matches capped at 100]", out)
+
+    def test_search_code_skips_skip_dirs(self):
+        self._write("node_modules/junk.js", "needle\n")
+        self._write("keep.js", "needle\n")
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("keep.js:1:", out)
+        self.assertNotIn("junk.js", out)
+
+    def test_search_code_respects_gitignore(self):
+        self._write(".gitignore", "ignored.py\n")
+        self._write("ignored.py", "needle\n")
+        self._write("kept.py", "needle\n")
+        out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("kept.py:1:", out)
+        self.assertNotIn("ignored.py", out)
+
+    def test_search_code_fallback_without_rg(self):
+        self._write("a.py", "one\nneedle here\nthree\n")
+        self._write(".gitignore", "ignored.py\n")
+        self._write("ignored.py", "needle\n")
+        self._write("node_modules/junk.js", "needle\n")
+        with patch.object(la.shutil, "which", return_value=None):
+            out = la.run_tool(self.ctx, "search_code", {"pattern": "needle"})
+        self.assertIn("a.py:2: needle here", out)
+        self.assertIn("a.py:3-three", out)
+        self.assertNotIn("ignored.py", out)
+        self.assertNotIn("junk.js", out)
+
+    def test_search_code_fallback_cap_and_glob(self):
+        self._write("a.py", "\n".join("needle %d" % i for i in range(120)) + "\n")
+        self._write("b.txt", "needle\n")
+        with patch.object(la.shutil, "which", return_value=None):
+            out = la.run_tool(self.ctx, "search_code",
+                              {"pattern": "needle", "glob": "*.py"})
+        self.assertIn("a.py:100:", out)
+        self.assertNotIn("b.txt", out)
+        self.assertIn("[matches capped at 100]", out)
+
+
 class ProviderConvertTest(unittest.TestCase):
     MSGS = [
         {"role": "user", "content": "hi"},

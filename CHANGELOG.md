@@ -2,6 +2,92 @@
 
 ## Unreleased
 
+- Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.nexvora/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.
+
+- Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).
+
+- `grep` rejects nested-quantifier patterns that hang the search (fixes #169). A hand-rolled scanner catches a quantifier applied to a group that itself contains a quantifier and fails fast with a clear message, while exact-count quantifiers like `(a{2})+` and everyday patterns pass through. 2 new selftests (281 total).
+
+- Editing a non-UTF-8 file no longer silently corrupts it (fixes #132). `edit_file` round-trips bytes outside the edit via latin-1 instead of replacing them with U+FFFD. 3 new selftests (178 total).
+
+- `run_shell` allowlist matching is now a first-word exact match (fixes #129). A command starting with an allowlisted word no longer slips chained commands past approval; unquoted chaining after the first word still asks. 5 new selftests (175 total).
+
+- Documented hook recipes (fixes #72). `docs/hooks.md` documents the
+  hook event contract in one page (stdin JSON, exit codes, environment,
+  which events can block and which are observe-only), and three complete,
+  tested recipes ship as real files in `examples/hooks/`: a PreToolUse
+  dangerous-command validator (blocks `rm -rf /`, piping a download
+  into a shell, fork bombs, and other destructive commands with exit 2;
+  malformed input never blocks), a PostToolUse auto-format-on-edit hook
+  (formatter from `HOOK_FORMATTER`, default `black -q`), and a
+  PostToolUse scan-on-write hook wiring the Loophalt scanner after file
+  changes. 11 new selftests run each recipe as a real subprocess
+  (361 total).
+
+- Shell completions for bash and zsh (fixes #45). `nexvora completions
+  bash|zsh` prints an installable script completing subcommands, flags,
+  provider names and saved session names (`--resume`, `sessions
+  export`); the flag lists are derived from the live argument parsers,
+  so a flag added in code shows up in the scripts without a second
+  edit. Both scripts complete `hukix` and `nexvora`. 7 new selftests
+  drive the generated bash script in a clean shell and syntax-check the
+  zsh script (378 total).
+
+- Automations keep their last 50 runs with timing, outcome, steps, token
+  usage, and a summary. Use `list_automations` to see the last outcome or
+  pass `history_for` to view a job's recorded runs (fixes #99).
+
+- `run_shell` hardening (fixes #14). Child processes no longer inherit
+  the agent's full environment: secret-looking variables (a `KEY` /
+  `TOKEN` / `SECRET` / `PASSWORD` / … word in the name, plus known
+  names like `DATABASE_URL`) are scrubbed from foreground and
+  background shell commands, hooks, the scanner, git, the media tools
+  and stdio MCP servers (whose own configured `env` still applies),
+  unless the user allowlists the exact name via `shell_env_allowlist`
+  in `.nexvora.json` or `--allow-shell-env NAME`. New `--no-network`
+  run mode (or `"no_network": true`) blocks outbound network access
+  for shell commands and hooks via an `unshare` network namespace on
+  Linux or a `sandbox-exec` profile on macOS, refuses the web tools
+  and skips remote MCP servers; where the platform cannot block
+  (e.g. Windows), shell commands are refused rather than run online.
+  The model provider call itself is not blocked. Sub-agents inherit
+  both settings; project confinement is unchanged. 16 new selftests
+  (334 total).
+- Lifecycle hooks (fixes #71). Config-defined command hooks now fire
+  at `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and
+  `SessionStart`, receiving a JSON event on stdin. A `PreToolUse` hook
+  exiting with code 2 blocks the call and its stderr is shown to the
+  model as the reason; any other hook failure is warned about once and
+  never crashes the loop. Unknown hook names warn at config validation.
+  7 new selftests (303 total).
+- Hierarchical memory files (fixes #51). `load_memory` no longer stops
+  at the first memory file in the project root: a user-level file
+  (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for
+  every project, then one file per parent directory from the filesystem
+  root down to the project root, nearer directories later so they win
+  on conflicts; a file reached twice loads once. The loaded set and
+  order show in the startup banner, in `/doctor`, and in verbose
+  output, and `build_system_prompt` composes them in load order. The
+  README documents the hierarchy. 7 new selftests (286 total).
+- Distinct provider error classes (fixes #82). Provider failures are
+  classified into auth, rate-limit, context-overflow, model-not-found,
+  network and unknown — from the HTTP status and the provider's own
+  error payload (Anthropic, OpenAI and Gemini recorded shapes) — and
+  reported as one line with the concrete next step (check the key,
+  wait, /compact, pick another model). A context-overflow compacts the
+  conversation and retries the call once instead of ending the turn at
+  a dead end. `docs/providers.md` documents the classes. 9 new
+  selftests (305 total).
+- MCP remote transports (fixes #63). `mcp_servers` entries can now
+  use a `url` instead of a `command`: streamable HTTP (plain JSON
+  replies or SSE frames) by default, or the legacy SSE transport
+  (`"transport": "sse"`), with optional `headers` and the same
+  per-call `timeout`. Remote tools register as
+  `mcp__<server>__<tool>` exactly like stdio ones; a non-200 response
+  or a connection failure at startup skips the server with a
+  per-server error naming the URL and the status. A local stub HTTP
+  MCP server drives the full list-tools/call-tool flow in the
+  selftest. 6 new selftests (264 total).
 - Stale-write protection (fixes #102). The prior-read registry now
   stores a SHA-256 of the content read (hashed in bounded chunks) and
   the file's device/inode next to mtime and size, so `edit_file` and
@@ -53,6 +139,13 @@
   still running when the session ends are killed and their final output
   is summarised into the saved session transcript, so the work is never
   lost silently. 5 new selftests (224 total).
+- `--allowed-tools` and `--disallowed-tools` restrict the tool set per run
+  (fixes #42). `--allowed-tools` takes a comma-separated list and exposes
+  only those tools to the model; `--disallowed-tools` removes the named
+  tools from the full set. MCP tools are addressed by full name
+  (`mcp__<server>__<tool>`). Both flags apply to sub-agents too, and a
+  call to a hidden tool is refused. Unknown names exit with status 2.
+  9 new selftests.
 - The context guard budget follows the provider (fixes #135). The
   150k budget was hard-coded in `_guard_context`, `_compact_context` and
   `agent_turn`, so small-window models such as Ollama's qwen2.5-coder

@@ -2,7 +2,8 @@
 
 Nexvora is bring-your-own-key: pick a hosted provider and give it an API
 key, point it at any OpenAI-compatible endpoint, or run a local model
-through Ollama with no key at all. This guide covers every provider the
+through a local preset (Ollama, LM Studio, llama.cpp, vLLM) with no
+key at all. This guide covers every provider the
 CLI accepts — where to get a key, which environment variables it reads,
 the default model, known limitations, and the three failures you are
 most likely to hit (auth, rate limit, model not found).
@@ -24,12 +25,16 @@ back to this guide.
 | `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | No |
 | `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | No |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
+| `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
+| `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
+| `vllm` | none (local) | `local-model` (set `--model`) | Model-dependent | No |
 
 Two columns need a footnote:
 
 - **Tool calling.** Nexvora always sends its tool definitions. The
   native Anthropic, OpenAI and Gemini providers speak each API's own
-  tool format; Moonshot, Groq, OpenRouter, Mistral, Ollama and generic
+  tool format; Moonshot, Groq, OpenRouter, Mistral, the local presets
+  and generic
   OpenAI-compatible endpoints all go through the OpenAI function-calling
   format. Whether calls actually come back depends on the model you
   pick on those providers — choose a model that advertises tool/function
@@ -56,7 +61,7 @@ Precedence: `--provider` beats the config file, which beats
 works). With none of those set, Nexvora auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
-Mistral and Ollama are never auto-detected** — setting only
+Mistral and the local presets are never auto-detected** — setting only
 `GROQ_API_KEY` and running plain `nexvora` still ends with "no provider
 available", so select those explicitly.
 
@@ -65,22 +70,37 @@ beats `NEXVORA_MODEL` (legacy: `LOOPHALT_AGENT_MODEL`), which beats the
 provider default in the table above. A stale `NEXVORA_MODEL` from
 another provider is a classic cause of "model not found" — check it
 first. `/model` shows the current provider and model in a session, and
-`/model <name>` switches for the rest of the session.
+`/model <name>` switches for the rest of the session. With a local
+preset, bare `/model` also lists the models the runtime reports from
+its OpenAI-compatible `GET /models` endpoint, so the choices come from
+the server itself; if the server is down it prints one line saying so
+and changes nothing.
 
 Inside the Muse environment, most providers can also fall back to
 a connected account when their env var is unset: OpenAI (plain `openai`
 only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter and
-Mistral. Anthropic and Ollama have no such fallback, and neither does a
-generic OpenAI-compatible endpoint. Outside Muse, the env var (or
-no key, for Ollama) is the only route.
+Mistral. Anthropic and the local presets have no such fallback, and
+neither does a generic OpenAI-compatible endpoint. Outside Muse,
+the env var (or no key, for a local preset) is the only route.
 
 ## How provider errors look
 
 - A missing key fails before any network call, with the variable named:
   `error: GROQ_API_KEY is not set`.
-- An HTTP error from the provider surfaces as
-  `provider HTTP <code>: <response body>` — the body usually says
-  exactly what is wrong (bad key, no credits, unknown model).
+- A provider failure is classified into one kind — `auth`,
+  `rate-limit`, `context-overflow`, `model-not-found`, `network` or
+  `unknown` — and reported as one line with the concrete next step,
+  e.g. `provider error (auth): The provider rejected the API key.
+  Next step: Check the key for this provider (docs/providers.md) and
+  retry.` The classification comes from the HTTP status and the
+  provider's own error payload (Anthropic `authentication_error` /
+  `rate_limit_error`, OpenAI `context_length_exceeded` /
+  `insufficient_quota`, Gemini `RESOURCE_EXHAUSTED`), so the same
+  failure reads the same way on every provider.
+- A `context-overflow` is special: the turn compacts the conversation
+  and retries the call once instead of stopping at a dead end. If the
+  transcript is too short to compact, the error tells you to run
+  `/compact` and retry.
 - Transient failures (HTTP 429 and 5xx, network errors) are retried
   with exponential backoff, honouring the provider's `Retry-After`
   header when it sends one. Other 4xx errors are not retried: they need
@@ -170,9 +190,9 @@ The default model is still `gpt-4.1`, which most endpoints do not
 serve, so set `--model` (or `NEXVORA_MODEL`) to a model the endpoint
 actually offers. Tool calling works only if that model supports
 function calling. There is no connected-account fallback for custom
-endpoints. For Ollama specifically, prefer `--provider ollama` below —
-it needs no key, where this route insists on `OPENAI_API_KEY` being set
-to something.
+endpoints. For a local runtime, prefer its preset below (`ollama`,
+`lmstudio`, `llamacpp`, `vllm`) — presets need no key, where this
+route insists on `OPENAI_API_KEY` being set to something.
 
 ## Gemini
 
@@ -350,7 +370,25 @@ Troubleshooting:
   your account can list (codestral, mistral-medium, ministral), and
   check `NEXVORA_MODEL` for leftovers.
 
-## Ollama (local, no key)
+## Local presets (no key): Ollama, LM Studio, llama.cpp, vLLM
+
+One flag — or one config value, `{"provider": "lmstudio"}` in
+`.nexvora.json` — selects a local runtime preset: its default
+OpenAI-compatible base URL, a default model, no API key (a dummy key
+fills the header), a 24k-token context budget, and model discovery
+(bare `/model` lists `GET {base}/models`). Explicit settings always
+override the preset: `--model` / config `model` / `NEXVORA_MODEL` beat
+the default model, and for the base URL the per-preset variable beats
+`OPENAI_BASE_URL`, which beats the preset default — so a preset on
+another host or port is e.g.
+`LMSTUDIO_BASE_URL=http://192.168.1.10:1234/v1 nexvora --provider lmstudio`.
+Presets assume the server needs no auth; `OPENAI_API_KEY` is ignored.
+Tool calling depends on the loaded model on every preset — pick one
+that advertises function calling, or the agent can only chat. If your
+model has a larger context than 24k tokens, set
+`NEXVORA_CONTEXT_BUDGET` to its token count.
+
+### Ollama
 
 - **Get a key:** there is none. Install Ollama (https://ollama.com) and
   pull a coding model:
@@ -363,25 +401,71 @@ Troubleshooting:
 - **Endpoint / default model:** `http://localhost:11434/v1`
   (OpenAI-compatible), default model `qwen2.5-coder`. Point
   `OLLAMA_BASE_URL` at another host or port if your Ollama server is
-  not local. Everything runs on your own machine; no key exists or is
-  needed, and no connected-account fallback applies.
-- **Limitations:** speed and quality are whatever your hardware and the
-  pulled model give you, and tool calling depends on the model — a
-  model without function-calling support can chat but cannot drive the
-  agent's tools. The context guard budgets 24k tokens for Ollama (a 32k
-  window) instead of the 150k hosted models get; if your model is
-  configured with a larger context, set `NEXVORA_CONTEXT_BUDGET` to its
-  token count.
+  not local. Everything runs on your own machine.
 
-Troubleshooting:
+### LM Studio
+
+- **Get a key:** there is none. Install LM Studio
+  (https://lmstudio.ai), load a coding model, and start its local
+  server (Developer tab → Start Server; default port 1234):
+
+  ```bash
+  nexvora --provider lmstudio     # never auto-detected
+  ```
+
+- **Endpoint / default model:** `http://localhost:1234/v1`
+  (OpenAI-compatible), default model `local-model` — LM Studio serves
+  whichever model is loaded. Point `LMSTUDIO_BASE_URL` at another host
+  or port, or pass `--model <id>` (bare `/model` lists the loaded
+  models) to name one explicitly.
+
+### llama.cpp server
+
+- **Get a key:** there is none. Build llama.cpp
+  (https://github.com/ggml-org/llama.cpp) and start its server with a
+  coding model (default port 8080):
+
+  ```bash
+  llama-server -m <model.gguf> --port 8080
+  nexvora --provider llamacpp     # never auto-detected
+  ```
+
+- **Endpoint / default model:** `http://localhost:8080/v1`
+  (OpenAI-compatible), default model `local-model` — the server serves
+  the GGUF it was started with. Point `LLAMACPP_BASE_URL` at another
+  host or port. Tool calling needs a model/template with function
+  calling support (llama.cpp's `--jinja` chat-template handling).
+
+### vLLM
+
+- **Get a key:** there is none (start vLLM without `--api-key`).
+  Serve a coding model with vLLM's OpenAI-compatible server (default
+  port 8000):
+
+  ```bash
+  vllm serve <model-name> --port 8000
+  nexvora --provider vllm --model <model-name>   # never auto-detected
+  ```
+
+- **Endpoint / default model:** `http://localhost:8000/v1`
+  (OpenAI-compatible), default model `local-model`. Unlike LM Studio
+  and llama.cpp, vLLM serves models under their real names and rejects
+  unknown ones, so set `--model` to the served name — or start the
+  session and read it from bare `/model`, which lists what the server
+  reports. Point `VLLM_BASE_URL` at another host or port.
+
+Troubleshooting (all local presets):
 
 - **Auth:** there is no key to get wrong. "Provider unreachable" means
-  the Ollama server is not running or `OLLAMA_BASE_URL` points at the
-  wrong place — start Ollama and check the URL. Do not set
-  `OPENAI_API_KEY` for this provider; it is ignored.
+  the local server is not running or its base-URL variable
+  (`OLLAMA_BASE_URL`, `LMSTUDIO_BASE_URL`, `LLAMACPP_BASE_URL`,
+  `VLLM_BASE_URL` — or `OPENAI_BASE_URL`) points at the wrong place —
+  start the server and check the URL. Do not set `OPENAI_API_KEY` for
+  these providers; it is ignored.
 - **Rate limit:** none — it is your machine. If responses crawl, the
-  model is too big for the hardware; pull a smaller coding model and
+  model is too big for the hardware; load a smaller coding model and
   select it with `--model`.
-- **Model not found:** the model has not been pulled yet. Run
-  `ollama pull <model>` (default `qwen2.5-coder`), or `--model` a model
-  `ollama list` already shows.
+- **Model not found:** the named model is not loaded/served. For
+  Ollama run `ollama pull <model>` (default `qwen2.5-coder`); for the
+  others load/serve the model first, then check bare `/model` for the
+  exact ids the runtime reports and `--model` one of those.

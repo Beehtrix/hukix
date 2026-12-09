@@ -10,9 +10,9 @@ zero-dependency security scanner — and only then calls the job done.
 It also reads the live web: hand it any URL and it will profile the site
 (tech stack, SEO signals, sitemap, contacts) before it writes a line.
 
-Zero dependencies. Python 3.9+ standard library only. Bring your own
+Zero dependencies. Python 3.10+ standard library only. Bring your own
 model key — Anthropic, any OpenAI-compatible endpoint, or a local model
-via Ollama with no key at all.
+via Ollama, LM Studio, llama.cpp or vLLM with no key at all.
 
 > Nexvora is the agent shell of a bigger programme: every tool in the
 > Loophalt org (scanner, SEO suite, MergeGate) feeds its data into this
@@ -34,6 +34,9 @@ For the built-in scanner, also install Loophalt (or point
 pip install loophalt
 ```
 
+Every flag, REPL command, config key and environment variable is
+documented in the [CLI reference](docs/cli-reference.md).
+
 ## Configure a model
 
 ```bash
@@ -45,18 +48,29 @@ export OPENAI_BASE_URL=...          # optional: any OpenAI-compatible endpoint
 export NEXVORA_MODEL=...            # optional: override the model name
 ```
 
-**No key at all — run a local open-weight model.** Install
-[Ollama](https://ollama.com), pull a coding model, and the agent runs
-entirely on your own machine:
+**No key at all — run a local open-weight model.** A named preset
+selects each local runtime's default endpoint; explicit `--model`,
+`OPENAI_BASE_URL` or the per-preset base-URL variable overrides it:
 
 ```bash
 ollama pull qwen2.5-coder
-nexvora --provider ollama
+nexvora --provider ollama        # http://localhost:11434/v1
+
+nexvora --provider lmstudio      # LM Studio server, http://localhost:1234/v1
+nexvora --provider llamacpp      # llama.cpp server, http://localhost:8080/v1
+nexvora --provider vllm --model <served-model-name>
+                                 # vLLM server, http://localhost:8000/v1
 ```
 
-Anthropic and OpenAI are only two of the eight providers — Gemini,
+Or pin a preset in `.nexvora.json`: `{"provider": "lmstudio"}`. Inside
+a session, bare `/model` lists the models the local runtime reports
+(its OpenAI-compatible `/models` endpoint), and `/model <name>`
+switches to one of them.
+
+Anthropic and OpenAI are only two of the providers — Gemini,
 Moonshot (Kimi), Groq, OpenRouter and Mistral are built in too, plus
-any OpenAI-compatible endpoint via `OPENAI_BASE_URL`. The full
+the four local presets above and any OpenAI-compatible endpoint via
+`OPENAI_BASE_URL`. The full
 per-provider setup guides — where to get a key, which env vars each
 provider reads, default models, tool-calling/vision support, known
 limitations, and auth / rate-limit / model-not-found troubleshooting —
@@ -71,6 +85,8 @@ cd your-project
 nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+nexvora --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
+nexvora --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --automate "check PRs every 15m"      # design + save an automation (see below)
 nexvora --run-automations                     # run every due automation once (for cron)
@@ -82,25 +98,50 @@ Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
 130 interrupted) and `--json` output are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
+Shell completions cover subcommands, flags, provider names and saved
+session names (for `--resume` and `sessions export`):
+
+```bash
+eval "$(nexvora completions bash)"   # bash: add to ~/.bashrc to keep it
+eval "$(nexvora completions zsh)"    # zsh: add to ~/.zshrc, after compinit
+```
+
+The scripts complete both `hukix` and `nexvora`. For zsh you can also
+save the output as `_nexvora` in a directory on `$fpath` and run
+`compinit`.
+
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (provider/model diagnostics), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
-`/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
-the current model and `/model <name>` switches models mid-session;
+`/save` / `/resume`, `/sessions search <query>` (full-text search over
+saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
+the current model (with a local preset it also lists the models the
+runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
-project skills, so edits made mid-session take effect.
+skills and custom commands, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
 and positional `$1`..`$9` are substituted; quoted text stays one
-argument). Project skills live in `.nexvora/skills/` — to write your
+argument). Skills live in `.nexvora/skills/`. For skills and commands
+available across projects, use `~/.nexvora/skills/` and
+`~/.nexvora/commands/*.md`. Both skill layouts work in either location;
+project entries override user-level entries of the same name (the
+frontmatter `name` for skills, the filename stem for commands).
+`/skills` and `/help` label each entry as `project` or `user-level`.
+To write your
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
-in the repo. Project memory is read from `NEXVORA.md` (or
-`AGENTS.md` / `CLAUDE.md`) and injected into every session. A memory
-file can split instructions across focused files with an `@path` line
-(e.g. `@testing.md`), resolved relative to the memory file; import
-cycles are reported and missing files warn instead of crashing.
+in the repo. Project memory is hierarchical: a user-level file
+(`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
+project, then one memory file per parent directory from the filesystem
+root down to the project root, nearer directories later so they win on
+conflicts; the loaded set and order show in the startup banner, in
+`/doctor`, and in verbose output. Each file is injected into every
+session. A memory file can split instructions across focused files with
+an `@path` line (e.g. `@testing.md`), resolved relative to the memory
+file; import cycles are reported and missing files warn instead of
+crashing.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -111,6 +152,14 @@ at startup and after `/clear`, for reproducibility. For a full trace,
 requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
 Authorization headers are redacted from the log.
+
+## VS Code extension
+
+`vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
+three commands: **Nexvora: Open Agent in Terminal**, **Nexvora: Review Current
+Diff** and **Nexvora: Build From a Prompt…**. Install it from source or package
+a `.vsix`; settings and the command list are in
+[vscode-extension/README.md](vscode-extension/README.md).
 
 ## What it does on a build
 
@@ -133,8 +182,10 @@ Authorization headers are redacted from the log.
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files |
+| `remember` | Save one distilled project fact to auto-memory (`.nexvora/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
-| `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once |
+| `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
+| `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
@@ -142,13 +193,14 @@ Authorization headers are redacted from the log.
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
+| `ask_user` | One structured clarifying question mid-turn: 2–4 options plus free text in the REPL, answered as the tool result (question and answer land in the transcript). In one-shot/headless mode it picks no option and reports no user available instead of hanging |
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
-| `list_automations` | List automations with schedule, last run and next due |
+| `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
-| `use_skill` | Load a project skill's full instructions by name — skills live in `.nexvora/skills/` and are listed in the system prompt with a one-line description each |
+| `use_skill` | Load a skill's full instructions by name — skills live in `~/.nexvora/skills/` or the project's `.nexvora/skills/` (project names win) and are listed in the system prompt with a one-line description each |
 | `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
 | `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
 
@@ -195,30 +247,51 @@ failure, so a broken job cannot hot-loop):
 */15 * * * *  cd /path/to/project && nexvora --run-automations
 ```
 
+Each automation spec keeps its 50 most recent runs, including start and
+finish times, outcome, stop reason, steps, token usage, and a short summary.
+Use `list_automations` for the latest outcome or pass `history_for` with
+a job name to see its recorded runs.
+
 Disabled jobs never run. With no model provider configured,
 `--automate` and `--run-automations` fail with a clear error and save
 nothing — an automation is never fabricated.
 
-Sessions auto-save (`last`) and can be named; writes/edits snapshot to
+Sessions auto-save (`last`) and can be named; `nexvora sessions search <query>` (or `/sessions search <query>` in
+the REPL) searches message text across saved sessions and prints
+matching names with context snippets and the `--resume` command that
+reopens each one; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
-model, shell allowlist prefixes and after-write hooks. Run
+model, shell allowlist prefixes, the shell environment allowlist,
+`no_network`, after-write hooks and lifecycle hooks
+(`PreToolUse` can block a call by exiting 2, `PostToolUse`,
+`UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
+on stdin). `docs/hooks.md` documents the event contract, which events
+can block, and three complete, tested recipes in `examples/hooks/`
+(dangerous-command validator, auto-format on edit, scan on write). Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
-MCP servers (`mcp_servers`: command, env, and an optional per-call
-`timeout` in seconds, default 60); a crashed server is restarted once
+MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
+`url` with `transport` (`streamable-http`, default, or legacy `sse`)
+and optional `headers`; plus an optional per-call `timeout` in
+seconds, default 60); a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
-tools withdrawn, with its stderr kept in a per-server temp log. Long sessions
+tools withdrawn, with its stderr kept in a per-server temp log. A
+remote server that fails to connect or answers non-200 at startup is
+skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
-429/5xx. The guard's budget follows the provider: 150k tokens for hosted
-models, 24k for the local Ollama provider (a 32k window). If your Ollama
-model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
+429/5xx. Oversized tool results (over `max_tool_output_chars` in
+`.nexvora.json`, default 8000 chars) are spilled in full to a file
+under the session directory, with only the head and tail kept in the
+transcript. The guard's budget follows the provider: 150k tokens for hosted
+models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
+If your local model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
 to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 
 ## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
-  security scanner (113 checks), standalone, GitHub Action, MCP server
+  security scanner (123 checks), standalone, GitHub Action, MCP server
 - **[loophalt/mergegate](https://github.com/loophalt/mergegate)** — PR
   triage for maintainers: slop scoring, duplicate-PR detection
 - **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**
@@ -228,7 +301,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 235 tests, no network or API key —
+python3 -m unittest tests.selftest   # 443 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
@@ -236,13 +309,13 @@ python3 -m unittest tests.selftest   # 235 tests, no network or API key —
 ### Continuous integration
 
 `.github/workflows/selftest.yml` runs the full selftest on every push
-to `main` and on every pull request, on Python 3.9 (oldest supported)
+to `main` and on every pull request, on Python 3.10 (oldest supported)
 and 3.14 (current) on Linux. The suite needs no network, API key, or
 third-party packages, so the workflow installs nothing and caches
 nothing; a run takes about a minute. To make failures block merge, a
 maintainer enables both matrix checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
-checks → `selftest (3.9)` and `selftest (3.14)`.
+checks → `selftest (3.10)` and `selftest (3.14)`.
 
 ## Roadmap
 

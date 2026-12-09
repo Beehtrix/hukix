@@ -922,9 +922,14 @@ class Context:
         return "restored %s to its previous content" % path
 
 
+def _within_root(root, p):
+    # p must already be resolved (symlinks followed) for this to be a real check.
+    return p == root or root in p.parents
+
+
 def _resolve(ctx, path):
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
-    if p != ctx.root and ctx.root not in p.parents:
+    if not _within_root(ctx.root, p):
         raise ToolError("path escapes the project root: %s" % path)
     return p
 
@@ -1457,6 +1462,10 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
             keep.append(d)
         dirnames[:] = keep
         for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            # A file symlink inside the project may point outside it: don't list it.
+            if not _within_root(ctx.root, f.resolve()):
+                continue
             rel = (rel_dir / fn).as_posix() if str(rel_dir) != "." else fn
             if _is_ignored(rel, False, rules):
                 continue
@@ -1546,6 +1555,7 @@ def tool_grep(ctx, pattern, path="."):
         for dp, dns, fns in os.walk(base)
         for dn in [dns.__setitem__(slice(None), [d for d in dns if d not in _SKIP_DIRS])]
         for fn in fns
+        if _within_root(ctx.root, (Path(dp) / fn).resolve())
     ]
     hits = []
     for f in targets:

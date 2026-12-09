@@ -1,9 +1,0 @@
-LICENSE
-README.md
-nexvora.py
-pyproject.toml
-nexvora.egg-info/PKG-INFO
-nexvora.egg-info/SOURCES.txt
-nexvora.egg-info/dependency_links.txt
-nexvora.egg-info/entry_points.txt
-nexvora.egg-info/top_level.txt

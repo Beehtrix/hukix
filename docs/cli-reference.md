@@ -6,6 +6,7 @@
 nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+nexvora --no-network "fix the failing tests"  # shell/web tools cannot reach the network
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 nexvora --json "add a login form"             # one-shot with JSON output (below)
@@ -13,9 +14,181 @@ nexvora --review [base]                       # review the current diff and exit
 nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
+nexvora sessions export my-session            # render a saved session as Markdown (see below)
 ```
 
-Run `nexvora --help` for the full flag list.
+Run `nexvora --help` for the same flag list from the shell. This
+reference is checked against the code by the selftest
+(`TestCliReferenceSync`): a flag, REPL command, config key or
+environment variable that exists in `nexvora.py` but not here fails
+the suite.
+
+## Command-line flags
+
+Positional argument: `prompt` — the one-shot task. Omit it for an
+interactive session.
+
+| Flag | Argument | Default | Effect |
+|------|----------|---------|--------|
+| `--help` | — | — | Print the argparse help text and exit 0. |
+| `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "exit_code", "text"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
+| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
+| `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
+| `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
+| `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.nexvora.json`. |
+| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local provider (Ollama) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
+| `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.nexvora.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
+| `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
+| `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
+| `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
+| `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
+| `--max-steps` | integer | `40` | Max model/tool steps per turn. Overrides the `max_steps` config key. |
+| `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
+| `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
+| `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
+| `--system-prompt-file` | `PATH` | — | Replace the built-in system prompt with the contents of `PATH`. Mutually exclusive with `--system-prompt`. |
+| `--append-system-prompt` | `TEXT` | — | Append `TEXT` after the project memory file and skills catalogue. Mutually exclusive with `--append-system-prompt-file`. |
+| `--append-system-prompt-file` | `PATH` | — | Append the contents of `PATH` after the project memory file and skills catalogue. Mutually exclusive with `--append-system-prompt`. |
+| `--review` | optional base ref | working-tree diff | Review the current diff (optionally against a base ref, e.g. `--review main`) and exit. |
+| `--automate` | `INSTRUCTION` | — | Design one automation from a plain instruction using the model, save it, print the spec and exit. |
+| `--run-automations` | — | off | Run every due automation once (meant for cron / Task Scheduler) and exit. |
+| `--debug-file` | `PATH` | — | Append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to `PATH`; secrets are redacted. |
+| `--verbose` | — | off | Write debug events to stderr (see `--debug-file`). |
+| `--version` | — | — | Print `nexvora <version>` and exit 0. |
+
+## Subcommands
+
+| Subcommand | Flags | Effect |
+|------------|-------|--------|
+| `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
+
+## REPL commands
+
+Typed inside an interactive session. `/help` lists them in the
+session itself.
+
+| Command | Effect |
+|---------|--------|
+| `/help` | List all REPL commands with one-line descriptions. |
+| `/doctor` | Show provider, model and setup diagnostics. |
+| `/clear` | Forget the conversation (memory file and skills re-applied). |
+| `/model [name]` | Show the current model, or switch to a named model. |
+| `/plan` | Toggle plan mode (read-only until a plan is approved). |
+| `/undo` | Revert the last file change. |
+| `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
+| `/compact [focus]` | Summarise old context into a short summary. |
+| `/skills` | List project skills. |
+| `/scan [path]` | Run the Loophalt security scan on a path. |
+| `/save [name]` | Save the session (default name: `last`). |
+| `/resume [name]` | Resume a saved session (default name: `last`). |
+| `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
+| `/exit` | Save the session and quit (also `/quit`). |
+
+## Configuration file (`.nexvora.json`)
+
+Read from the project root (`--cwd`). Unknown keys warn; malformed
+values are an error (exit 2) before any provider startup. Check a
+file with `nexvora config validate`.
+
+| Key | Type | Default | Effect |
+|-----|------|---------|--------|
+| `provider` | string, one of the `--provider` choices | auto-detected from the API keys present | Model provider for the project. The `--provider` flag overrides it. |
+| `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
+| `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
+| `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
+| `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
+| `allow_shell` | array of non-empty strings | `[]` | Shell command prefixes that are pre-approved without asking. |
+| `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
+| `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
+| `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
+| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number) | `{}` | MCP servers to connect to at startup. |
+| `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
+
+## Environment variables
+
+The code reads `NEXVORA_*` names (the agent's internal name), not
+`HUKIX_*` — there are no `HUKIX_*` variables. Provider API keys are
+also listed per provider in docs/providers.md.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `NEXVORA_PROVIDER` | auto-detected | Provider to use when neither `--provider` nor the `provider` config key is set. |
+| `LOOPHALT_AGENT_PROVIDER` | — | Fallback provider name, used when `NEXVORA_PROVIDER` is unset. |
+| `NEXVORA_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
+| `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `NEXVORA_MODEL` is unset. |
+| `NEXVORA_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
+| `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
+| `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
+| `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
+| `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). |
+| `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
+| `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). |
+| `GEMINI_API_KEY` | — | API key for the `gemini` provider. |
+| `GOOGLE_API_KEY` | — | Alternative API key for the `gemini` provider. |
+| `MOONSHOT_API_KEY` | — | API key for the `moonshot` provider. |
+| `GROQ_API_KEY` | — | API key for the `groq` provider. |
+| `OPENROUTER_API_KEY` | — | API key for the `openrouter` provider. |
+| `MISTRAL_API_KEY` | — | API key for the `mistral` provider. |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` provider (no API key needed). |
+
+## Session export
+
+`nexvora sessions export <name>` renders a saved session as a clean
+Markdown transcript instead of the raw session JSON: a header (date,
+provider, model, project, token usage), then user turns, assistant
+text, tool calls with their arguments, and tool results. Long tool
+results and arguments are truncated with a note saying how much was
+cut. Secrets are redacted with the same redactor the debug log uses
+(environment values whose names look secret, plus `Authorization` /
+`Bearer` values), and untrusted-content markers are stripped the
+same way the terminal display strips them.
+
+- `nexvora sessions export [name]` — session name, default `last`.
+  Prints the transcript to stdout; exit 2 when no such saved session
+  exists.
+- `--output PATH` — write the transcript to `PATH` instead of
+  stdout.
+- `/export [name]` in the REPL — writes `<name>.md` into the project
+  root and prints the path. With no name it exports the current live
+  session as `last.md`; with a name it exports that saved session.
+
+Sessions saved before provider/model/usage were recorded export with
+`unknown` / `not recorded` header fields. Token totals are reported
+as recorded; no dollar cost is shown, because the repo has no price
+table to compute one from.
+
+## Shell hardening: environment scrubbing and `--no-network`
+
+Child processes do not inherit the agent's full environment.
+Variables whose names look secret — a `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `CREDENTIAL(S)`, `AUTH`, `PRIVATE`, `SESSION`,
+`COOKIE` or `BEARER` word in the name (so `ANTHROPIC_API_KEY`,
+`GITHUB_TOKEN` and `SSH_AUTH_SOCK` match, but `MONKEY` and `AUTHOR`
+do not), plus known credential-bearing names such as `DATABASE_URL`
+— are removed before spawning foreground and background shell
+commands, hooks, the scanner, git, the media tools and stdio MCP
+servers. A stdio MCP server's own configured `env` entries are still
+applied, since you wrote those for that server. To let a command see
+one specific secret anyway (for example a test suite that needs
+`DATABASE_URL`), name it in `shell_env_allowlist` or pass
+`--allow-shell-env DATABASE_URL`. This is name-based scrubbing: a
+secret stored under an innocuous name is not detected.
+
+`--no-network` (or `no_network: true`) goes further: shell commands
+and hooks run with outbound network blocked — a fresh network
+namespace via `unshare -n` (falling back to `unshare -rn`, where the
+command sees uid 0 inside its user namespace) on Linux, or a
+`sandbox-exec` profile denying network operations on macOS. The web
+tools are refused and remote MCP servers are skipped; stdio MCP
+servers get the same network block as shell commands. Where the
+platform cannot block (Windows, or a Linux host without a working
+unshare), shell commands are refused with an explanation instead of
+running with network access. The model provider call itself is not
+blocked — that is how the agent runs — so use a local provider such
+as Ollama for a fully offline run.
 
 ## Conversation checkpoints
 

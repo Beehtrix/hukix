@@ -990,10 +990,11 @@ class TestReplCommands(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _run(self, line):
+    def _run(self, line, input_fn=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            result = la.handle_repl_command(line, self.session)
+            result = la.handle_repl_command(line, self.session,
+                                            input_fn=input_fn)
         return result, out.getvalue()
 
     def test_help_lists_all_commands_with_descriptions(self):
@@ -1012,10 +1013,14 @@ class TestReplCommands(unittest.TestCase):
         saved = []
         with patch.object(la, "save_session",
                           side_effect=lambda n, m, root=None, **kw: saved.append(n) or "saved"), \
-             patch.object(la, "load_session_data", return_value=None):
+             patch.object(la, "load_session_data", return_value=None), \
+             patch.object(la, "list_saved_sessions", return_value=[]):
             for name, _desc in la.REPL_COMMANDS:
                 bare = name.split(" ", 1)[0]
-                result, _ = self._run(bare)
+                # /resume asks before discarding unsaved changes when
+                # no saved copy exists; answer "no" here.
+                result, _ = self._run(
+                    bare, input_fn=lambda prompt: "n")
                 self.assertIn(result, (True, "exit"),
                               "%s must be handled by the dispatch" % bare)
                 if result == "exit":
@@ -2073,13 +2078,181 @@ class TestSessionSearch(unittest.TestCase):
         self.assertTrue(result)
         self.assertIn("- bakery", out.getvalue())
         self.assertIn("/resume bakery", out.getvalue())
-        for line in ("/sessions", "/sessions search", "/sessions bogus"):
+        for line in ("/sessions search", "/sessions bogus"):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 result = la.handle_repl_command(line, session)
             self.assertTrue(result, line)
-            self.assertIn("Usage: /sessions search <query>",
+            self.assertIn("Usage: /sessions [search <query>]",
                           out.getvalue())
+
+    def test_repl_sessions_lists_saved_sessions(self):
+        # Bare /sessions (issue #38) lists name, last-updated time,
+        # message count and model instead of printing usage.
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/sessions", session)
+        self.assertTrue(result)
+        text = out.getvalue()
+        for name in ("bakery", "deploy", "unrelated"):
+            self.assertIn(name, text)
+        self.assertIn("2 messages", text)  # bakery has 2 messages
+        self.assertIn("1 messages", text)  # unrelated has 1 message
+
+
+class TestSessionPicker(unittest.TestCase):
+    # Issue #38: /sessions lists saved sessions; /resume confirms
+    # before discarding unsaved changes and restores the resumed
+    # session's checkpoint stack.
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self.ctx.skills = {}
+        self.provider = ScriptedProvider([])
+        self.provider.model = "mock-model"
+        self.messages = [{"role": "user", "content": "hello"},
+                         {"role": "assistant", "content": "hi"}]
+        self.session = la.ReplSession(self.provider, self.ctx,
+                                      self.messages,
+                                      la.build_system_prompt(self.ctx),
+                                      {}, max_steps=40)
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run(self, line, input_fn=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(line, self.session,
+                                            input_fn=input_fn)
+        return result, out.getvalue()
+
+    def _save(self, name, messages, **kw):
+        path = la.save_session(name, messages, root=self.root, **kw)
+        return path
+
+    def test_list_saved_sessions_newest_first_with_counts_and_model(self):
+        older = self._save("older", [{"role": "user", "content": "a"}],
+                           provider="groq", model="openai/gpt-oss-120b")
+        newer = self._save("newer", [{"role": "user", "content": "b"},
+                                     {"role": "assistant", "content": "c"}],
+                           provider="groq", model="openai/gpt-oss-120b")
+        os.utime(older, (1000000000, 1000000000))
+        os.utime(newer, (1000000100, 1000000100))
+        (la._session_dir() / "broken.json").write_text(
+            "{not json", encoding="utf-8")
+        sessions = la.list_saved_sessions()
+        self.assertEqual([s["name"] for s in sessions],
+                         ["newer", "older"])
+        self.assertEqual(sessions[0]["messages"], 2)
+        self.assertEqual(sessions[0]["model"], "openai/gpt-oss-120b")
+        self.assertEqual(sessions[0]["provider"], "groq")
+        self.assertEqual(sessions[1]["messages"], 1)
+        self.assertTrue(sessions[0]["saved_at"])
+        self.assertTrue(sessions[1]["saved_at"])
+
+    def test_resume_without_unsaved_changes_needs_no_confirmation(self):
+        self._save("last", list(self.messages))
+        self._save("other", [{"role": "user", "content": "other task"}])
+        asked = []
+        result, out = self._run(
+            "/resume other",
+            input_fn=lambda prompt: asked.append(prompt) or "y")
+        self.assertTrue(result)
+        self.assertEqual(asked, [])
+        self.assertEqual(self.messages,
+                         [{"role": "user", "content": "other task"}])
+        self.assertEqual(self.ctx.session_name, "other")
+        self.assertIn("Resumed (1 messages).", out)
+
+    def test_resume_with_unsaved_changes_asks_and_cancels_on_no(self):
+        self._save("last", list(self.messages))
+        self._save("other", [{"role": "user", "content": "other task"}])
+        self.messages.append({"role": "user", "content": "unsaved turn"})
+        asked = []
+
+        def answer(prompt):
+            asked.append(prompt)
+            return "n"
+
+        result, out = self._run("/resume other", input_fn=answer)
+        self.assertTrue(result)
+        self.assertEqual(len(asked), 1)
+        self.assertIn("unsaved changes", asked[0])
+        self.assertIn("Resume cancelled.", out)
+        self.assertEqual(self.messages[-1]["content"], "unsaved turn")
+
+    def test_resume_with_unsaved_changes_proceeds_on_yes(self):
+        self._save("last", list(self.messages))
+        self._save("other", [{"role": "user", "content": "other task"}])
+        self.messages.append({"role": "user", "content": "unsaved turn"})
+        result, out = self._run("/resume other",
+                                input_fn=lambda prompt: "y")
+        self.assertTrue(result)
+        self.assertEqual(self.messages,
+                         [{"role": "user", "content": "other task"}])
+        self.assertIn("Resumed (1 messages).", out)
+
+    def test_resume_with_no_saved_copy_treats_conversation_as_unsaved(self):
+        # No saved "last" file: a live conversation is unsaved, so
+        # /resume asks even though nothing was ever saved.
+        self._save("other", [{"role": "user", "content": "other task"}])
+        asked = []
+        result, out = self._run(
+            "/resume other",
+            input_fn=lambda prompt: asked.append(prompt) or "n")
+        self.assertTrue(result)
+        self.assertEqual(len(asked), 1)
+        self.assertIn("unsaved changes", asked[0])
+        self.assertIn("Resume cancelled.", out)
+        self.assertEqual(self.messages[-1]["content"], "hi")
+
+    def test_resume_restores_checkpoint_stack_not_merged(self):
+        # The resumed session's checkpoint stacks replace the live
+        # ones wholesale, so /undo cannot reach into the previous
+        # session's files (issue #38).
+        self.ctx.checkpoints = [
+            (7, Path(self.tmp) / "stale.txt", b"stale")]
+        self.ctx.conversation_checkpoints = [
+            {"id": 9, "created_at": "2026-01-01T00:00:00",
+             "messages": [], "label": "stale"}]
+        checkpoints = [{"id": 1, "created_at": "2026-01-02T00:00:00",
+                        "messages": [{"role": "user", "content": "x"}],
+                        "label": "first"}]
+        self._save("other", [{"role": "user", "content": "other task"}],
+                   checkpoints=checkpoints)
+        self._save("last", list(self.messages))
+        result, _ = self._run("/resume other",
+                              input_fn=lambda prompt: "y")
+        self.assertTrue(result)
+        self.assertEqual(self.ctx.conversation_checkpoints, checkpoints)
+        self.assertEqual(self.ctx.checkpoints, [])
+        self.assertEqual(self.ctx._conversation_checkpoint_seq, 1)
+
+    def test_resume_missing_session_reports_no_such_session(self):
+        self._save("last", list(self.messages))
+        result, out = self._run("/resume nope")
+        self.assertTrue(result)
+        self.assertIn("No such saved session.", out)
+        self.assertEqual(self.messages,
+                         [{"role": "user", "content": "hello"},
+                          {"role": "assistant", "content": "hi"}])
 
 
 class TestSecretRedaction(unittest.TestCase):

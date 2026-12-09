@@ -90,8 +90,9 @@ session itself.
 | `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
-| `/resume [name]` | Resume a saved session (default name: `last`). |
+| `/resume [name]` | Resume a saved session (default name: `last`). If the live conversation has changes that are not in that session's saved copy, `/resume` asks for confirmation before replacing it. Resuming restores the session's checkpoint stacks, so `/undo` cannot reach into the previous session's files. |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
+| `/sessions` | List saved sessions with name, last-updated time, message count and model used. |
 | `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
@@ -185,7 +186,9 @@ corrupt session files are skipped. Each match prints the session
 name, up to three one-line context snippets (secrets redacted, as in
 session export), and the `/resume <name>` / `nexvora --resume <name>`
 command that reopens it. Exit 0 whether or not anything matched.
-`/sessions search <query>` is the REPL equivalent.
+`/sessions search <query>` is the REPL equivalent; bare `/sessions`
+lists every saved session with its last-updated time, message count
+and model instead of searching.
 
 ## Shell hardening: environment scrubbing and `--no-network`
 

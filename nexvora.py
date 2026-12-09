@@ -862,7 +862,8 @@ class Context:
         checkpoint = {
             "id": self._conversation_checkpoint_seq,
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "label": " ".join(str(label or "").split())[:120],
+            "label": _redact_secrets(
+                " ".join(str(label or "").split())[:120]),
             "messages": copy.deepcopy(messages),
             "file_snapshot_id": self._file_checkpoint_seq,
         }
@@ -4313,21 +4314,90 @@ _DEBUG_FH = None
 _DEBUG_VERBOSE = False
 
 
-def _redact_secrets(text):
-    """Replace secret values in a log line with [redacted].
+# Known secret shapes (issue #89): provider / platform keys with
+# recognisable prefixes, JWTs, and private-key blocks. Each pattern
+# matches the secret VALUE only, so the surrounding label survives and
+# the removal stays visible as [redacted].
+_SECRET_VALUE_RES = [
+    re.compile(p) for p in (
+        r"sk-ant-[A-Za-z0-9_-]{10,}",      # Anthropic
+        r"sk-(?:proj-)?[A-Za-z0-9]{20,}",   # OpenAI-style (incl. sk-proj-...)
+        r"gh[pousr]_[A-Za-z0-9]{20,}",     # GitHub personal / OAuth / ...
+        r"github_pat_[A-Za-z0-9_]{20,}",   # GitHub fine-grained PAT
+        r"AKIA[0-9A-Z]{16}",               # AWS access key id
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",   # Slack
+        r"AIza[0-9A-Za-z_-]{35}",          # Google API key
+        r"hf_[A-Za-z0-9]{20,}",            # Hugging Face
+        r"npm_[A-Za-z0-9]{20,}",           # npm
+        r"pypi-[A-Za-z0-9_-]{10,}",        # PyPI
+        r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    )
+]
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL)
+# Secret assignments: key = "value" / "key": value / token=... -- the
+# value must look like an opaque token (no dots or parens, so
+# `password = os.environ.get(...)` code is left alone).
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)((?:api[_-]?key|apikey|secret|token|password|passwd|pwd|auth"
+    r"|access[_-]?key|client[_-]?secret)['\"]?\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9_\-/+]{8,})(?![A-Za-z0-9_\-/+().])")
+# Credentials embedded in a URL, and secrets in query strings.
+_URL_CRED_RE = re.compile(r"(?i)(https?://[^\s/@:]+:)([^\s/@]{1,})(@)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|token|access_token|secret)=)[^&\s'\"]*")
 
-    Values of environment variables whose names look secret (KEY, TOKEN,
-    SECRET, PASSWORD) are replaced, as are Authorization header values and
-    Bearer tokens, so a debug log can be pasted into a bug report.
+
+def _redact_secrets(text, extra_values=None):
+    """Replace secret values in `text` with [redacted].
+
+    Covers, in order: explicitly supplied values (the configured
+    provider key -- which may come from a connector rather than the
+    environment, so it is passed in by callers that know it), values
+    of environment variables whose names look secret (KEY, TOKEN,
+    SECRET, PASSWORD), known key patterns, secret assignments,
+    credentials in URLs and query strings, and Authorization / Bearer
+    header values. The marker is visible, so the model knows content
+    was removed rather than absent. Non-strings pass through
+    unchanged; a debug log can be pasted into a bug report.
     """
+    if not isinstance(text, str):
+        return text
+    for value in extra_values or ():
+        if value and len(value) >= 8:
+            text = text.replace(value, "[redacted]")
     for name, value in os.environ.items():
         upper = name.upper()
         if value and len(value) >= 8 and any(
                 word in upper for word in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
             text = text.replace(value, "[redacted]")
+    text = _PRIVATE_KEY_RE.sub("[redacted]", text)
+    for pattern in _SECRET_VALUE_RES:
+        text = pattern.sub("[redacted]", text)
+    text = _SECRET_ASSIGN_RE.sub(r"\1[redacted]", text)
+    text = _URL_CRED_RE.sub(r"\1[redacted]\3", text)
+    text = _QUERY_SECRET_RE.sub(r"\1[redacted]", text)
     text = re.sub(r"(Authorization:\s*)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     text = re.sub(r"(Bearer\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     return text
+
+
+def _redact_value(value, extra_values=None):
+    """Deep-copy `value`, replacing secrets in every string with
+    [redacted] (issue #89).
+
+    Used for saved-session payloads: the transcript that lands on disk
+    carries no secret, while the caller's in-memory messages are
+    untouched.
+    """
+    if isinstance(value, str):
+        return _redact_secrets(value, extra_values)
+    if isinstance(value, dict):
+        return {k: _redact_value(v, extra_values) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v, extra_values) for v in value]
+    return value
 
 
 def set_debug_sink(path=None, verbose=False):
@@ -5318,7 +5388,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     snapshot = getattr(ctx, "snapshot_conversation", None)
     if snapshot is not None:
         snapshot(messages, user_text)
-    messages.append({"role": "user", "content": user_text})
+    # Issue #89: the model never sees a secret from the prompt or a
+    # tool result -- the configured provider key included, even when it
+    # came from a connector rather than the environment.
+    _provider_key = getattr(provider, "api_key", None)
+    messages.append({"role": "user",
+                     "content": _redact_secrets(user_text, [_provider_key])})
     final_text = ""
     usage_in = usage_out = 0
     budget = _context_budget(provider)
@@ -5392,11 +5467,13 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 # Unparseable call: not a tool execution error. Do not run
                 # it; tell the model exactly what was wrong and requery.
                 malformed.append(tc)
-                result = _malformed_call_message(tc)
+                result = _redact_secrets(
+                    _malformed_call_message(tc), [_provider_key])
                 debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
             else:
                 ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
                 result = run_tool(ctx, tc["name"], tc["args"])
+                result = _redact_secrets(result, [_provider_key])
                 result = _bound_tool_output(ctx, tc["name"], result)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
@@ -5608,7 +5685,10 @@ def save_session(name, messages, root=None, checkpoints=None,
     # export can show them in its header. Sessions saved before this
     # have no such keys; the exporter reports them as not recorded
     # rather than inventing values.
-    payload = {"version": VERSION, "messages": messages,
+    # Issue #89: the saved transcript carries no secret. Tool
+    # results are already redacted on entry; this pass catches anything
+    # else (a pasted key, an assistant echo) before it lands on disk.
+    payload = {"version": VERSION, "messages": _redact_value(messages),
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
                "provider": provider or None,
@@ -5616,7 +5696,7 @@ def save_session(name, messages, root=None, checkpoints=None,
                "usage": ({"input": int(usage.get("input") or 0),
                           "output": int(usage.get("output") or 0)}
                          if isinstance(usage, dict) else None),
-               "checkpoints": copy.deepcopy(checkpoints or []),
+               "checkpoints": _redact_value(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints)}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")

@@ -5538,5 +5538,130 @@ class TestShellHardening(unittest.TestCase):
         self.assertIn("--allow-shell-env", err)
 
 
+class TestShellCompletions(unittest.TestCase):
+    """Shell completions (issue #45): `nexvora completions bash|zsh`
+    prints an installable script covering subcommands, flags, provider
+    names and saved session names."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-completions-")
+        self.home = os.path.join(self.tmp, "home")
+        sessions = os.path.join(self.home, ".nexvora", "sessions")
+        os.makedirs(sessions)
+        for name in ("alpha", "beta"):
+            Path(sessions, name + ".json").write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _bash_complete(self, words, cword):
+        """Run the generated bash script in a clean bash and drive the
+        completion function with the given words; return COMPREPLY."""
+        script = os.path.join(self.tmp, "comp.bash")
+        Path(script).write_text(la._bash_completions_script(),
+                                encoding="utf-8")
+        driver = os.path.join(self.tmp, "drive.sh")
+        Path(driver).write_text(
+            "source %s\n"
+            "COMP_WORDS=(%s)\n"
+            "COMP_CWORD=%d\n"
+            "COMPREPLY=()\n"
+            "_nexvora_complete\n"
+            "printf '%%s\\n' \"${COMPREPLY[@]}\"\n"
+            % (script, " ".join(words), cword), encoding="utf-8")
+        env = dict(os.environ, HOME=self.home)
+        proc = subprocess.run(["bash", driver], capture_output=True,
+                              text=True, timeout=30, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.split()
+
+    def test_bash_script_contains_live_cli_surface(self):
+        script = la._bash_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            self.assertIn(flag, script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn(provider, script, provider)
+        for word in ("completions", "config", "sessions", "export",
+                     "validate", "bash", "zsh"):
+            self.assertIn(word, script, word)
+        self.assertIn("complete -F _nexvora_complete hukix nexvora",
+                      script)
+
+    def test_zsh_script_contains_live_cli_surface(self):
+        script = la._zsh_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            self.assertIn("'%s" % flag, script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn(provider, script, provider)
+        self.assertIn("_nexvora_sessions", script)
+        self.assertIn("compdef _nexvora hukix nexvora", script)
+
+    def test_bash_script_parses(self):
+        script = os.path.join(self.tmp, "comp.bash")
+        Path(script).write_text(la._bash_completions_script(),
+                                encoding="utf-8")
+        proc = subprocess.run(["bash", "-n", script], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_zsh_script_parses(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh not installed")
+        script = os.path.join(self.tmp, "comp.zsh")
+        Path(script).write_text(la._zsh_completions_script(),
+                                encoding="utf-8")
+        proc = subprocess.run(["zsh", "-n", script], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_bash_completes_subcommands_providers_and_sessions(self):
+        self.assertEqual(
+            self._bash_complete(["nexvora", ""], 1),
+            ["completions", "config", "sessions"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "--provider", ""], 2),
+            sorted(la.CONFIG_PROVIDERS))
+        self.assertEqual(
+            self._bash_complete(["nexvora", "--resume", ""], 2),
+            ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "sessions", ""], 2), ["export"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "sessions", "export", ""], 3),
+            ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "completions", ""], 2),
+            ["bash", "zsh"])
+        flags = self._bash_complete(["nexvora", "--"], 1)
+        self.assertIn("--provider", flags)
+        self.assertIn("--resume", flags)
+
+    def test_completions_subcommand(self):
+        for shell, marker in (("bash", "_nexvora_complete"),
+                              ("zsh", "_nexvora()")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["completions", shell])
+            self.assertEqual(rc, 0, shell)
+            self.assertIn(marker, out.getvalue(), shell)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                la.main(["completions", "fish"])
+        self.assertEqual(caught.exception.code, 2)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                la.main(["completions"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_completions_documented(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("completions", readme)
+        self.assertIn("nexvora completions bash", readme)
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        self.assertIn("`nexvora completions", reference)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

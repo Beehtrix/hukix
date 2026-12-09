@@ -1,8 +1,9 @@
-# Writing project skills
+# Writing skills
 
 A skill is a reusable piece of know-how the agent pulls in when a task
 matches it: a checklist, a procedure, a house style. Skills live in the
-project, in `.nexvora/skills/`, and the model loads one on demand with
+project, in `.nexvora/skills/`, or in `~/.nexvora/skills/` for use across
+projects. The model loads one on demand with
 the `use_skill` tool. This guide covers the format, the two worked
 examples that ship in this repo, how to test a skill locally, and the
 mistakes that keep a skill from ever firing.
@@ -26,6 +27,13 @@ A skill is one Markdown file, in either of two layouts:
                                       # carry supporting files beside it
 .nexvora/skills/<name>.md            # flat layout — one file, no extras
 ```
+
+Both layouts also work under `~/.nexvora/skills/`. User-level skills
+load first; a project skill with the same effective name (frontmatter
+`name`, or the folder/file name when absent) replaces the user-level
+skill completely. Other user-level skills remain available. A missing
+user directory is fine and is not created by loading skills.
+`/skills` shows each loaded skill's source as `project` or `user-level`.
 
 The file starts with a frontmatter block — simple `key: value` lines
 between `---` lines. Only two keys are read (there is no YAML
@@ -74,11 +82,16 @@ carry reusable instructions, but they are invoked differently:
 
 | | Skill | Slash command |
 |---|---|---|
-| Lives in | `.nexvora/skills/` | `.nexvora/commands/*.md` |
+| Lives in | `.nexvora/skills/` or `~/.nexvora/skills/` | `.nexvora/commands/*.md` or `~/.nexvora/commands/*.md` |
 | Invoked by | the model, with `use_skill`, when a task matches the skill's description | the user, by typing `/name` in the REPL |
 | Trigger | the one-line description in the system-prompt catalogue | the user typing the name |
 | Arguments | none — the body is fixed instructions | `$ARGUMENTS` and `$1`..`$9` are substituted from the invocation |
 | Frontmatter | `name` + `description` | none — the whole file is the prompt template |
+
+Commands follow the same user-first, project-wins rule, using the
+filename stem as the command name. `/help` shows each command's source.
+`/clear` reloads both locations for skills and commands, so edits and
+new project overrides take effect without restarting the session.
 
 Rule of thumb: if the knowledge should be pulled in on its own
 whenever the work calls for it — a procedure, a checklist, a house

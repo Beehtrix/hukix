@@ -1834,6 +1834,203 @@ class TestSessionExport(unittest.TestCase):
         self.assertIn("No such saved session.", out.getvalue())
 
 
+class TestSecretRedaction(unittest.TestCase):
+    # Issue #89: secrets are redacted from tool results before they
+    # enter the conversation, and from session export/save. Fixture
+    # secrets are planted in file content and shell output; none may
+    # survive into the transcript. Redaction is visibly marked.
+    SK_ANT = "sk-ant-api03-9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d"
+    SK_PROJ = "sk-proj-9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a4f"
+    SK_GH = "ghp_9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a4f"
+    SK_AWS = "AKIAIOSFODNN7EXAMPLE"
+    SK_SLACK = "xoxb-test-token-1234567890"
+    SK_GOOGLE = "AIza9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a"
+    SK_HF = "hf_9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b"
+    SK_JWT = ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+              "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U")
+    SK_PRIVKEY = ("-----BEGIN RSA PRIVATE KEY-----\n"
+                  "MIIEowIBAAKCAQEA7fixturekeymaterial\n"
+                  "-----END RSA PRIVATE KEY-----")
+    SECRET_ENV = "env-secret-value-12345"
+    # No recognisable prefix and never in the environment: only the
+    # configured-provider-key path (extra_values) can catch this one.
+    PROVIDER_KEY = "provider-key-9f2c4b7a1e5d3f8a"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        self.tmp.cleanup()
+
+    def test_known_key_patterns_redacted(self):
+        for secret in (self.SK_ANT, self.SK_PROJ, self.SK_GH, self.SK_AWS,
+                       self.SK_SLACK, self.SK_GOOGLE, self.SK_HF,
+                       self.SK_JWT, self.SK_PRIVKEY):
+            text = la._redact_secrets("leaked value: " + secret)
+            self.assertNotIn(secret, text, secret[:12])
+            self.assertIn("[redacted]", text, secret[:12])
+
+    def test_secret_assignments_urls_and_queries_redacted(self):
+        cases = [
+            ('api_key = "hunter2-secret-value"',
+             'api_key = "[redacted]"'),
+            ("'token': 'abc12345-def67890'",
+             "'token': '[redacted]'"),
+            ("https://user:s3cret-pass-123@github.com/loophalt/hukix.git",
+             "https://user:[redacted]@github.com/loophalt/hukix.git"),
+            ("https://example.com/cb?token=abc12345def67890&x=1",
+             "https://example.com/cb?token=[redacted]&x=1"),
+        ]
+        for given, expected in cases:
+            self.assertEqual(la._redact_secrets(given), expected, given)
+
+    def test_code_with_env_get_is_left_alone(self):
+        # A secret-shaped name holding code, not a value, is not a leak.
+        line = 'password = os.environ.get("DB_PASSWORD")'
+        self.assertEqual(la._redact_secrets(line), line)
+        self.assertEqual(
+            la._redact_secrets("secret = calculate_hash()"),
+            "secret = calculate_hash()")
+
+    def test_env_value_and_provider_key_redacted(self):
+        text = ("env key %s and provider key %s"
+                % (self.SECRET_ENV, self.PROVIDER_KEY))
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            redacted = la._redact_secrets(text, [self.PROVIDER_KEY])
+        self.assertNotIn(self.SECRET_ENV, redacted)
+        self.assertNotIn(self.PROVIDER_KEY, redacted)
+        self.assertEqual(redacted.count("[redacted]"), 2)
+
+    def test_tool_result_redacted_before_entering_conversation(self):
+        # A leaked .env read and a shell dump: neither may reach the
+        # model-facing transcript, including the configured provider
+        # key, which is not in the environment and matches no pattern.
+        (self.root / ".env").write_text(
+            "OPENAI_API_KEY=%s\nPROVIDER_KEY=%s\n"
+            % (self.SK_ANT, self.PROVIDER_KEY), encoding="utf-8")
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "read_file", {"path": ".env"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        provider.api_key = self.PROVIDER_KEY
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "read the .env")
+        self.assertEqual(final, "done")
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertNotIn(self.SK_ANT, tool_results[0])
+        self.assertNotIn(self.PROVIDER_KEY, tool_results[0])
+        self.assertIn("[redacted]", tool_results[0])
+
+    def test_user_prompt_with_provider_key_is_redacted(self):
+        class RecordingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.seen = [dict(m) for m in messages]
+                return super().chat(system, messages)
+
+        provider = RecordingProvider([{"text": "ok", "tool_calls": []}])
+        provider.api_key = self.PROVIDER_KEY
+        messages = []
+        la.agent_turn(provider, self.ctx, messages,
+                      "my key is %s, use it" % self.PROVIDER_KEY)
+        self.assertNotIn(self.PROVIDER_KEY, messages[0]["content"])
+        self.assertIn("[redacted]", messages[0]["content"])
+        seen = " ".join(m.get("content", "") for m in provider.seen)
+        self.assertNotIn(self.PROVIDER_KEY, seen)
+
+    def test_spill_file_is_redacted(self):
+        spills = Path(tempfile.mkdtemp(prefix="nexvora-spills-"))
+        try:
+            ctx = la.Context(self.root, auto_yes=True,
+                             print_fn=lambda *a: None,
+                             max_tool_output_chars=100)
+            big = "filler text here\n%s\n%s" % (
+                self.SK_GH, "y" * 200)
+            (self.root / "big.txt").write_text(big, encoding="utf-8")
+            provider = ScriptedProvider([
+                {"text": "", "tool_calls": [
+                    call("1", "read_file", {"path": "big.txt"})]},
+                {"text": "done", "tool_calls": []},
+            ])
+            messages = []
+            with patch.object(la, "_session_dir", return_value=spills):
+                la.agent_turn(provider, ctx, messages, "read big.txt")
+            spilled = list((spills / "spills").glob("*.txt"))
+            self.assertEqual(len(spilled), 1)
+            content = spilled[0].read_text(encoding="utf-8")
+            self.assertNotIn(self.SK_GH, content)
+            self.assertIn("[redacted]", content)
+        finally:
+            shutil.rmtree(spills, ignore_errors=True)
+
+    def test_save_session_redacts_transcript_on_disk(self):
+        messages = [
+            {"role": "user", "content": "read the config"},
+            {"role": "tool", "name": "read_file",
+             "content": "api_key=%s" % self.SK_ANT},
+            {"role": "assistant", "content": "noted",
+             "tool_calls": [{"id": "t1", "name": "run_shell",
+                            "args": {"command": "echo %s"
+                                     % self.SECRET_ENV}}]},
+        ]
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            la.save_session("secret", messages, root=self.root)
+        # The caller's in-memory messages are untouched...
+        self.assertIn(self.SK_ANT, messages[1]["content"])
+        # ...but the file on disk carries no secret.
+        raw = (Path(self.tmp.name) / ".nexvora" / "sessions"
+               / "secret.json").read_text(encoding="utf-8")
+        self.assertNotIn(self.SK_ANT, raw)
+        self.assertNotIn(self.SECRET_ENV, raw)
+        self.assertIn("[redacted]", raw)
+        data = la.load_session_data("secret")
+        saved = " ".join(m.get("content", "")
+                         for m in data["messages"])
+        self.assertNotIn(self.SK_ANT, saved)
+        self.assertNotIn(self.SECRET_ENV, saved)
+
+    def test_export_redacts_file_and_shell_secrets(self):
+        data = {"messages": [
+            {"role": "user", "content": "show me the secrets"},
+            {"role": "assistant", "content": "Here they are.",
+             "tool_calls": [{"id": "t1", "name": "read_file",
+                            "args": {"path": ".env"}}]},
+            {"role": "tool", "tool_call_id": "t1", "name": "read_file",
+             "content": "GITHUB_TOKEN=%s" % self.SK_GH},
+            {"role": "assistant", "content": "And shell output.",
+             "tool_calls": [{"id": "t2", "name": "run_shell",
+                            "args": {"command": "env"}}]},
+            {"role": "tool", "tool_call_id": "t2", "name": "run_shell",
+             "content": "KEY=%s\nplain=ok" % self.SK_ANT},
+        ]}
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            text = la.render_session_markdown(data, name="work")
+        self.assertNotIn(self.SK_GH, text)
+        self.assertNotIn(self.SK_ANT, text)
+        self.assertIn("[redacted]", text)
+        self.assertIn("plain=ok", text)
+
+    def test_snapshot_label_redacted(self):
+        label = "check the key %s now" % self.SK_ANT
+        cp = self.ctx.snapshot_conversation([], label)
+        self.assertNotIn(self.SK_ANT, cp["label"])
+        self.assertIn("[redacted]", cp["label"])
+
+
 class _StubProvider:
     """Minimal provider stub for compaction tests."""
     name = "stub"

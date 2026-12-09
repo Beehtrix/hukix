@@ -7,6 +7,13 @@
 
 const vscode = require("vscode");
 
+function shellQuote(text) {
+  if (process.platform === "win32") {
+    return "'" + text.replace(/'/g, "''") + "'";
+  }
+  return "'" + text.replace(/'/g, "'\\''") + "'";
+}
+
 function workspaceCwd() {
   const folders = vscode.workspace.workspaceFolders;
   return folders && folders.length ? folders[0].uri.fsPath : undefined;
@@ -50,12 +57,11 @@ function activate(context) {
         placeHolder: "e.g. a landing page for a coffee shop with pricing and contact form",
       });
       if (!prompt) return;
-      const quoted = '"' + prompt.replace(/"/g, '\\"') + '"';
-      launch([quoted], "Nexvora Build");
+      launch([shellQuote(prompt)], "Nexvora Build");
     })
   );
 }
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, shellQuote };

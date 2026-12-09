@@ -89,6 +89,7 @@ session itself.
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary. |
 | `/skills` | List project skills. |
+| `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |

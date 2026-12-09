@@ -4653,6 +4653,212 @@ class TestSubAgents(unittest.TestCase):
         self.assertIn("depth cap", out)
 
 
+class TestSubAgentDefinitions(unittest.TestCase):
+    # Issue #58: sub-agent definition files (.hukix/agents/*.md).
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-agents-")
+        self.home = Path(self.tmp) / "home"
+        self.root = Path(self.tmp) / "project"
+        self.home.mkdir()
+        self.root.mkdir()
+        home_patch = patch.object(la.Path, "home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, base, rel, text):
+        target = base / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def _reviewer(self):
+        return {"name": "reviewer",
+                "description": "Review code read-only",
+                "body": "Be strict.",
+                "allowed_tools": frozenset({"read_file", "grep"}),
+                "disallowed_tools": frozenset(),
+                "model": None, "source": "project",
+                "invalid_tools": []}
+
+    def test_load_project_and_user_dirs_with_precedence(self):
+        self._write(self.home, ".nexvora/agents/reviewer.md",
+                    "---\nname: reviewer\ndescription: Legacy reviewer\n"
+                    "tools: read_file\n---\nLegacy body.")
+        self._write(self.home, ".hukix/agents/personal.md",
+                    "---\ndescription: Personal agent\n---\nPersonal body.")
+        self._write(self.root, ".hukix/agents/reviewer.md",
+                    "---\nname: reviewer\ndescription: Project reviewer\n"
+                    "tools: read_file, grep\n---\nProject body.")
+        agents = la.load_agents(self.root)
+        self.assertEqual(sorted(agents), ["personal", "reviewer"])
+        # Project .hukix wins over user .nexvora for the same name.
+        self.assertEqual(agents["reviewer"]["description"],
+                         "Project reviewer")
+        self.assertEqual(agents["reviewer"]["source"], "project")
+        self.assertEqual(agents["personal"]["source"], "user-level")
+
+    def test_frontmatter_defaults_and_tool_parsing(self):
+        self._write(self.root, ".hukix/agents/audit.md",
+                    "---\ndescription: Audit things\n"
+                    "tools: read_file, not_a_tool\n"
+                    "disallowed_tools: run_shell\nmodel: opus\n---\nAudit body.")
+        agents = la.load_agents(self.root)
+        agent = agents["audit"]  # name defaults to the filename stem
+        self.assertEqual(agent["allowed_tools"],
+                         frozenset({"read_file", "not_a_tool"}))
+        self.assertEqual(agent["disallowed_tools"], frozenset({"run_shell"}))
+        self.assertEqual(agent["model"], "opus")
+        self.assertEqual(agent["invalid_tools"], ["not_a_tool"])
+        self.assertEqual(agent["body"], "Audit body.")
+
+    def test_no_tools_means_unrestricted(self):
+        self._write(self.root, ".hukix/agents/free.md",
+                    "---\ndescription: No restrictions\n---\nDo anything.")
+        agent = la.load_agents(self.root)["free"]
+        self.assertIsNone(agent["allowed_tools"])
+
+    def test_catalogue(self):
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        cat = la.agents_catalogue(self.ctx.agents)
+        self.assertIn("- reviewer: Review code read-only "
+                      "(tools: grep, read_file)", cat)
+        self.assertEqual(la.agents_catalogue({}), "")
+
+    def test_run_tool_enforces_allowed_list(self):
+        target = self.root / "notes.txt"
+        target.write_text("hello\n", encoding="utf-8")
+        self.ctx.agent = self._reviewer()
+        out = la.run_tool(self.ctx, "read_file", {"path": "notes.txt"})
+        self.assertIn("hello", out)
+        blocked = self.root / "new.txt"
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "new.txt", "content": "x"})
+        self.assertTrue(out.startswith("error: denied by agent definition"))
+        self.assertFalse(blocked.exists())
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertTrue(out.startswith("error: denied by agent definition"))
+
+    def test_run_tool_disallowed_wins_over_allowed(self):
+        agent = self._reviewer()
+        agent["allowed_tools"] = frozenset({"read_file", "write_file"})
+        agent["disallowed_tools"] = frozenset({"write_file"})
+        self.ctx.agent = agent
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "new.txt", "content": "x"})
+        self.assertIn("disallowed", out)
+        self.assertFalse((self.root / "new.txt").exists())
+
+    def test_spawn_agent_by_name_passes_definition_to_child(self):
+        class CapturingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.systems = getattr(self, "systems", []) + [system]
+                return super().chat(system, messages)
+
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        provider = CapturingProvider([
+            {"text": "", "tool_calls": [call(
+                "c1", "spawn_agent",
+                {"task": "review the code", "agent": "reviewer"})]},
+            {"text": "Reviewed: looks fine.", "tool_calls": []},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "delegate it")
+        self.assertIn("Done.", final)
+        child_system = provider.systems[1]
+        self.assertIn("reviewer", child_system)
+        self.assertIn("Be strict.", child_system)
+
+    def test_spawn_agent_unknown_name_errors(self):
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        self.ctx.provider = ScriptedProvider([])
+        out = la.tool_spawn_agent(self.ctx, "anything", agent="nope")
+        self.assertTrue(out.startswith("error: no sub-agent named"))
+        self.assertIn("reviewer", out)
+
+    def test_spawn_agent_restriction_blocks_child_write(self):
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call(
+                "c1", "spawn_agent",
+                {"task": "edit the code", "agent": "reviewer"})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "write_file",
+                {"path": "new.txt", "content": "x"})]},
+            {"text": "Could not write: blocked.", "tool_calls": []},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "delegate it")
+        self.assertFalse((self.root / "new.txt").exists())
+
+    def test_parse_agent_mention(self):
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        agent, rest, err = la.parse_agent_mention(
+            self.ctx, "@reviewer check the auth module")
+        self.assertIsNone(err)
+        self.assertEqual(rest, "check the auth module")
+        self.assertEqual(agent["description"], "Review code read-only")
+        _, _, err = la.parse_agent_mention(self.ctx, "@nope do it")
+        self.assertIn("no sub-agent named 'nope'", err)
+        _, _, err = la.parse_agent_mention(self.ctx, "@reviewer")
+        self.assertIn("needs a task", err)
+        agent, rest, err = la.parse_agent_mention(self.ctx, "plain text")
+        self.assertIsNone(agent)
+        self.assertIsNone(err)
+        self.assertEqual(rest, "plain text")
+
+    def test_repl_agents_command_lists_definitions(self):
+        self._write(self.root, ".hukix/agents/reviewer.md",
+                    "---\ndescription: Review code read-only\n"
+                    "tools: read_file, grep\n---\nBe strict.")
+        ctx = la.Context(self.root, print_fn=lambda s: None)
+        ctx.agents = la.load_agents(self.root)
+        session = la.ReplSession(ScriptedProvider([]), ctx, [],
+                                 la.build_system_prompt(ctx),
+                                 la.load_commands(self.root), max_steps=40)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = la.handle_repl_command("/agents", session)
+        self.assertTrue(result)
+        self.assertIn("- reviewer: Review code read-only "
+                      "(project; tools: grep, read_file)", output.getvalue())
+
+    def test_shipped_reviewer_loads(self):
+        agents = la.load_agents(REPO_ROOT)
+        self.assertIn("reviewer", agents)
+        agent = agents["reviewer"]
+        self.assertTrue(agent["description"])
+        self.assertEqual(agent["source"], "project")
+        self.assertTrue(agent["allowed_tools"])
+        self.assertTrue(agent["allowed_tools"] <=
+                        {t["name"] for t in la.TOOL_SPECS})
+
+    def test_system_prompt_includes_agents_catalogue(self):
+        self.ctx.agents = {"reviewer": self._reviewer()}
+        system = la.build_system_prompt(self.ctx)
+        self.assertIn("- reviewer: Review code read-only", system)
+
+    def test_clear_reloads_agents(self):
+        self._write(self.root, ".hukix/agents/reviewer.md",
+                    "---\ndescription: First\ntools: read_file\n---\nBody.")
+        ctx = la.Context(self.root, print_fn=lambda s: None)
+        ctx.agents = la.load_agents(self.root)
+        session = la.ReplSession(ScriptedProvider([]), ctx, [],
+                                 la.build_system_prompt(ctx),
+                                 la.load_commands(self.root), max_steps=40)
+        self.assertIn("First", session.system)
+        self._write(self.root, ".hukix/agents/reviewer.md",
+                    "---\ndescription: Second\ntools: read_file\n---\nBody.")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = la.handle_repl_command("/clear", session)
+        self.assertTrue(result)
+        self.assertIn("Second", session.system)
+
+
 class TestAutomations(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-auto-")

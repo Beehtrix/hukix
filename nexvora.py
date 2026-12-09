@@ -301,6 +301,16 @@ TOOL_SPECS = [
         "required": ["pattern"],
     },
     {
+        "name": "search_code",
+        "description": "Search the project for a regular expression, using ripgrep when available (pure-Python fallback otherwise). Returns file:line matches with one line of context after each match (context lines use a - separator). Accepts an optional glob (e.g. src/**/*.py) matched against project-relative paths and a path to search. Respects .gitignore and project confinement; capped at 100 matches.",
+        "properties": {
+            "pattern": {"type": "string", "description": "Regular expression to search for"},
+            "glob": {"type": "string", "description": "Optional glob matched against project-relative paths, e.g. src/**/*.py"},
+            "path": {"type": "string", "description": "File or directory to search, relative to the project root"},
+        },
+        "required": ["pattern"],
+    },
+    {
         "name": "run_shell",
         "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop. Secret-looking environment variables (API keys, tokens, passwords) are scrubbed from the command's environment unless the user allowlisted them by name; in --no-network mode the command runs with outbound network blocked where the platform supports it, and is refused where it cannot be blocked.",
         "properties": {
@@ -1550,6 +1560,11 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "b
 
 _LIST_FILES_CAP = 500
 
+_SEARCH_CODE_CAP = 100          # matches reported, with a notice when capped
+_SEARCH_CODE_LINE_CAP = 200     # chars per reported line, like tool_grep
+# ripgrep -A1 lines: match "file:12:text", context "file-12-text".
+_SEARCH_LINE_RE = re.compile(r"^(.+?)([:-])(\d+)([:-])")
+
 
 def _glob_to_regex(pat):
     """Translate one glob segment pattern to regex (`**` crosses directories)."""
@@ -1793,6 +1808,157 @@ def tool_grep(ctx, pattern, path="."):
                     hits.append("... [matches capped at 200]")
                     return "\n".join(hits)
     return "\n".join(hits) or "(no matches)"
+
+
+# --------------------------------------------------------------------------
+# search_code (issue #9): ripgrep wrapper with a pure-Python fallback.
+#
+# pattern + optional glob, file:line matches with one line of context
+# after each match (context lines use a "-" separator, ripgrep's -A1
+# format). Respects .gitignore and the project-confinement rules like
+# every other tool; output is capped at _SEARCH_CODE_CAP matches with
+# a notice, and each line at _SEARCH_CODE_LINE_CAP chars. The glob
+# follows the list_files convention (matched against
+# project-relative paths), and is applied in Python on both paths so
+# ripgrep and the fallback agree exactly.
+# --------------------------------------------------------------------------
+
+
+def _search_code_rg(ctx, rx, base):
+    """Run ripgrep; returns output lines, [] for no matches, None when
+    rg vanished between the which() check and the run (caller falls
+    back to the pure-Python scan)."""
+    rel = base.relative_to(ctx.root).as_posix()
+    cmd = ["rg", "--no-heading", "--line-number", "--with-filename",
+           "-A", "1", "--max-count", str(_SEARCH_CODE_CAP + 1)]
+    for d in sorted(_SKIP_DIRS):
+        cmd += ["-g", "!%s/**" % d]
+    cmd += ["-e", rx.pattern, "--", rel]
+    try:
+        proc = subprocess.run(cmd, cwd=str(ctx.root), capture_output=True,
+                              text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ToolError("search timed out after 30s")
+    except FileNotFoundError:
+        return None
+    if proc.returncode == 2:
+        raise ToolError("search failed: %s" % (proc.stderr or "").strip()[:300])
+    if proc.returncode == 1:
+        return []
+    return proc.stdout.splitlines()
+
+
+def _normalize_search_lines(lines, pattern_rx, base_rel, ignore_rules):
+    """Normalize ripgrep output to the repo's file:line format and apply
+    the glob and .gitignore filters in Python, so the ripgrep path and
+    the fallback agree exactly: ripgrep prints ./-prefixed paths with
+    no space after the colon, -- separators between groups, and does
+    not reliably apply .gitignore outside a git repo."""
+    kept = []
+    keep = False
+    for line in lines:
+        if line == "--":
+            continue
+        m = _SEARCH_LINE_RE.match(line)
+        if m is None:
+            continue
+        rel = m.group(1)
+        if rel.startswith("./"):
+            rel = rel[2:]
+        text = line[m.end():].strip()[:_SEARCH_CODE_LINE_CAP]
+        if m.group(4) == ":":
+            keep = (pattern_rx is None
+                    or _glob_match(pattern_rx, rel, base_rel)) \
+                and not _is_ignored(rel, False, ignore_rules)
+            if not keep:
+                continue
+            kept.append("%s:%s: %s" % (rel, m.group(3), text))
+        elif keep:
+            kept.append("%s:%s-%s" % (rel, m.group(3), text))
+    return kept
+
+
+def _cap_search_output(lines):
+    """Keep at most _SEARCH_CODE_CAP matches (plus their context lines)."""
+    kept = []
+    matches = 0
+    for line in lines:
+        m = _SEARCH_LINE_RE.match(line)
+        if m and m.group(4) == ":":
+            if matches >= _SEARCH_CODE_CAP:
+                kept.append("... [matches capped at %d]" % _SEARCH_CODE_CAP)
+                return kept
+            matches += 1
+        kept.append(line)
+    return kept
+
+
+def _search_code_fallback(ctx, rx, pattern_rx, base):
+    """Pure-Python scan used when ripgrep is unavailable: same
+    gitignore rules, skip dirs and output format as the rg path."""
+    rules = _gitignore_rules(ctx.root)
+    base_rel = base.relative_to(ctx.root).as_posix()
+    targets = [base] if base.is_file() else [
+        Path(dp) / fn
+        for dp, dns, fns in os.walk(base)
+        for dn in [dns.__setitem__(slice(None), [d for d in dns if d not in _SKIP_DIRS])]
+        for fn in fns
+    ]
+    hits = []
+    matches = 0
+    capped = False
+    for f in targets:
+        if capped:
+            break
+        rel = f.relative_to(ctx.root).as_posix()
+        if _is_ignored(rel, False, rules):
+            continue
+        if pattern_rx and not _glob_match(pattern_rx, rel, base_rel):
+            continue
+        try:
+            if f.stat().st_size > 1024 * 1024:
+                continue
+            text = f.read_text(encoding="utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.splitlines()
+        for i, line in enumerate(lines, 1):
+            if matches >= _SEARCH_CODE_CAP:
+                capped = True
+                break
+            if rx.search(line):
+                matches += 1
+                hits.append("%s:%d: %s" % (rel, i, line.strip()[:_SEARCH_CODE_LINE_CAP]))
+                if i < len(lines):
+                    hits.append("%s:%d-%s" % (rel, i + 1, lines[i].strip()[:_SEARCH_CODE_LINE_CAP]))
+    if not hits:
+        return "(no matches)"
+    if capped:
+        hits.append("... [matches capped at %d]" % _SEARCH_CODE_CAP)
+    return "\n".join(hits)
+
+
+def tool_search_code(ctx, pattern, glob=None, path="."):
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        raise ToolError("bad regex: %s" % e)
+    base = _resolve(ctx, path)
+    pattern_rx = None
+    if glob is not None:
+        try:
+            pattern_rx = re.compile("^" + _glob_to_regex(glob) + "$")
+        except re.error as e:
+            raise ToolError("bad glob: %s" % e)
+    if shutil.which("rg"):
+        lines = _search_code_rg(ctx, rx, base)
+        if lines is not None:
+            base_rel = base.relative_to(ctx.root).as_posix()
+            lines = _normalize_search_lines(
+                lines, pattern_rx, base_rel, _gitignore_rules(ctx.root))
+            lines = _cap_search_output(lines)
+            return "\n".join(lines) or "(no matches)"
+    return _search_code_fallback(ctx, rx, pattern_rx, base)
 
 
 # --------------------------------------------------------------------------
@@ -3535,6 +3701,7 @@ TOOL_FUNCS = {
     "remember": tool_remember,
     "list_files": tool_list_files,
     "grep": tool_grep,
+    "search_code": tool_search_code,
     "run_shell": tool_run_shell,
     "task_output": tool_task_output,
     "task_stop": tool_task_stop,
@@ -5527,6 +5694,8 @@ def _describe_call(name, args):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
+    if name == "search_code":
+        return "search_code %r" % args.get("pattern", "")
     if name == "loophalt_scan":
         return "loophalt scan %s" % args.get("path", ".")
     if name == "list_files":

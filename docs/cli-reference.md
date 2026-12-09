@@ -16,6 +16,7 @@ nexvora --run-automations                     # run every due automation once (f
 nexvora config validate                       # check .nexvora.json without starting a session
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
 nexvora completions bash                      # print a bash completion script (zsh also available)
+nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 ```
 
 Run `nexvora --help` for the same flag list from the shell. This
@@ -66,6 +67,7 @@ interactive session.
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash` or `zsh` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash) or, for zsh, after `compinit` — or save the zsh output as `_nexvora` in a directory on `$fpath`. |
+| `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands
 
@@ -87,6 +89,7 @@ session itself.
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
+| `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
 ## Configuration file (`.nexvora.json`)
@@ -166,6 +169,20 @@ Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
 as recorded; no dollar cost is shown, because the repo has no price
 table to compute one from.
+
+## Session search
+
+`nexvora sessions search <query...>` searches message text across all
+saved sessions, locally — no index is built or kept. Matching is
+case-insensitive, and a multi-word query is an AND: every word must
+appear somewhere in a session's messages. Sessions are scanned
+newest first and the scan stops once `--limit` matches (default 20)
+are collected, so it stays fast with hundreds of saved sessions;
+corrupt session files are skipped. Each match prints the session
+name, up to three one-line context snippets (secrets redacted, as in
+session export), and the `/resume <name>` / `nexvora --resume <name>`
+command that reopens it. Exit 0 whether or not anything matched.
+`/sessions search <query>` is the REPL equivalent.
 
 ## Shell hardening: environment scrubbing and `--no-network`
 

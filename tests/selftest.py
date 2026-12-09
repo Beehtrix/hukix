@@ -2032,6 +2032,251 @@ class TestReview(unittest.TestCase):
             shutil.rmtree(plain, ignore_errors=True)
 
 
+class _FakeGithubResponse:
+    """Minimal urlopen response: status + body, usable as a context manager."""
+
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class TestPrReview(unittest.TestCase):
+    # Issue #100: --review takes a PR number or URL and reviews the PR's
+    # diff against its base; --post publishes the review as a comment.
+    # The PR fetch is mocked end to end — no network, no token.
+    FIXTURE_DIFF = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " x = 1\n"
+        "-old_call()\n"
+        "+new_call(fixture_pr_value)\n"
+        " y = 2\n"
+        "diff --git a/src/b.py b/src/b.py\n"
+        "index 3333333..4444444 100644\n"
+        "--- a/src/b.py\n"
+        "+++ b/src/b.py\n"
+        "@@ -10,2 +10,3 @@ def f():\n"
+        "     pass\n"
+        "+    added_in_fixture_pr()\n"
+    )
+    FIXTURE_META = {
+        "title": "Add the widget (fixes #99)",
+        "base": {"ref": "main"},
+        "head": {"sha": "abc1234def567890"},
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-pr-review-")
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.env = env
+        subprocess.run(["git", "init", "-q", self.tmp], check=True, env=env)
+        Path(self.tmp, "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", self.tmp, "add", "."],
+                       check=True, env=env)
+        subprocess.run(["git", "-C", self.tmp, "commit", "-qm", "init"],
+                       check=True, env=env)
+        # A local uncommitted change that must NOT leak into a PR review:
+        # the reviewed diff is the fixture PR's, never the local tree's.
+        Path(self.tmp, "app.py").write_text("x = 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", self.tmp, "remote", "add", "origin",
+                        "https://github.com/loophalt/hukix.git"],
+                       check=True, env=env)
+        self.printed = []
+        self.ctx = la.Context(self.tmp, print_fn=self.printed.append)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake_urlopen(self):
+        seen = []
+
+        def fake(req, timeout=60):
+            seen.append((req.full_url, req.get_header("Accept"),
+                         req.get_method()))
+            if "application/vnd.github.diff" in (req.get_header("Accept") or ""):
+                body = self.FIXTURE_DIFF.encode("utf-8")
+            else:
+                body = json.dumps(self.FIXTURE_META).encode("utf-8")
+            return _FakeGithubResponse(200, body)
+
+        fake.seen = seen
+        return fake
+
+    def _fixture_pr(self, owner, repo, number):
+        self.assertEqual((owner, repo, number), ("loophalt", "hukix", 123))
+        return {"number": 123,
+                "title": self.FIXTURE_META["title"],
+                "base_ref": "main",
+                "head_sha": self.FIXTURE_META["head"]["sha"],
+                "diff": self.FIXTURE_DIFF}
+
+    def _stub_provider(self, seen):
+        class Stub:
+            name = "stub"
+            model = "m"
+
+            def chat(self, system, messages):
+                seen["system"] = system
+                seen["prompt"] = messages[-1]["content"]
+                seen["plan"] = ctx.plan_mode
+                return {"text": "VERDICT: approve", "tool_calls": [],
+                        "usage": {"input": 0, "output": 0}}
+
+        ctx = self.ctx
+        return Stub()
+
+    def test_parse_pr_ref(self):
+        self.assertEqual(la.parse_pr_ref("123"), (None, None, 123))
+        self.assertEqual(
+            la.parse_pr_ref("https://github.com/loophalt/hukix/pull/123"),
+            ("loophalt", "hukix", 123))
+        self.assertEqual(
+            la.parse_pr_ref("https://github.com/loophalt/hukix/pull/123/files"),
+            ("loophalt", "hukix", 123))
+        self.assertIsNone(la.parse_pr_ref("main"))
+        self.assertIsNone(la.parse_pr_ref(""))
+        self.assertIsNone(la.parse_pr_ref("loophalt/hukix#123"))
+        self.assertIsNone(la.parse_pr_ref("https://example.com/pull/123"))
+
+    def test_github_slug_from_remote(self):
+        self.assertEqual(la._github_slug(Path(self.tmp)),
+                         ("loophalt", "hukix"))
+        subprocess.run(["git", "-C", self.tmp, "remote", "set-url",
+                        "origin", "git@github.com:loophalt/hukix.git"],
+                       check=True, env=self.env)
+        self.assertEqual(la._github_slug(Path(self.tmp)),
+                         ("loophalt", "hukix"))
+        subprocess.run(["git", "-C", self.tmp, "remote", "set-url",
+                        "origin", "https://gitlab.com/loophalt/hukix.git"],
+                       check=True, env=self.env)
+        self.assertIsNone(la._github_slug(Path(self.tmp)))
+
+    def test_fetch_pr_uses_metadata_and_diff_endpoints(self):
+        fake = self._fake_urlopen()
+        pr = la.fetch_pr("loophalt", "hukix", 123, urlopen=fake)
+        self.assertEqual(pr["title"], "Add the widget (fixes #99)")
+        self.assertEqual(pr["base_ref"], "main")
+        self.assertEqual(pr["head_sha"], "abc1234def567890")
+        self.assertEqual(pr["diff"], self.FIXTURE_DIFF)
+        urls = [u for u, _accept, _m in fake.seen]
+        self.assertEqual(urls, [
+            "https://api.github.com/repos/loophalt/hukix/pulls/123",
+            "https://api.github.com/repos/loophalt/hukix/pulls/123"])
+        accepts = [a for _u, a, _m in fake.seen]
+        self.assertIn("application/vnd.github+json", accepts)
+        self.assertIn("application/vnd.github.diff", accepts)
+
+    def test_fetch_pr_missing_is_a_tool_error(self):
+        def missing(req, timeout=60):
+            raise _http_error(404)
+
+        with self.assertRaises(la.ToolError):
+            la.fetch_pr("loophalt", "hukix", 999, urlopen=missing)
+
+    def test_diff_files(self):
+        self.assertEqual(la._diff_files(self.FIXTURE_DIFF),
+                         ["src/a.py", "src/b.py"])
+        self.assertEqual(la._diff_files(""), [])
+
+    def test_run_review_pr_reviews_fixture_diff_not_local_tree(self):
+        seen = {}
+        out = la.run_review(self._stub_provider(seen), self.ctx, "123",
+                            pr_fetcher=self._fixture_pr)
+        self.assertEqual(out, "VERDICT: approve")
+        prompt = seen["prompt"]
+        self.assertIn("Review pull request #123 (loophalt/hukix)", prompt)
+        self.assertIn("Add the widget (fixes #99)", prompt)
+        self.assertIn("Base: main", prompt)
+        self.assertIn("abc1234def56", prompt)  # head sha cited
+        self.assertIn("src/a.py", prompt)
+        self.assertIn("+new_call(fixture_pr_value)", prompt)
+        self.assertIn("+    added_in_fixture_pr()", prompt)
+        # The local uncommitted change must not be reviewed.
+        self.assertNotIn("+x = 2", prompt)
+        self.assertTrue(seen["plan"])       # forced read-only during review
+        self.assertFalse(self.ctx.plan_mode)  # restored afterwards
+        self.assertIn("code-review mode", seen["system"])
+
+    def test_run_review_pr_url_pins_repo(self):
+        seen = {}
+        la.run_review(self._stub_provider(seen), self.ctx,
+                      "https://github.com/loophalt/hukix/pull/123",
+                      pr_fetcher=self._fixture_pr)
+        self.assertIn("Review pull request #123 (loophalt/hukix)", seen["prompt"])
+
+    def test_run_review_pr_without_remote_is_a_tool_error(self):
+        subprocess.run(["git", "-C", self.tmp, "remote", "remove", "origin"],
+                       check=True, env=self.env)
+        with self.assertRaises(la.ToolError):
+            la.run_review(self._stub_provider({}), self.ctx, "123",
+                          pr_fetcher=self._fixture_pr)
+
+    def test_run_review_post_publishes_after_showing_locally(self):
+        seen = {}
+        posted = {}
+
+        def poster(owner, repo, number, body):
+            posted.update(owner=owner, repo=repo, number=number, body=body)
+            return "https://github.com/loophalt/hukix/pull/123#issuecomment-1"
+
+        out = la.run_review(self._stub_provider(seen), self.ctx, "123",
+                            post=True, pr_fetcher=self._fixture_pr,
+                            pr_poster=poster)
+        self.assertEqual(out, "VERDICT: approve")
+        self.assertEqual(posted, {"owner": "loophalt", "repo": "hukix",
+                                  "number": 123, "body": "VERDICT: approve"})
+        self.assertTrue(any("Posted review as a comment on PR #123"
+                            in line for line in self.printed))
+
+    def test_post_without_pr_is_usage_error_before_any_model_call(self):
+        seen = {}
+        with self.assertRaises(la.ToolError):
+            la.run_review(self._stub_provider(seen), self.ctx, "",
+                          post=True)
+        self.assertNotIn("prompt", seen)  # no model call was made
+
+    def test_post_pr_comment_needs_token(self):
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "", "GH_TOKEN": ""}):
+            with self.assertRaises(la.ToolError):
+                la.post_pr_comment("loophalt", "hukix", 123, "hi")
+
+    def test_post_pr_comment_posts_json_body(self):
+        captured = {}
+
+        def fake(req, timeout=60):
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeGithubResponse(
+                201, json.dumps(
+                    {"html_url": "https://github.com/x#issuecomment-1"}
+                ).encode("utf-8"))
+
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "tok-test-12345678"}):
+            url = la.post_pr_comment("loophalt", "hukix", 123,
+                                     "VERDICT: approve", urlopen=fake)
+        self.assertEqual(
+            url, "https://github.com/x#issuecomment-1")
+        self.assertEqual(
+            captured["url"],
+            "https://api.github.com/repos/loophalt/hukix/issues/123/comments")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["body"], {"body": "VERDICT: approve"})
+
+
 class TestSkills(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-skills-")

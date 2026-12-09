@@ -11,6 +11,7 @@ nexvora --resume my-session                   # pick a saved session back up
 nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 nexvora --json "add a login form"             # one-shot with JSON output (below)
 nexvora --review [base]                       # review the current diff and exit
+nexvora --review 123 --post                   # review PR #123 and post the review as a comment
 nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
@@ -51,7 +52,8 @@ interactive session.
 | `--append-system-prompt-file` | `PATH` | — | Append the contents of `PATH` after the project memory file and skills catalogue. Mutually exclusive with `--append-system-prompt`. |
 | `--allowed-tools` | comma-separated tool names | all tools | Expose only these tools to the model (sub-agents included). Unknown names are rejected with exit 2. |
 | `--disallowed-tools` | comma-separated tool names | none | Remove these tools from the full set. MCP tools are named by their full name, e.g. `mcp__docs__search`. Unknown names are rejected with exit 2. |
-| `--review` | optional base ref | working-tree diff | Review the current diff (optionally against a base ref, e.g. `--review main`) and exit. |
+| `--review` | optional base ref, PR number, or PR URL | working-tree diff | Review the current diff (optionally against a base ref, e.g. `--review main`) or a pull request by number or URL for the current repo (e.g. `--review 123`), reviewing the PR's diff against its base, and exit. |
+| `--post` | — | off | With `--review <PR number\|URL>`, publish the review as a PR comment after showing it locally. Without a PR target it is a usage error; without this flag nothing is written to GitHub. Posting needs `GITHUB_TOKEN` (or `GH_TOKEN`). |
 | `--automate` | `INSTRUCTION` | — | Design one automation from a plain instruction using the model, save it, print the spec and exit. |
 | `--run-automations` | — | off | Run every due automation once (meant for cron / Task Scheduler) and exit. |
 | `--debug-file` | `PATH` | — | Append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to `PATH`; secrets are redacted. |

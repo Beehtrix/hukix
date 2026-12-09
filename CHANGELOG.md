@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Documented hook recipes (fixes #72). `docs/hooks.md` documents the
+  hook event contract in one page (stdin JSON, exit codes, environment,
+  which events can block and which are observe-only), and three complete,
+  tested recipes ship as real files in `examples/hooks/`: a PreToolUse
+  dangerous-command validator (blocks `rm -rf /`, piping a download
+  into a shell, fork bombs, and other destructive commands with exit 2;
+  malformed input never blocks), a PostToolUse auto-format-on-edit hook
+  (formatter from `HOOK_FORMATTER`, default `black -q`), and a
+  PostToolUse scan-on-write hook wiring the Loophalt scanner after file
+  changes. 11 new selftests run each recipe as a real subprocess
+  (361 total).
+
 - Automations keep their last 50 runs with timing, outcome, steps, token
   usage, and a summary. Use `list_automations` to see the last outcome or
   pass `history_for` to view a job's recorded runs (fixes #99).

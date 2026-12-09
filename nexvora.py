@@ -2079,15 +2079,47 @@ def _meta_map(html_text):
     return metas
 
 
+_SITEMAP_INDEX_CHILD_CAP = 5
+
+
+def _sitemap_locs(raw):
+    """All <loc> values in a sitemap document."""
+    return re.findall(r"<loc>([^<]+)</loc>",
+                      raw.decode("utf-8", errors="replace"))
+
+
 def _site_pages(base_url):
-    """Best-effort page list from /sitemap.xml (first level only)."""
+    """Best-effort page list from /sitemap.xml.
+
+    Follows a sitemap index one level down (#176): when /sitemap.xml
+    lists other sitemaps instead of pages, the child sitemaps are
+    fetched (capped at _SITEMAP_INDEX_CHILD_CAP) and the reported
+    count is the real page count — index children are never counted
+    as pages. A plain sitemap behaves as before.
+    """
     try:
-        raw, _ct, _h, _f = _fetch_raw(base_url.rstrip("/") + "/sitemap.xml", limit=512 * 1024)
-        locs = re.findall(r"<loc>([^<]+)</loc>", raw.decode("utf-8", errors="replace"))
-        pages = [u for u in locs if not u.endswith(".xml")]
-        return len(locs), pages[:25]
+        raw, _ct, _h, _f = _fetch_raw(base_url.rstrip("/") + "/sitemap.xml",
+                                      limit=512 * 1024)
     except ToolError:
         return 0, []
+    text = raw.decode("utf-8", errors="replace")
+    locs = re.findall(r"<loc>([^<]+)</loc>", text)
+    if "<sitemapindex" in text:
+        pages = []
+        seen = set()
+        children = [u for u in locs if u.endswith(".xml")]
+        for child in children[:_SITEMAP_INDEX_CHILD_CAP]:
+            try:
+                craw, _ct, _h, _f = _fetch_raw(child, limit=512 * 1024)
+            except ToolError:
+                continue
+            for url in _sitemap_locs(craw):
+                if not url.endswith(".xml") and url not in seen:
+                    seen.add(url)
+                    pages.append(url)
+        return len(pages), pages[:25]
+    pages = [u for u in locs if not u.endswith(".xml")]
+    return len(pages), pages[:25]
 
 
 def tool_site_info(ctx, url):

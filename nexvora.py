@@ -5860,8 +5860,8 @@ def _deserialize_file_checkpoints(entries):
 
 
 def save_session(name, messages, root=None, checkpoints=None,
-                 file_checkpoints=None, provider=None, model=None,
-                 usage=None):
+                 file_checkpoints=None, todos=None, provider=None,
+                 model=None, usage=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name or "last") or "last"
     path = _session_dir() / (safe + ".json")
     # provider/model/usage (issue #55) are recorded so a transcript
@@ -5881,7 +5881,8 @@ def save_session(name, messages, root=None, checkpoints=None,
                          if isinstance(usage, dict) else None),
                "checkpoints": _redact_value(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
-                   file_checkpoints)}
+                   file_checkpoints),
+               "todos": copy.deepcopy(todos or [])}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
     return path
 
@@ -5916,7 +5917,11 @@ def load_session(name):
 
 
 def restore_session_checkpoints(ctx, data):
-    """Load conversation + file checkpoints from a session payload (#10)."""
+    """Load conversation + file checkpoints from a session payload (#10).
+
+    Also restores the todo list (#173); sessions saved before todos
+    were persisted have no "todos" field and resume with an empty plan.
+    """
     if not data:
         return
     ctx.conversation_checkpoints = copy.deepcopy(data.get("checkpoints") or [])
@@ -5931,6 +5936,15 @@ def restore_session_checkpoints(ctx, data):
     if isinstance(usage, dict):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
+    todos = []
+    for item in data.get("todos") or []:
+        if not isinstance(item, dict) or "text" not in item:
+            continue
+        status = item.get("status", "pending")
+        if status not in ("pending", "in_progress", "done"):
+            status = "pending"
+        todos.append({"text": str(item["text"]), "status": status})
+    ctx.todos = todos
 
 
 # --------------------------------------------------------------------------
@@ -6698,6 +6712,7 @@ def handle_repl_command(line, session):
         save_session("last", session.messages, root=ctx.root,
                      checkpoints=ctx.conversation_checkpoints,
                      file_checkpoints=ctx.checkpoints,
+                     todos=ctx.todos,
                      **_session_save_kwargs(ctx, session.provider))
         return "exit"
     if line == "/help":
@@ -6835,7 +6850,7 @@ def handle_repl_command(line, session):
         print("Saved to %s" % save_session(
             line[5:].strip() or "last", session.messages, root=ctx.root,
             checkpoints=ctx.conversation_checkpoints,
-            file_checkpoints=ctx.checkpoints,
+            file_checkpoints=ctx.checkpoints, todos=ctx.todos,
             **_session_save_kwargs(ctx, session.provider)))
         return True
     if line == "/resume" or line.startswith("/resume "):
@@ -6949,6 +6964,7 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
     path = save_session(fork_name, messages, root=ctx.root,
                         checkpoints=ctx.conversation_checkpoints,
                         file_checkpoints=ctx.checkpoints,
+                        todos=ctx.todos,
                         provider=data.get("provider"),
                         model=data.get("model"),
                         usage=data.get("usage"))
@@ -7468,6 +7484,7 @@ def main(argv=None):
             save_session("last", messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
                          **_session_save_kwargs(ctx, provider))
         except KeyboardInterrupt:
             outcome = TURN_INTERRUPTED
@@ -7518,6 +7535,7 @@ def main(argv=None):
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,
+                         todos=ctx.todos,
                          **_session_save_kwargs(ctx, session.provider))
         except ToolError as e:
             print("error: %s" % e)

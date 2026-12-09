@@ -87,6 +87,7 @@ session itself.
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary. |
 | `/skills` | List project skills. |
+| `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). |

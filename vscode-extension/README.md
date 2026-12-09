@@ -18,8 +18,10 @@ REPL already work exactly as designed.
 
 - `nexvora.command` — how to launch the agent (default `nexvora`; point it
   at a full path if the CLI is not on your PATH).
-- `nexvora.provider` — `anthropic`, `openai`, `gemini` or `ollama`
-  (empty = agent default / auto-detect from API keys).
+- `nexvora.provider` — one of `anthropic`, `openai`, `openai-compatible`,
+  `compatible`, `ollama`, `lmstudio`, `llamacpp`, `vllm`, `gemini`, `moonshot`,
+  `groq`, `openrouter` or `mistral` (empty = agent default / auto-detect from
+  API keys).
 - `nexvora.model` — model override (empty = provider default).
 
 ## Install (from source)

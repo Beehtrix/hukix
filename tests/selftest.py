@@ -4610,6 +4610,21 @@ class TestReadmeToolsTable(unittest.TestCase):
             self.assertIn("`%s`" % spec["name"], table, spec["name"])
 
 
+class TestReadmeSelftestCount(unittest.TestCase):
+    # README advertises how many tests the selftest has; adding a test
+    # must update that number (issue #215).
+    def test_readme_count_matches_suite(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        block = text[text.index("## Development"):
+                     text.index("### Continuous integration")]
+        match = re.search(r"# (\d+) tests", block)
+        self.assertIsNotNone(match, "README has no selftest count")
+        source = (REPO_ROOT / "tests" / "selftest.py").read_text(
+            encoding="utf-8")
+        count = len(re.findall(r"^    def test_", source, re.MULTILINE))
+        self.assertEqual(int(match.group(1)), count)
+
+
 class TestCliReferenceSync(unittest.TestCase):
     # docs/cli-reference.md is the user-facing copy of the CLI surface;
     # if a flag, REPL command, config key or env var is added in code,
@@ -5419,6 +5434,43 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertEqual(restored, [{"role": "user", "content": "hello"}])
         self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
                          "v1")
+
+    def test_todos_survive_session_roundtrip(self):
+        # Issue #173: resuming a session dropped the todo list because
+        # save_session never persisted it.
+        la.run_tool(self.ctx, "todo_write", {"items": [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR"}]})
+        messages = [{"role": "user", "content": "hello"}]
+        la.save_session("work", messages, root=self.root,
+                        checkpoints=self.ctx.conversation_checkpoints,
+                        file_checkpoints=self.ctx.checkpoints,
+                        todos=self.ctx.todos)
+        data = la.load_session_data("work")
+        self.assertEqual(data["todos"], [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR", "status": "pending"}])
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx2, data)
+        self.assertEqual(ctx2.todos, [
+            {"text": "write the fix", "status": "done"},
+            {"text": "add a selftest", "status": "in_progress"},
+            {"text": "open the PR", "status": "pending"}])
+
+    def test_session_without_todos_field_resumes_empty_plan(self):
+        # Sessions saved before #173 have no "todos" field; they must
+        # still load, resuming with an empty plan instead of an error.
+        la.save_session("old", [{"role": "user", "content": "hello"}],
+                        root=self.root)
+        path = Path(self.tmp.name) / ".nexvora" / "sessions" / "old.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["todos"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        ctx2 = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx2, la.load_session_data("old"))
+        self.assertEqual(ctx2.todos, [])
 
     def test_run_rewind_lists_restores_and_forks(self):
         (self.root / "a.txt").write_text("v1", encoding="utf-8")
@@ -6391,6 +6443,81 @@ class TestAskUser(unittest.TestCase):
             self.assertEqual(len(seen), 1, argv)
             self.assertEqual(seen[0].interactive, expected, argv)
 
+
+
+class TestAutoMemory(unittest.TestCase):
+    """Auto-memory (issue #50): remember, recall, /memory, deletion."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_save_then_recall_in_new_session(self):
+        result = la.tool_remember(
+            self.ctx, "tests need the FOO env var set")
+        self.assertIn("remembered", result)
+        store = self.root / ".nexvora" / "memory.md"
+        text = store.read_text(encoding="utf-8")
+        self.assertIn("- tests need the FOO env var set "
+                      "(source: session last, ", text)
+        # A fresh context (new session) loads the fact into context.
+        name, mem_text = la.load_memory(self.root)
+        self.assertIn(".nexvora/memory.md", name)
+        self.assertIn("tests need the FOO env var set", mem_text)
+        system = la.build_system_prompt(la.Context(self.root))
+        self.assertIn("tests need the FOO env var set", system)
+
+    def test_memory_command_lists_facts_and_origin(self):
+        la.tool_remember(self.ctx, "deploys go through script Y",
+                         source="session deploy-fix")
+        printed = []
+        session = la.ReplSession(None, self.ctx, [], "", {}, 40)
+        with patch("builtins.print", printed.append):
+            self.assertTrue(la.handle_repl_command("/memory", session))
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("deploys go through script Y", out)
+        self.assertIn("session deploy-fix", out)
+
+    def test_user_deletion_stops_recall(self):
+        la.tool_remember(self.ctx, "the staging DB is reset nightly")
+        store = self.root / ".nexvora" / "memory.md"
+        kept = [ln for ln in store.read_text(encoding="utf-8").splitlines()
+                if "staging DB" not in ln]
+        store.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        _name, mem_text = la.load_memory(self.root)
+        self.assertNotIn("staging DB", mem_text)
+
+    def test_secrets_are_refused_not_stored(self):
+        for fact in ("the API key is sk-ant-abcdefghijklmnopqrst",
+                     "password is hunter2hunter2",
+                     "token=abcdefgh12345678 for deploys"):
+            with self.assertRaises(la.ToolError, msg=fact):
+                la.tool_remember(self.ctx, fact)
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        self.assertFalse((self.root / ".nexvora" / "memory.md").exists())
+
+    def test_duplicate_and_validation(self):
+        la.tool_remember(self.ctx, "builds run through make release")
+        again = la.tool_remember(self.ctx, "Builds run through make release")
+        self.assertIn("already remembered", again)
+        self.assertEqual(len(la.load_auto_memory(self.root)), 1)
+        with self.assertRaises(la.ToolError):
+            la.tool_remember(self.ctx, "   ")
+        with self.assertRaises(la.ToolError):
+            la.tool_remember(self.ctx, "x" * 501)
+
+    def test_remember_is_a_write_tool(self):
+        self.assertIn("remember", la.WRITE_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "remember", {"fact": "a fact"})
+        self.assertIn("plan mode", result)
+        self.assertEqual(la.load_auto_memory(self.root), [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

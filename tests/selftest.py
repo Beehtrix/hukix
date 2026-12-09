@@ -12,11 +12,14 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
 """
 
 import contextlib
+import hashlib
+import http.server
 import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -161,6 +164,77 @@ class AgentLoopTest(unittest.TestCase):
             self.assertIn("NOT scanned", result)
 
 
+class TestToolOutputSpill(unittest.TestCase):
+    """Issue #22: oversized tool results spill to a file at capture time."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.spill_tmp = tempfile.TemporaryDirectory()
+        self.spills = Path(self.spill_tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append,
+                              max_tool_output_chars=100)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        self.spill_tmp.cleanup()
+
+    def _run(self, script):
+        provider = ScriptedProvider(script)
+        messages = []
+        with patch.object(la, "_session_dir", return_value=self.spills):
+            final = la.agent_turn(provider, self.ctx, messages, "go")
+        return final, messages
+
+    def test_oversized_tool_output_spills_to_file(self):
+        big = "%s -c %s" % (sys.executable, json.dumps("print('y' * 20000)"))
+        script = [
+            {"text": "", "tool_calls": [call("1", "run_shell", {"command": big})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        final, messages = self._run(script)
+        self.assertEqual(final, "done")
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(results), 1)
+        shown = results[0]
+        # head + tail kept, middle replaced by the spill note
+        self.assertTrue(shown.startswith("exit code 0\n" + "y" * 37))
+        self.assertTrue(shown.endswith("y" * 50))
+        self.assertNotIn("y" * 20000, shown)
+        self.assertIn("output truncated: 20012 chars total", shown)
+        spilled = list((self.spills / "spills").glob("*.txt"))
+        self.assertEqual(len(spilled), 1)
+        self.assertIn(str(spilled[0]), shown)
+        full = spilled[0].read_text(encoding="utf-8")
+        self.assertEqual(len(full), 20012)
+        self.assertTrue(full.startswith("exit code 0\n"))
+        self.assertIn("y" * 20000, full)
+
+    def test_small_tool_output_untouched(self):
+        script = [
+            {"text": "", "tool_calls": [
+                call("1", "run_shell", {"command": "echo hello"})]},
+            {"text": "done", "tool_calls": []},
+        ]
+        final, messages = self._run(script)
+        self.assertEqual(final, "done")
+        results = [m["content"] for m in messages if m["role"] == "tool"]
+        self.assertEqual(results, ["exit code 0\nhello"])
+        self.assertFalse((self.spills / "spills").exists())
+
+    def test_max_tool_output_chars_config(self):
+        warnings, errors = la.validate_config_data(
+            {"max_tool_output_chars": 5000})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data({"max_tool_output_chars": 0})
+        self.assertEqual(len(errors), 1)
+        _w, errors = la.validate_config_data({"max_tool_output_chars": "big"})
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(la.Context(self.root).max_tool_output_chars, 8000)
+
+
 class ToolTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -302,6 +376,22 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "grep", {"pattern": "needle"})
         self.assertIn("m.py:2", out)
 
+    def test_grep_rejects_nested_quantifier(self):
+        # Issue #169 repro: (a+)+$ against 40 a's + b never returns in
+        # plain re; the guard must refuse it before any matching happens.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "m.py", "content": "a" * 40 + "b\n"})
+        out = la.run_tool(self.ctx, "grep", {"pattern": "(a+)+$"})
+        self.assertIn("nested quantifier", out)
+
+    def test_grep_grouped_alternation_still_works(self):
+        # A quantified group with no quantifier inside is fine.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "m.py", "content": "ab\ncd\n"})
+        out = la.run_tool(self.ctx, "grep", {"pattern": "(ab|cd)+"})
+        self.assertIn("m.py:1", out)
+
+
     def test_list_files_skips_noise(self):
         la.run_tool(self.ctx, "write_file", {"path": "keep.py", "content": ""})
         (self.root / "node_modules").mkdir()
@@ -399,6 +489,145 @@ class ToolTest(unittest.TestCase):
                                     {"src": "a.txt", "dst": "b.txt"})
                         .startswith("error: plan mode is ON"))
         self.assertTrue((self.root / "a.txt").exists())
+
+
+class TestPermissionRules(unittest.TestCase):
+    """Fine-grained approval rules from .nexvora/permissions.json (#6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.prompts = []
+        self.answers = iter([])
+
+        def _input(prompt):
+            self.prompts.append(prompt)
+            return next(self.answers)
+
+        self.ctx = la.Context(self.root, auto_yes=False,
+                              input_fn=_input, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_rules(self, rules):
+        d = self.root / ".nexvora"
+        d.mkdir(exist_ok=True)
+        (d / "permissions.json").write_text(
+            json.dumps({"rules": rules}))
+
+    def test_deny_rule_blocks_shell_without_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "rm *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "rm -rf x"})
+        self.assertIn("denied by permission rule", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_deny_wins_over_allow(self):
+        self._write_rules([
+            {"tool": "run_shell", "action": "allow", "args": "git *"},
+            {"tool": "run_shell", "action": "deny", "args": "git push *"},
+        ])
+        out = la.run_tool(self.ctx, "run_shell",
+                          {"command": "git push origin main"})
+        self.assertIn("denied by permission rule", out)
+        self.assertEqual(self.prompts, [])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "git --version"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("git version", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_allow_rule_skips_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hello"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("hello", out)
+        self.assertEqual(self.prompts, [])
+
+    def test_allow_glob_no_match_falls_back_to_prompt(self):
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "ls"})
+        self.assertEqual(out, "user declined to run this command")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_ask_fallback_with_no_rules(self):
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertEqual(out, "user declined to run this command")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_deny_rule_blocks_write_file(self):
+        self._write_rules([{"tool": "write_file", "action": "deny",
+                            "args": "secrets/*"}])
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/x.txt", "content": "nope"})
+        self.assertIn("denied by permission rule", out)
+        self.assertFalse((self.root / "secrets" / "x.txt").exists())
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "ok.txt", "content": "fine"})
+        self.assertNotIn("denied", out)
+        self.assertTrue((self.root / "ok.txt").exists())
+
+    def test_wildcard_tool_rule(self):
+        self._write_rules([{"tool": "*", "action": "deny"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "a.txt", "content": "x"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_rule_without_args_matches_any_call(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_plan_mode_blocks_writes_despite_allow(self):
+        self._write_rules([{"tool": "write_file", "action": "allow"}])
+        self.ctx.plan_mode = True
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "a.txt", "content": "x"})
+        self.assertTrue(out.startswith("error: plan mode is ON"))
+        self.assertFalse((self.root / "a.txt").exists())
+
+    def test_malformed_permissions_file_is_ignored(self):
+        d = self.root / ".nexvora"
+        d.mkdir(exist_ok=True)
+        (d / "permissions.json").write_text("{not json")
+        self.answers = iter(["n"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_edit_option_runs_edited_command(self):
+        self.answers = iter(["e", "echo edited"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertIn("exit code 0", out)
+        self.assertIn("edited", out)
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_edit_option_empty_cancels(self):
+        self.answers = iter(["e", ""])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertEqual(out, "user declined to run this command")
+
+    def test_edit_to_denied_command_is_blocked(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "rm *"}])
+        self.answers = iter(["e", "rm -rf /"])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo orig"})
+        self.assertIn("denied by permission rule", out)
+
+    def test_rules_reload_when_file_changes(self):
+        self._write_rules([{"tool": "run_shell", "action": "deny",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("denied by permission rule", out)
+        self._write_rules([{"tool": "run_shell", "action": "allow",
+                            "args": "echo *"}])
+        out = la.run_tool(self.ctx, "run_shell", {"command": "echo hi"})
+        self.assertIn("exit code 0", out)
 
 
 class ProviderConvertTest(unittest.TestCase):
@@ -1191,6 +1420,111 @@ class TestMemoryImports(unittest.TestCase):
         out = la.expand_memory_imports(text, self.tmp)
         self.assertEqual(out, text)
 
+class TestHierarchicalMemory(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _set_home(self, path):
+        os.environ["HOME"] = str(path)
+
+    def test_user_level_file_loads_first(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule: always test.\n",
+                                             encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule: use tabs.\n",
+                                              encoding="utf-8")
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual([label for label, _ in entries],
+                         ["~/.nexvora/NEXVORA.md", "NEXVORA.md"])
+        name, text = la.load_memory(self.tmp)
+        self.assertEqual(name, "~/.nexvora/NEXVORA.md, NEXVORA.md")
+        self.assertLess(text.index("User rule"), text.index("Project rule"))
+
+    def test_parent_directories_load_root_first_nearer_later(self):
+        deep = self.root / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (self.root / "a" / "AGENTS.md").write_text("Org rule.\n",
+                                                   encoding="utf-8")
+        (self.root / "a" / "b" / "NEXVORA.md").write_text("Team rule.\n",
+                                                         encoding="utf-8")
+        (deep / "CLAUDE.md").write_text("Project rule.\n", encoding="utf-8")
+        entries = la.load_memory_files(str(deep))
+        self.assertEqual([label for label, _ in entries],
+                         ["../../AGENTS.md", "../NEXVORA.md", "CLAUDE.md"])
+        _, text = la.load_memory(str(deep))
+        self.assertLess(text.index("Org rule"), text.index("Team rule"))
+        self.assertLess(text.index("Team rule"), text.index("Project rule"))
+
+    def test_first_file_per_directory_only(self):
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("Shadowed rule.\n",
+                                             encoding="utf-8")
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual([label for label, _ in entries], ["NEXVORA.md"])
+        _, text = la.load_memory(self.tmp)
+        self.assertNotIn("Shadowed rule", text)
+
+    def test_same_file_loads_once(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        # The project root IS the user-level directory: one file, one load.
+        entries = la.load_memory_files(str(home_dir))
+        self.assertEqual(len(entries), 1)
+        self.assertIn("User rule", entries[0][1])
+
+    def test_no_files_returns_empty(self):
+        entries = la.load_memory_files(self.tmp)
+        self.assertEqual(entries, [])
+        self.assertEqual(la.load_memory(self.tmp), (None, ""))
+
+    def test_system_prompt_orders_user_before_project(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        system = la.build_system_prompt(ctx)
+        self.assertLess(system.index("User rule"), system.index("Project rule"))
+
+    def test_doctor_lists_memory_files(self):
+        self._set_home(self.tmp)
+        home_dir = self.root / ".nexvora"
+        home_dir.mkdir()
+        (home_dir / "NEXVORA.md").write_text("User rule.\n", encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text("Project rule.\n",
+                                              encoding="utf-8")
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {}, 40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/doctor", session)
+        self.assertTrue(result)
+        self.assertIn("Memory: ~/.nexvora/NEXVORA.md, NEXVORA.md",
+                      out.getvalue())
+
 class TestSystemPromptFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -1320,6 +1654,154 @@ class TestSystemPromptFlags(unittest.TestCase):
         self.assertIn("Fresh memory after clear.", session.system)
         self.assertLess(session.system.index("Fresh memory after clear."),
                         session.system.index("Keep me after clear."))
+
+
+class TestSessionExport(unittest.TestCase):
+    # Issue #55: saved sessions render to clean Markdown — header,
+    # turns, tool calls/results, truncation notes, secrets redacted.
+    SECRET = "sk-export-fixture-secret-12345"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fixture(self):
+        return {
+            "version": la.VERSION,
+            "saved_at": "2026-12-08T10:00:00",
+            "provider": "mock",
+            "model": "mock-model",
+            "root": str(self.root),
+            "usage": {"input": 120, "output": 45},
+            "messages": [
+                {"role": "user", "content": "Build the thing."},
+                {"role": "assistant", "content": "On it.",
+                 "tool_calls": [{"id": "t1", "name": "run_shell",
+                                 "args": {"command": "echo %s" % self.SECRET}}]},
+                {"role": "tool", "tool_call_id": "t1", "name": "run_shell",
+                 "content": "x" * 5000},
+                {"role": "assistant", "content": "Done."},
+            ],
+        }
+
+    def test_render_structure_truncation_and_redaction(self):
+        with patch.dict(os.environ, {"EXPORT_TEST_API_KEY": self.SECRET}):
+            text = la.render_session_markdown(self._fixture(), name="work")
+        self.assertTrue(text.startswith("# Session transcript — work"))
+        for needle in ("- Date: 2026-12-08T10:00:00",
+                       "- Provider: mock", "- Model: mock-model",
+                       "- Project: %s" % self.root,
+                       "- Usage: 120 input tokens, 45 output tokens",
+                       "- Cost: not recorded (no price table)",
+                       "## User", "Build the thing.",
+                       "## Assistant", "On it.", "Done.",
+                       "### Tool call: `run_shell`",
+                       "### Tool result: `run_shell`",
+                       "… truncated (5000 chars total; showing first %d)"
+                       % la.EXPORT_TRUNCATE_CHARS):
+            self.assertIn(needle, text, needle)
+        # Section order: user, assistant+call, result, final assistant.
+        order = [text.index(n) for n in ("## User", "## Assistant",
+                                         "### Tool call", "### Tool result",
+                                         "Done.")]
+        self.assertEqual(order, sorted(order))
+        # The planted secret never reaches the export.
+        self.assertNotIn(self.SECRET, text)
+        self.assertIn("[redacted]", text)
+
+    def test_render_old_session_header_is_honest(self):
+        text = la.render_session_markdown(
+            {"messages": [{"role": "user", "content": "hi"}]}, name="old")
+        for needle in ("- Date: unknown", "- Provider: unknown",
+                       "- Model: unknown", "- Project: unknown",
+                       "- Usage: not recorded", "- Cost: not recorded"):
+            self.assertIn(needle, text, needle)
+
+    def test_save_records_meta_and_resume_restores_usage(self):
+        la.save_session("meta", [{"role": "user", "content": "hi"}],
+                        root=self.root, provider="mock",
+                        model="mock-model",
+                        usage={"input": 7, "output": 3})
+        data = la.load_session_data("meta")
+        self.assertEqual(data["provider"], "mock")
+        self.assertEqual(data["model"], "mock-model")
+        self.assertEqual(data["usage"], {"input": 7, "output": 3})
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.restore_session_checkpoints(ctx, data)
+        self.assertEqual((ctx.usage_input, ctx.usage_output), (7, 3))
+
+    def test_agent_turn_accumulates_session_usage(self):
+        class UsageProvider:
+            name = "mock"
+            model = "mock-model"
+
+            def chat(self, system, messages):
+                return {"text": "ok", "tool_calls": [],
+                        "usage": {"input": 11, "output": 4}}
+
+        ctx = la.Context(self.tmp, print_fn=lambda *a: None)
+        la.agent_turn(UsageProvider(), ctx, [], "hello")
+        self.assertEqual((ctx.usage_input, ctx.usage_output), (11, 4))
+
+    def test_cli_export_stdout_file_and_missing(self):
+        la.save_session("work", self._fixture()["messages"],
+                        root=self.root, provider="mock",
+                        model="mock-model",
+                        usage={"input": 120, "output": 45})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "export", "work"])
+        self.assertEqual(rc, 0)
+        self.assertIn("# Session transcript — work", out.getvalue())
+        target = self.root / "out.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(target)])
+        self.assertEqual(rc, 0)
+        self.assertIn("## User", target.read_text(encoding="utf-8"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(la.main(["sessions", "export", "nope"]), 2)
+
+    def test_repl_export_current_and_saved(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        ctx.usage_input, ctx.usage_output = 5, 2
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(
+            provider, ctx, [{"role": "user", "content": "hello"}],
+            la.build_system_prompt(ctx), {}, max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/export", session)
+        self.assertTrue(result)
+        exported = self.root / "last.md"
+        self.assertTrue(exported.is_file())
+        text = exported.read_text(encoding="utf-8")
+        self.assertIn("hello", text)
+        self.assertIn("- Usage: 5 input tokens, 2 output tokens", text)
+        la.save_session("named", [{"role": "user", "content": "saved hi"}],
+                        root=self.root)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = la.handle_repl_command("/export named", session)
+        self.assertTrue(result)
+        self.assertIn("saved hi",
+                      (self.root / "named.md").read_text(encoding="utf-8"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/export ghost", session)
+        self.assertTrue(result)
+        self.assertIn("No such saved session.", out.getvalue())
 
 
 class _StubProvider:
@@ -1616,6 +2098,48 @@ class TestStreaming(unittest.TestCase):
                          [{"id": "t1", "name": "grep", "args": {"pattern": "x"}}])
         self.assertEqual(out["usage"], {"input": 11, "output": 7})
 
+    def test_anthropic_stream_truncated_tool_call_is_flushed(self):
+        # Issue #170: a stream cut off mid-tool-call (no content_block_stop,
+        # no message_stop) used to return an empty turn, silently dropping
+        # the call. The partial call is flushed instead, with args_error
+        # on the incomplete JSON so the loop requeries rather than
+        # proceeding as if the model said nothing.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 10}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "toolu_1",
+                               "name": "write_file"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '{"path": "index.html"'}},
+        ]
+        out = p._parse_stream(events, lambda t: None)
+        self.assertEqual(len(out["tool_calls"]), 1)
+        call = out["tool_calls"][0]
+        self.assertEqual(call["id"], "toolu_1")
+        self.assertEqual(call["name"], "write_file")
+        self.assertEqual(call["args"], {})
+        self.assertIn("args_error", call)
+        self.assertEqual(call["args_raw"], '{"path": "index.html"')
+
+    def test_anthropic_stream_truncated_complete_json_is_flushed(self):
+        # Cut off after the full arguments arrived but before
+        # content_block_stop: the call still executes, with no error.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "tool_use", "id": "t9",
+                               "name": "read_file"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "input_json_delta",
+                       "partial_json": '{"path": "a.py"}'}},
+        ]
+        out = p._parse_stream(events, lambda t: None)
+        self.assertEqual(out["tool_calls"],
+                         [{"id": "t9", "name": "read_file",
+                           "args": {"path": "a.py"}}])
+
     def test_openai_stream(self):
         p = la.OpenAIProvider("k", "m")
         events = [
@@ -1649,6 +2173,45 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(out["text"], "partial")
         self.assertEqual(out["tool_calls"][0]["name"], "grep")
         self.assertEqual(out["usage"], {"input": 2, "output": 3})
+
+    def test_anthropic_stream_error_raises(self):
+        # Issue #171 repro: an error event after partial text must raise,
+        # not return the partial answer as a completed turn.
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 10}}},
+            {"type": "content_block_start", "index": 0,
+             "content_block": {"type": "text"}},
+            {"type": "content_block_delta", "index": 0,
+             "delta": {"type": "text_delta", "text": "Half an answer..."}},
+            {"type": "error",
+             "error": {"type": "overloaded_error", "message": "Overloaded"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(iter(events), lambda t: None)
+        self.assertIn("Overloaded", str(cm.exception))
+
+    def test_openai_stream_error_raises(self):
+        p = la.OpenAIProvider("k", "m")
+        events = [
+            {"choices": [{"delta": {"content": "Half an answer..."}}]},
+            {"error": {"message": "Rate limit exceeded",
+                       "type": "rate_limit_error"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(events, lambda t: None)
+        self.assertIn("Rate limit exceeded", str(cm.exception))
+
+    def test_gemini_stream_error_raises(self):
+        p = la.GeminiProvider("k", "m")
+        events = [
+            {"candidates": [{"content": {"parts": [{"text": "Half an answer..."}]}}]},
+            {"error": {"code": 503, "message": "The model is overloaded.",
+                       "status": "UNAVAILABLE"}},
+        ]
+        with self.assertRaises(la.ToolError) as cm:
+            p._parse_stream(events, lambda t: None)
+        self.assertIn("overloaded", str(cm.exception))
 
     def test_agent_turn_streams_and_falls_back(self):
         class Streamy:
@@ -1960,6 +2523,218 @@ class TestMcp(unittest.TestCase):
         self.assertIn("grumble: something smelly happened",
                       self.servers[0].stderr_tail())
 
+    # -- remote MCP transports (issue #63) ---------------------------
+
+    def _http_stub(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fake_mcp_http_server
+        httpd, port = fake_mcp_http_server.start()
+        self.addCleanup(fake_mcp_http_server.stop, httpd)
+        return port
+
+    def _http_config(self, port, path="", **extra):
+        cfg = {"url": "http://127.0.0.1:%d%s" % (port, path)}
+        cfg.update(extra)
+        return {"mcp_servers": {"remote": cfg}}
+
+    def test_http_streamable_json_registers_and_calls(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port), print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        self.assertIsInstance(self.servers[0], la.McpHttpServer)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__remote__echo_upper", names)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertIn("ABC", result)
+        self.assertTrue(result.startswith(
+            "[untrusted external content source=mcp__remote__echo_upper"))
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+        self.assertEqual(self.servers[0].close(), "closed")
+        self.assertEqual(self.servers[0].close(), "closed")
+
+    def test_http_streamable_sse_response(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse-mode"), print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+
+    def test_http_sse_transport(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse", transport="sse"),
+            print_fn=self.out.append)
+        self.assertEqual(len(self.servers), 1)
+        result = la.run_tool(self.ctx, "mcp__remote__echo_upper",
+                             {"text": "abc"})
+        self.assertEqual(la.strip_untrusted_markers(result), "ABC")
+
+    def test_http_unreachable_is_skipped(self):
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"gone": {"url": "http://127.0.0.1:1/mcp"}}},
+            print_fn=self.out.append)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("gone" in line and "failed to start" in line
+                            for line in self.out))
+        self.assertTrue(any("127.0.0.1:1" in line for line in self.out))
+
+    def test_http_non200_is_skipped(self):
+        port = self._http_stub()
+        servers = la.connect_mcp_servers(
+            self._http_config(port, "/nope"), print_fn=self.out.append)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("HTTP 404" in line for line in self.out))
+
+    def test_http_config_validation(self):
+        cases = [
+            ({"mcp_servers": {"r": {"command": ["x"],
+                                    "url": "http://127.0.0.1:1"}}},
+             "mcp_servers.r: expected command and url are mutually exclusive"),
+            ({"mcp_servers": {"r": {"url": "ftp://example.com/mcp"}}},
+             "mcp_servers.r.url: expected an http(s) URL"),
+            ({"mcp_servers": {"r": {"url": "http://127.0.0.1:1",
+                                    "transport": "websocket"}}},
+             "mcp_servers.r.transport: expected"),
+            ({"mcp_servers": {"r": {"url": "http://127.0.0.1:1",
+                                    "headers": {"Authorization": 1}}}},
+             "mcp_servers.r.headers: expected"),
+            ({"mcp_servers": {"r": {}}},
+             "mcp_servers.r: expected an object with command or url"),
+        ]
+        for data, message in cases:
+            with self.subTest(data=data):
+                _warnings, errors = la.validate_config_data(data, "test")
+                self.assertTrue(
+                    any(message in e for e in errors),
+                    "expected %r in errors %r" % (message, errors))
+
+
+class TestLifecycleHooks(unittest.TestCase):
+    """Lifecycle hooks (issue #71): Pre/PostToolUse, UserPromptSubmit,
+    Stop and SessionStart."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-hooks-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=self.out.append)
+        self.log = os.path.join(self.tmp, "events.jsonl")
+        self._n = 0
+
+    def tearDown(self):
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _hook(self, exit_code=0, stderr_text="", stdout_text=""):
+        """Write a hook script that logs its stdin JSON event, then
+        exits with the given code. Returns the shell command string."""
+        import shlex
+        self._n += 1
+        script = os.path.join(self.tmp, "hook%d.py" % self._n)
+        Path(script).write_text(
+            "import json, sys\n"
+            "event = json.load(sys.stdin)\n"
+            "with open(%r, 'a') as fh:\n"
+            "    fh.write(json.dumps(event) + '\\n')\n"
+            "if %r:\n"
+            "    sys.stderr.write(%r)\n"
+            "if %r:\n"
+            "    sys.stdout.write(%r)\n"
+            "sys.exit(%d)\n"
+            % (self.log, stderr_text, stderr_text,
+               stdout_text, stdout_text, exit_code))
+        return "%s %s" % (sys.executable, shlex.quote(script))
+
+    def _events(self):
+        if not os.path.exists(self.log):
+            return []
+        return [json.loads(line) for line in
+                Path(self.log).read_text().splitlines() if line.strip()]
+
+    def test_pre_tool_use_blocks_and_reports_reason(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(
+            exit_code=2, stderr_text="rm is forbidden")}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertTrue(result.startswith(
+            "error: blocked by PreToolUse hook: rm is forbidden"), result)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x.txt")))
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["hook_event_name"], "PreToolUse")
+        self.assertEqual(events[0]["tool_name"], "write_file")
+        self.assertEqual(events[0]["tool_input"]["path"], "x.txt")
+
+    def test_pre_tool_use_allows_when_exit_zero(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(exit_code=0)}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertNotIn("blocked", result)
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+
+    def test_post_tool_use_fires_with_response(self):
+        self.ctx.hooks = {"PostToolUse": self._hook(
+            exit_code=0, stdout_text="noted")}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertIn("[hook PostToolUse exit 0] noted", result)
+        events = self._events()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["hook_event_name"], "PostToolUse")
+        self.assertEqual(events[0]["tool_name"], "write_file")
+        self.assertIn("tool_response", events[0])
+
+    def test_misbehaving_hook_never_crashes_loop(self):
+        self.ctx.hooks = {"PreToolUse": self._hook(exit_code=1),
+                          "PostToolUse": self._hook(exit_code=1)}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+        self.assertTrue(any("warning: PreToolUse hook failed" in line
+                            for line in self.out))
+        self.assertTrue(any("warning: PostToolUse hook failed" in line
+                            for line in self.out))
+        # warned once: a second failing call adds no second warning
+        before = len(self.out)
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "y.txt", "content": "hi"})
+        self.assertEqual(len(self.out), before)
+
+    def test_missing_hook_command_never_crashes_loop(self):
+        self.ctx.hooks = {"PreToolUse": "definitely-not-a-real-command-xyz"}
+        result = la.run_tool(self.ctx, "write_file",
+                             {"path": "x.txt", "content": "hi"})
+        self.assertEqual(Path(self.tmp, "x.txt").read_text(), "hi")
+
+    def test_prompt_submit_and_stop_fire_in_agent_turn(self):
+        self.ctx.hooks = {
+            "UserPromptSubmit": self._hook(exit_code=0),
+            "Stop": self._hook(exit_code=0)}
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        final = la.agent_turn(provider, self.ctx, [], "hello there",
+                              system="sys")
+        self.assertEqual(final, "done")
+        events = self._events()
+        by_name = [e["hook_event_name"] for e in events]
+        self.assertEqual(by_name, ["UserPromptSubmit", "Stop"])
+        self.assertEqual(events[0]["prompt"], "hello there")
+        self.assertEqual(events[1]["stop_reason"], "completed")
+
+    def test_unknown_hook_name_warns(self):
+        warnings, _errors = la.validate_config_data(
+            {"hooks": {"Bogus": "echo hi"}}, "test")
+        self.assertTrue(any("unknown hook name" in w for w in warnings),
+                        warnings)
+        warnings, _errors = la.validate_config_data(
+            {"hooks": {"PreToolUse": "echo hi", "after_write": "echo hi"}},
+            "test")
+        self.assertEqual(warnings, [])
+
 
 class TestSiteCheck(unittest.TestCase):
     def setUp(self):
@@ -2143,9 +2918,26 @@ class TestSiteInfo(unittest.TestCase):
             raise AssertionError("unexpected fetch: %s" % url)
         return fake
 
+    def _fake_opener(self, robots_ok=True):
+        fake_open = self._fake_urlopen(robots_ok)
+
+        class FakeOpener:
+            def open(self, req, timeout=30):
+                return fake_open(req, timeout=timeout)
+
+        return FakeOpener()
+
     def _profile(self, robots_ok=True):
-        with patch.object(la.urllib.request, "urlopen",
-                          self._fake_urlopen(robots_ok)):
+        # _fetch_raw fetches through an opener built with
+        # build_opener(_SSRFRedirectHandler()), so the stub replaces the
+        # opener, not urlopen; the fake serves the same fixtures. DNS is
+        # stubbed too: the pre-fetch check resolves example.com, and the
+        # sandbox resolver answers a non-public 198.18.x address.
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: self._fake_opener(robots_ok)), \
+                patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
             return la.tool_site_info(self.ctx, "https://example.com")
 
     def test_homepage_title_meta_og(self):
@@ -2198,6 +2990,99 @@ class TestSiteInfo(unittest.TestCase):
             "<meta property='og:title' content='Single-quoted'>")
         self.assertEqual(metas["description"], "Reversed description")
         self.assertEqual(metas["og:title"], "Single-quoted")
+
+
+class TestFetchRawSSRF(unittest.TestCase):
+    """Issue #167: read_url / site_info must not fetch private addresses."""
+
+    SECRET = "SECRET-INTERNAL-DATA"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ctx = la.Context(self.tmp.name, auto_yes=True,
+                              print_fn=lambda text: None)
+        self.hits = []
+        secret = self.SECRET
+        hits = self.hits
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                body = secret.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_loopback_url_refused_without_fetching(self):
+        out = la.run_tool(self.ctx, "read_url",
+                          {"url": "http://127.0.0.1:%d/internal.txt" % self.port})
+        self.assertTrue(out.startswith("error:"))
+        self.assertIn("127.0.0.1", out)
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual(self.hits, [],
+                         "a refused loopback fetch must not reach the server")
+
+    def test_localhost_refused_without_fetching(self):
+        out = la.run_tool(self.ctx, "read_url",
+                          {"url": "http://localhost:%d/internal.txt" % self.port})
+        self.assertTrue(out.startswith("error:"))
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual(self.hits, [])
+
+    def test_cloud_metadata_address_refused(self):
+        with self.assertRaises(la.ToolError) as cm:
+            la._check_public_url("http://169.254.169.254/latest/meta-data/")
+        self.assertIn("169.254.169.254", str(cm.exception))
+
+    def test_public_address_passes_check(self):
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            la._check_public_url("https://example.com/")  # must not raise
+
+    def test_mixed_public_and_private_answers_refused(self):
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443)),
+                      (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("10.0.0.5", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            with self.assertRaises(la.ToolError) as cm:
+                la._check_public_url("https://example.com/")
+        self.assertIn("10.0.0.5", str(cm.exception))
+
+    def test_redirect_to_private_refused(self):
+        handler = la._SSRFRedirectHandler()
+        req = la.urllib.request.Request("https://example.com/start")
+        with self.assertRaises(la.ToolError) as cm:
+            handler.redirect_request(req, None, 302, "Found", Message(),
+                                     "http://127.0.0.1:%d/x" % self.port)
+        self.assertIn("127.0.0.1", str(cm.exception))
+
+    def test_redirect_to_public_allowed(self):
+        handler = la._SSRFRedirectHandler()
+        req = la.urllib.request.Request("https://example.com/start")
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+        with patch.object(la.socket, "getaddrinfo", return_value=fake_infos):
+            new_req = handler.redirect_request(
+                req, None, 302, "Found", Message(), "https://example.org/next")
+        self.assertEqual(new_req.get_full_url(), "https://example.org/next")
 
 
 class TestSubAgents(unittest.TestCase):
@@ -2638,6 +3523,49 @@ class TestProviderGuides(unittest.TestCase):
                          set(la.CONFIG_PROVIDERS))
 
 
+class TestReadmeToolsTable(unittest.TestCase):
+    # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
+    # tool is added or renamed in code, this test fails until the table
+    # is updated to match (issue #175).
+    def test_table_covers_every_tool(self):
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        table = text[text.index("## Tools"):text.index("## Automations")]
+        for spec in la.TOOL_SPECS:
+            self.assertIn("`%s`" % spec["name"], table, spec["name"])
+
+
+class TestCliReferenceSync(unittest.TestCase):
+    # docs/cli-reference.md is the user-facing copy of the CLI surface;
+    # if a flag, REPL command, config key or env var is added in code,
+    # this test fails until the reference documents it (issue #76).
+    def test_reference_covers_cli_surface(self):
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        with open(la.__file__, encoding="utf-8") as f:
+            source = f.read()
+        flags = set(re.findall(r'add_argument\(\s*"(--[a-z-]+)"', source))
+        flags.add("--help")  # argparse adds it; it is not an add_argument
+        self.assertTrue(flags)
+        for flag in sorted(flags):
+            self.assertIn("`%s`" % flag, reference, flag)
+        for name, _desc in la.REPL_COMMANDS:
+            base = name.split()[0]
+            self.assertIn("`%s" % base, reference, base)
+        for key in sorted(la.CONFIG_KEYS):
+            self.assertIn("`%s`" % key, reference, key)
+        env_vars = set(re.findall(r'environ\.get\("([A-Z_]+)"', source))
+        for names in la.PROVIDER_KEY_ENVS.values():
+            env_vars.update(names)
+        self.assertTrue(env_vars)
+        for var in sorted(env_vars):
+            self.assertIn("`%s`" % var, reference, var)
+        # Exit codes are part of the CLI contract the reference owns.
+        for code in ("| 0 |", "| 1 |", "| 2 |", "| 3 |", "| 130 |"):
+            self.assertIn(code, reference, code)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("docs/cli-reference.md", readme)
+
+
 class _FakeResponse:
     def __enter__(self):
         return self
@@ -2722,6 +3650,181 @@ class TestRetryBackoff(unittest.TestCase):
         self.assertIn("invalid JSON", str(ctx.exception))
         # A deterministic parse failure is not retried.
         self.assertEqual(sleeps, [])
+
+
+def _http_error_body(code, body, retry_after=None):
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.test/v1", code, "error", headers,
+        io.BytesIO(body.encode("utf-8")))
+
+
+class TestProviderErrors(unittest.TestCase):
+    # Recorded error payloads, one per provider shape (fixes #82).
+    PAYLOADS = [
+        # Anthropic: bad key
+        (401, '{"type":"error","error":{"type":"authentication_error",'
+              '"message":"invalid x-api-key"}}', "auth"),
+        # Anthropic: rate limit
+        (429, '{"type":"error","error":{"type":"rate_limit_error",'
+              '"message":"Rate limit exceeded"}}', "rate-limit"),
+        # Anthropic: prompt too long for the model
+        (400, '{"type":"error","error":{"type":"invalid_request_error",'
+              '"message":"prompt is too long: 200000 tokens > 199999 '
+              'maximum"}}', "context-overflow"),
+        # OpenAI: context length exceeded
+        (400, '{"error":{"code":"context_length_exceeded","message":'
+              '"This model\'s maximum context length is 128000 tokens"}}',
+         "context-overflow"),
+        # OpenAI: unknown model
+        (404, '{"error":{"message":"The model `gpt-9` does not exist"}}',
+         "model-not-found"),
+        # OpenAI: quota exhausted (a 429, not an auth failure)
+        (429, '{"error":{"code":"insufficient_quota","message":'
+              '"You exceeded your current quota"}}', "rate-limit"),
+        # Gemini: quota exhausted
+        (429, '{"error":{"code":429,"message":"Quota exceeded",'
+              '"status":"RESOURCE_EXHAUSTED"}}', "rate-limit"),
+        # Gemini: input exceeds the token maximum
+        (400, '{"error":{"code":400,"message":"The input token count '
+              'exceeds the maximum number of tokens allowed",'
+              '"status":"INVALID_ARGUMENT"}}', "context-overflow"),
+        # Unrecognised server error stays unknown, never guessed at.
+        (500, '{"error":"boom"}', "unknown"),
+    ]
+
+    def test_classify_recorded_error_payloads(self):
+        for status, body, kind in self.PAYLOADS:
+            with self.subTest(status=status, kind=kind):
+                self.assertEqual(
+                    la.classify_provider_error(status, body), kind)
+
+    def test_classify_network_failure(self):
+        self.assertEqual(
+            la.classify_provider_error(
+                exc=urllib.error.URLError("dns fail")), "network")
+
+    def test_format_provider_error_has_explanation_and_next_step(self):
+        expected = {
+            "auth": "Check the key",
+            "rate-limit": "Wait a minute",
+            "context-overflow": "Run /compact",
+            "model-not-found": "Pick another model",
+            "network": "Check the network connection",
+            "unknown": "Retry the turn",
+        }
+        for kind, next_step in expected.items():
+            with self.subTest(kind=kind):
+                text = la.format_provider_error(kind, "detail")
+                self.assertIn("(%s)" % kind, text)
+                self.assertIn("detail", text)
+                self.assertIn("Next step: " + next_step, text)
+
+    def test_http_json_raises_classified_provider_error(self):
+        cases = [
+            (401, self.PAYLOADS[0][1], "auth"),
+            (400, self.PAYLOADS[3][1], "context-overflow"),
+            (404, self.PAYLOADS[4][1], "model-not-found"),
+        ]
+        for status, body, kind in cases:
+            with self.subTest(status=status, kind=kind):
+                with patch.object(la.urllib.request, "urlopen",
+                                  side_effect=_http_error_body(status, body)):
+                    with self.assertRaises(la.ProviderError) as ctx:
+                        la._http_json("https://example.test/v1", {}, {})
+                self.assertEqual(ctx.exception.kind, kind)
+                self.assertIn("Next step:", str(ctx.exception))
+                # ProviderError is still a ToolError for existing handlers.
+                self.assertIsInstance(ctx.exception, la.ToolError)
+
+    def test_http_json_rate_limit_is_classified_after_retries(self):
+        body = self.PAYLOADS[1][1]
+        sleeps = []
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=[_http_error_body(429, body, "0"),
+                                       _http_error_body(429, body, "0")]), \
+                patch.object(la.time, "sleep", lambda s: sleeps.append(s)), \
+                patch.object(la.random, "random", lambda: 0.0):
+            with self.assertRaises(la.ProviderError) as ctx:
+                la._http_json("https://example.test/v1", {}, {}, retries=1)
+        self.assertEqual(ctx.exception.kind, "rate-limit")
+
+    def test_http_json_network_failure_is_network_kind(self):
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=urllib.error.URLError("dns fail")):
+            with self.assertRaises(la.ProviderError) as ctx:
+                la._http_json("https://example.test/v1", {}, {}, retries=0)
+        self.assertEqual(ctx.exception.kind, "network")
+        self.assertIn("unreachable", str(ctx.exception))
+
+    def test_http_sse_raises_classified_provider_error(self):
+        body = self.PAYLOADS[6][1]
+        with patch.object(la.urllib.request, "urlopen",
+                          side_effect=_http_error_body(429, body)):
+            with self.assertRaises(la.ProviderError) as ctx:
+                list(la._http_sse("https://example.test/v1", {}, {}))
+        self.assertEqual(ctx.exception.kind, "rate-limit")
+
+    def test_agent_turn_compacts_and_retries_on_context_overflow(self):
+        class OverflowProvider:
+            name = "mock-overflow"
+
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, system, messages):
+                self.calls += 1
+                if system == la._COMPACT_SYSTEM:
+                    return {"text": "Summary of earlier work.",
+                            "tool_calls": [], "usage": {}}
+                if self.calls == 1:
+                    raise la.ProviderError(
+                        "context-overflow",
+                        "provider HTTP 400: prompt is too long")
+                return {"text": "done after compaction",
+                        "tool_calls": [], "usage": {}}
+
+        provider = OverflowProvider()
+        tmp = tempfile.mkdtemp()
+        try:
+            printed = []
+            ctx = la.Context(tmp, print_fn=lambda s: printed.append(s))
+            history = []
+            for i in range(20):
+                if i % 2 == 0:
+                    history.append({"role": "user",
+                                    "content": "old question %d" % i})
+                else:
+                    history.append({"role": "assistant",
+                                    "content": "old reply %d" % i})
+            final = la.agent_turn(provider, ctx, history, "continue",
+                                  system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(final, "done after compaction")
+        self.assertEqual(provider.calls, 3)  # fail, compact, retry
+        self.assertTrue(any("context overflow" in p for p in printed))
+
+    def test_agent_turn_overflow_without_compaction_surfaces_guidance(self):
+        class AlwaysOverflow:
+            name = "mock-overflow"
+
+            def chat(self, system, messages):
+                raise la.ProviderError(
+                    "context-overflow",
+                    "provider HTTP 400: prompt is too long")
+
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, print_fn=lambda s: None)
+            with self.assertRaises(la.ProviderError) as ctx_err:
+                la.agent_turn(AlwaysOverflow(), ctx, [], "hi", system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(ctx_err.exception.kind, "context-overflow")
+        self.assertIn("/compact", str(ctx_err.exception))
 
 
 class TestDebugLogging(unittest.TestCase):
@@ -3441,6 +4544,473 @@ class TestToolPolicy(unittest.TestCase):
         result = la.run_tool(child, "list_files", {"path": "."})
         self.assertIn("not enabled for this run", result)
         self.assertEqual(self._sent(), ["read_file"])
+
+class TestStaleWriteProtection(unittest.TestCase):
+    """Issue #102: content-aware stale-write detection on top of #23."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ctx = self.make_context()
+        self.path = self.root / "f.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_context(self, **kwargs):
+        return la.Context(self.root, auto_yes=True,
+                          print_fn=lambda text: None, **kwargs)
+
+    def tool(self, name, ctx=None, **args):
+        args.setdefault("path", "f.txt")
+        return la.run_tool(ctx or self.ctx, name, args)
+
+    def write(self, content="agent", ctx=None, **args):
+        return self.tool("write_file", ctx, content=content, **args)
+
+    def edit(self, old, new, ctx=None, **args):
+        return self.tool("edit_file", ctx, old_text=old, new_text=new, **args)
+
+    def seed(self, data=b"base"):
+        self.path.write_bytes(data)
+        self.tool("read_file")
+
+    def change_keeping_mtime(self, data):
+        before = self.path.stat()
+        self.path.write_bytes(data)
+        os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = self.path.stat()
+        self.assertEqual((after.st_mtime_ns, after.st_size),
+                         (before.st_mtime_ns, before.st_size))
+
+    def assert_refused(self, result, reason, expected=None):
+        """Refused for ``reason``; file and checkpoint state untouched."""
+        self.assertTrue(result.startswith("error: refusing"), result)
+        self.assertIn(reason, result)
+        if expected is None:
+            self.assertFalse(self.path.exists())
+        else:
+            self.assertEqual(self.path.read_bytes(), expected)
+
+    def test_same_size_change_with_restored_mtime_is_refused(self):
+        self.seed()
+        self.change_keeping_mtime(b"user")
+        count, seq = len(self.ctx.checkpoints), self.ctx._file_checkpoint_seq
+        self.assert_refused(self.write(), "changed on disk", b"user")
+        self.assert_refused(self.edit("user", "x"), "changed on disk", b"user")
+        # staleness is reported even when old_text no longer matches
+        self.assert_refused(self.edit("base", "x"), "changed on disk", b"user")
+        self.assertEqual((len(self.ctx.checkpoints),
+                          self.ctx._file_checkpoint_seq), (count, seq))
+
+        self.tool("read_file")
+        self.assertTrue(self.write("first").startswith("wrote "))
+        self.assertTrue(self.write("second").startswith("wrote "))
+        self.assertEqual(self.edit("second", "third"), "edited f.txt")
+        self.assertEqual(self.edit("third", "fourth"), "edited f.txt")
+        self.assertEqual(self.path.read_bytes(), b"fourth")
+
+    def test_replacement_with_identical_content_is_refused(self):
+        self.seed()
+        before = self.path.stat()
+        other = self.root / "other.txt"
+        other.write_bytes(b"base")
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(other, self.path)
+        self.assert_refused(self.write(), "changed on disk", b"base")
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_deletion_is_refused_until_acknowledged_or_forced(self):
+        self.seed()
+        self.path.unlink()
+        self.assert_refused(self.write(), "deleted or replaced")
+        self.assert_refused(self.edit("base", "x"), "deleted or replaced")
+        self.assertEqual(self.ctx.checkpoints, [])
+        self.assertIn("no such file", self.tool("read_file"))
+        self.assertTrue(self.write("recreated").startswith("wrote "))
+
+        self.path.unlink()
+        self.assertTrue(self.write("forced", force=True).startswith("wrote "))
+        self.assertEqual(self.path.read_bytes(), b"forced")
+
+    def test_replacement_by_directory_keeps_refusing(self):
+        self.seed()
+        self.path.unlink()
+        self.path.mkdir()
+        self.assertIn("no such file", self.tool("read_file"))
+        self.assertIn("deleted or replaced", self.write())
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_force_overrides_staleness_but_not_prior_read(self):
+        self.seed()
+        self.path.write_bytes(b"external")
+        self.assertEqual(self.edit("external", "edited", force=True),
+                         "edited f.txt")
+        self.path.write_bytes(b"external again")
+        self.assertTrue(self.write("forced", force=True).startswith("wrote "))
+        self.assertEqual(self.path.read_bytes(), b"forced")
+
+        unread = self.make_context()
+        self.assert_refused(self.write(ctx=unread, force=True),
+                            "has not been read", b"forced")
+        self.assert_refused(self.edit("forced", "x", ctx=unread, force=True),
+                            "has not been read", b"forced")
+        self.assertEqual(unread.checkpoints, [])
+
+        specs = {spec["name"]: spec for spec in la.TOOL_SPECS}
+        for name in ("write_file", "edit_file"):
+            self.assertEqual(specs[name]["properties"]["force"]["type"],
+                             "boolean")
+            self.assertNotIn("force", specs[name]["required"])
+
+    def test_non_boolean_force_does_not_override(self):
+        self.seed()
+        self.path.write_bytes(b"user")
+        self.assert_refused(self.write(force="false"), "changed on disk",
+                            b"user")
+
+    def test_opt_out_disables_stale_checks(self):
+        ctx = self.make_context(require_prior_read=False)
+        self.path.write_bytes(b"base")
+        self.tool("read_file", ctx)
+        self.path.write_bytes(b"user")
+        self.assertTrue(self.write(ctx=ctx).startswith("wrote "))
+        self.path.unlink()
+        self.assertTrue(self.write(ctx=ctx).startswith("wrote "))
+
+    def test_path_aliases_share_one_version(self):
+        (self.root / "nested").mkdir()
+        self.path.write_bytes(b"base")
+        self.tool("read_file", path="nested/../f.txt")
+        self.change_keeping_mtime(b"user")
+        for alias in ("f.txt", "./f.txt", str(self.path)):
+            self.assert_refused(self.write(path=alias), "changed on disk",
+                                b"user")
+        self.assertEqual(len(self.ctx.read_registry), 1)
+
+    def test_contexts_are_isolated(self):
+        self.seed()
+        other = self.make_context()
+        self.tool("read_file", other)
+        self.assertTrue(self.write("theirs", ctx=other).startswith("wrote "))
+        self.assert_refused(self.write(), "changed on disk", b"theirs")
+
+    def test_ranged_read_of_oversized_file_tracks_whole_content(self):
+        data = b"first\n" + b"x" * 100000 + b"\nlast\n"
+        self.path.write_bytes(data)
+        with patch.object(la, "MAX_READ_FILE_BYTES", 16):
+            self.assertIn("too large", self.tool("read_file"))
+            self.assertEqual(self.ctx.read_registry, {})
+            out = self.tool("read_file", start_line=1, end_line=1)
+        self.assertEqual(out, "1\tfirst")
+        stamp = self.ctx.read_registry[self.ctx._registry_key(self.path)]
+        self.assertEqual(stamp[-1], hashlib.sha256(data).hexdigest())
+        self.change_keeping_mtime(data.replace(b"last", b"LAST"))
+        self.assert_refused(self.edit("first", "x"), "changed on disk",
+                            self.path.read_bytes())
+
+    def test_change_during_read_is_not_recorded_as_seen(self):
+        self.path.write_bytes(b"base")
+        real_read = la._read_file_lines
+
+        def read_then_change(*args, **kwargs):
+            result = real_read(*args, **kwargs)
+            self.change_keeping_mtime(b"user")
+            return result
+
+        with patch.object(la, "_read_file_lines", read_then_change):
+            self.assertEqual(self.tool("read_file"), "1\tbase")
+        self.assert_refused(self.write(), "changed on disk", b"user")
+
+    def test_binary_content_does_not_refresh_tracking(self):
+        self.seed()
+        self.path.write_bytes(b"\x00\x01\x02\x03")
+        self.assertIn("binary file", self.tool("read_file"))
+        self.assert_refused(self.write(), "changed on disk",
+                            b"\x00\x01\x02\x03")
+
+    def test_latin1_and_crlf_edits_keep_tracking_current(self):
+        self.seed(b"caf\xe9\r\none\r\n")
+        self.assertIn("edited f.txt", self.edit("one", "two"))
+        self.assertIn("edited f.txt", self.edit("two", "three"))
+        self.assertEqual(self.path.read_bytes(), b"caf\xe9\r\nthree\r\n")
+        # multi-line writes stay current on every platform's line endings
+        self.assertTrue(self.write("a\nb\n").startswith("wrote "))
+        self.assertTrue(self.write("c\nd\n").startswith("wrote "))
+
+    def test_undo_and_rewind_require_a_fresh_read(self):
+        self.seed(b"\xffbase")
+        checkpoint = self.ctx.snapshot_conversation([], "change")
+        self.write("one")
+        self.write("two")
+        self.ctx.undo_last()
+        self.assertEqual(self.path.read_bytes(), b"one")
+        self.assert_refused(self.write(), "has not been read", b"one")
+
+        self.ctx.rewind_to(checkpoint["id"], [])
+        self.assertEqual(self.path.read_bytes(), b"\xffbase")
+        self.assert_refused(self.write(), "has not been read", b"\xffbase")
+        self.tool("read_file")
+        self.assertTrue(self.write().startswith("wrote "))
+
+    def test_move_onto_previously_read_path_requires_a_new_read(self):
+        self.seed()
+        self.path.unlink()
+        (self.root / "g.txt").write_bytes(b"unread")
+        la.run_tool(self.ctx, "move_file", {"src": "g.txt", "dst": "f.txt"})
+        self.assert_refused(self.write(force=True), "has not been read",
+                            b"unread")
+
+    def test_agent_delete_and_move_do_not_leave_stale_entries(self):
+        self.seed()
+        self.tool("delete_file")
+        self.assertTrue(self.write("again").startswith("wrote "))
+
+        la.run_tool(self.ctx, "move_file", {"src": "f.txt", "dst": "g.txt"})
+        self.assertTrue(self.write("new").startswith("wrote "))
+
+        self.write("x", path="pkg/a.txt")
+        la.run_tool(self.ctx, "move_file", {"src": "pkg", "dst": "pkg2"})
+        self.assertTrue(self.write("y", path="pkg/a.txt").startswith("wrote "))
+
+
+class TestShellHardening(unittest.TestCase):
+    """run_shell hardening (issue #14): secret env scrubbing with an
+    allowlist override, and the --no-network run mode."""
+
+    SECRET_ENV = {"NEXVORA_TEST_API_KEY": "key-value",
+                  "NEXVORA_TEST_TOKEN": "token-value",
+                  "PLAIN_TEST_VAR": "plain-value"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def _env_command(self):
+        code = ("import os; print(repr([os.environ.get(k) for k in "
+                "('NEXVORA_TEST_API_KEY', 'NEXVORA_TEST_TOKEN', "
+                "'PLAIN_TEST_VAR')]))")
+        return "%s -c %s" % (sys.executable, json.dumps(code))
+
+    def test_secret_env_name_detection(self):
+        for name in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN",
+                     "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD",
+                     "SSH_AUTH_SOCK", "DATABASE_URL", "MY_PRIVATE_THING",
+                     "lowercase_api_key"):
+            self.assertTrue(la._is_secret_env_name(name), name)
+        for name in ("PATH", "HOME", "MONKEY", "AUTHOR",
+                     "KEYBOARD_LAYOUT", "OPENAI_BASE_URL", "EDITOR"):
+            self.assertFalse(la._is_secret_env_name(name), name)
+
+    def test_scrubbed_env_allowlist_override(self):
+        env = dict(self.SECRET_ENV)
+        scrubbed = la.scrubbed_env(environ=env)
+        self.assertEqual(scrubbed, {"PLAIN_TEST_VAR": "plain-value"})
+        allowed = la.scrubbed_env(["nexvora_test_api_key"], environ=env)
+        self.assertEqual(allowed["NEXVORA_TEST_API_KEY"], "key-value")
+        self.assertNotIn("NEXVORA_TEST_TOKEN", allowed)
+        self.assertEqual(env, self.SECRET_ENV)  # source untouched
+
+    def test_foreground_shell_env_is_scrubbed(self):
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(self.ctx, "run_shell",
+                              {"command": self._env_command()})
+        self.assertIn("[None, None, 'plain-value']", out)
+        self.assertNotIn("key-value", out)
+        self.assertNotIn("token-value", out)
+
+    def test_foreground_shell_allowlisted_secret_passes(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"])
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(ctx, "run_shell",
+                              {"command": self._env_command()})
+        self.assertIn("['key-value', None, 'plain-value']", out)
+
+    def test_background_shell_env_is_scrubbed(self):
+        with patch.dict(os.environ, self.SECRET_ENV):
+            out = la.run_tool(self.ctx, "run_shell",
+                              {"command": self._env_command(),
+                               "run_in_background": True})
+            self.assertIn("started background task bg-1", out)
+            deadline = time.time() + 5.0
+            done = ""
+            while time.time() < deadline:
+                done = la.run_tool(self.ctx, "task_output",
+                                   {"task_id": "bg-1"})
+                if "finished" in done:
+                    break
+                time.sleep(0.05)
+        self.assertIn("[None, None, 'plain-value']", done)
+        self.assertNotIn("key-value", done)
+
+    def test_hook_env_is_scrubbed(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         hooks={"PreToolUse": self._env_command()})
+        with patch.dict(os.environ, self.SECRET_ENV):
+            result = la.run_lifecycle_hook(ctx, "PreToolUse", {})
+        self.assertIn("[None, None, 'plain-value']", result["output"])
+        self.assertNotIn("key-value", result["output"])
+
+    def test_subagent_inherits_hardening(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None,
+                         shell_env_allowlist=["NEXVORA_TEST_API_KEY"],
+                         no_network=True)
+        ctx.provider = object()
+        seen = {}
+
+        def fake_turn(provider, child, messages, task, **kwargs):
+            seen["allowlist"] = list(child.shell_env_allowlist)
+            seen["no_network"] = child.no_network
+            return "child done"
+
+        with patch.object(la, "agent_turn", fake_turn):
+            out = la._run_child_agent(ctx, "task", 5)
+        self.assertEqual(out, "child done")
+        self.assertEqual(seen["allowlist"], ["NEXVORA_TEST_API_KEY"])
+        self.assertTrue(seen["no_network"])
+
+    def test_no_network_blocks_or_refuses_honestly(self):
+        # Where the platform can block (Linux unshare / macOS
+        # sandbox-exec), the command runs and its connect fails.
+        # Where it cannot, the command must be refused, not run online.
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        code = ("import socket; s = socket.socket(); s.settimeout(3); "
+                "print('connect_ex=%d' % s.connect_ex(('1.1.1.1', 53)))")
+        cmd = "echo shell-ran; %s -c %s" % (sys.executable,
+                                            json.dumps(code))
+        out = la.run_tool(ctx, "run_shell", {"command": cmd})
+        if la._no_network_prefix():
+            self.assertIn("shell-ran", out)
+            self.assertIn("connect_ex=", out)
+            self.assertNotIn("connect_ex=0", out)
+        else:
+            self.assertIn("refusing to run", out)
+            self.assertIn("NOT", out)
+            self.assertNotIn("shell-ran", out)
+
+    def test_no_network_refusal_runs_nothing(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        marker = self.root / "marker.txt"
+        cmd = "%s -c %s" % (sys.executable, json.dumps(
+            "open(%r, 'w').write('ran')" % str(marker)))
+        with patch.object(la, "_no_network_prefix", return_value=None):
+            out = la.run_tool(ctx, "run_shell", {"command": cmd})
+            bg = la.run_tool(ctx, "run_shell",
+                             {"command": cmd, "run_in_background": True})
+        self.assertIn("refusing to run", out)
+        self.assertIn("--no-network", out)
+        self.assertIn("refusing to run", bg)
+        self.assertFalse(marker.exists())
+
+    def test_no_network_refuses_web_tools(self):
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None, no_network=True)
+        for name, args in (("read_url", {"url": "https://example.com"}),
+                           ("web_search", {"query": "nexvora"}),
+                           ("site_info", {"url": "https://example.com"}),
+                           ("make_audio", {"text": "hi", "out": "a.mp3"})):
+            out = la.run_tool(ctx, name, args)
+            self.assertIn("--no-network", out, name)
+            self.assertIn("disabled", out, name)
+
+    def test_no_network_skips_remote_mcp(self):
+        messages = []
+        servers = la.connect_mcp_servers(
+            {"mcp_servers": {"remote": {"url": "https://example.com/mcp"}}},
+            print_fn=messages.append, no_network=True)
+        self.assertEqual(servers, [])
+        self.assertTrue(any("--no-network" in m for m in messages),
+                        messages)
+
+    def test_mcp_stdio_env_is_scrubbed_but_explicit_env_applies(self):
+        outfile = self.root / "mcp-env.json"
+        code = ("import json, os; json.dump("
+                "{k: os.environ.get(k) for k in "
+                "('NEXVORA_TEST_API_KEY', 'PLAIN_TEST_VAR', "
+                "'EXPLICIT_TOKEN')}, open(%r, 'w'))" % str(outfile))
+        with patch.dict(os.environ, self.SECRET_ENV):
+            server = la.McpServer(
+                "envprobe", [sys.executable, "-c", code],
+                env={"EXPLICIT_TOKEN": "explicit-value"})
+            try:
+                server.proc.wait(timeout=10)
+            finally:
+                server.close()
+        data = json.loads(outfile.read_text(encoding="utf-8"))
+        self.assertIsNone(data["NEXVORA_TEST_API_KEY"])
+        self.assertEqual(data["PLAIN_TEST_VAR"], "plain-value")
+        self.assertEqual(data["EXPLICIT_TOKEN"], "explicit-value")
+
+    def test_config_validation_and_loading(self):
+        _w, errors = la.validate_config_data(
+            {"shell_env_allowlist": ["MY_API_KEY"], "no_network": True})
+        self.assertEqual(errors, [])
+        for bad in ({"shell_env_allowlist": "MY_API_KEY"},
+                    {"shell_env_allowlist": ["BAD-NAME"]},
+                    {"shell_env_allowlist": [42]},
+                    {"no_network": "yes"}):
+            _w, errors = la.validate_config_data(bad)
+            self.assertTrue(errors, bad)
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"shell_env_allowlist": ["MY_API_KEY"],
+             "no_network": True}), encoding="utf-8")
+        cfg = la.load_config(self.root)
+        self.assertEqual(cfg["shell_env_allowlist"], ["MY_API_KEY"])
+        self.assertTrue(cfg["no_network"])
+
+    def _run_main_capturing_ctx(self, argv):
+        seen = {}
+
+        def fake_turn(provider, ctx, messages, prompt, **kwargs):
+            seen["ctx"] = ctx
+            return "done"
+
+        provider = _CompletingProvider()
+        with patch.object(la, "make_provider", return_value=provider), \
+                patch.object(la, "agent_turn", fake_turn):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue(), seen.get("ctx")
+
+    def test_cli_flags_thread_into_context(self):
+        rc, out, _err, ctx = self._run_main_capturing_ctx(
+            ["--no-network", "--allow-shell-env", "MY_API_KEY",
+             "--allow-shell-env", "OTHER_TOKEN", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.no_network)
+        self.assertEqual(ctx.shell_env_allowlist,
+                         ["MY_API_KEY", "OTHER_TOKEN"])
+        self.assertIn("NO-NETWORK", out)
+
+    def test_config_threads_into_context(self):
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"shell_env_allowlist": ["CFG_KEY"],
+             "no_network": True}), encoding="utf-8")
+        rc, _out, _err, ctx = self._run_main_capturing_ctx(
+            ["--allow-shell-env", "CLI_KEY", "do it"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(ctx.no_network)
+        self.assertEqual(ctx.shell_env_allowlist, ["CFG_KEY", "CLI_KEY"])
+
+    def test_cli_rejects_bad_env_name(self):
+        rc, _out, err, _ctx = self._run_main_capturing_ctx(
+            ["--allow-shell-env", "BAD-NAME", "do it"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--allow-shell-env", err)
 
 
 if __name__ == "__main__":

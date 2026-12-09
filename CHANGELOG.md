@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+- `run_shell` hardening (fixes #14). Child processes no longer inherit
+  the agent's full environment: secret-looking variables (a `KEY` /
+  `TOKEN` / `SECRET` / `PASSWORD` / … word in the name, plus known
+  names like `DATABASE_URL`) are scrubbed from foreground and
+  background shell commands, hooks, the scanner, git, the media tools
+  and stdio MCP servers (whose own configured `env` still applies),
+  unless the user allowlists the exact name via `shell_env_allowlist`
+  in `.nexvora.json` or `--allow-shell-env NAME`. New `--no-network`
+  run mode (or `"no_network": true`) blocks outbound network access
+  for shell commands and hooks via an `unshare` network namespace on
+  Linux or a `sandbox-exec` profile on macOS, refuses the web tools
+  and skips remote MCP servers; where the platform cannot block
+  (e.g. Windows), shell commands are refused rather than run online.
+  The model provider call itself is not blocked. Sub-agents inherit
+  both settings; project confinement is unchanged. 16 new selftests
+  (334 total).
+- Lifecycle hooks (fixes #71). Config-defined command hooks now fire
+  at `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and
+  `SessionStart`, receiving a JSON event on stdin. A `PreToolUse` hook
+  exiting with code 2 blocks the call and its stderr is shown to the
+  model as the reason; any other hook failure is warned about once and
+  never crashes the loop. Unknown hook names warn at config validation.
+  7 new selftests (303 total).
+- Hierarchical memory files (fixes #51). `load_memory` no longer stops
+  at the first memory file in the project root: a user-level file
+  (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for
+  every project, then one file per parent directory from the filesystem
+  root down to the project root, nearer directories later so they win
+  on conflicts; a file reached twice loads once. The loaded set and
+  order show in the startup banner, in `/doctor`, and in verbose
+  output, and `build_system_prompt` composes them in load order. The
+  README documents the hierarchy. 7 new selftests (286 total).
+- Distinct provider error classes (fixes #82). Provider failures are
+  classified into auth, rate-limit, context-overflow, model-not-found,
+  network and unknown — from the HTTP status and the provider's own
+  error payload (Anthropic, OpenAI and Gemini recorded shapes) — and
+  reported as one line with the concrete next step (check the key,
+  wait, /compact, pick another model). A context-overflow compacts the
+  conversation and retries the call once instead of ending the turn at
+  a dead end. `docs/providers.md` documents the classes. 9 new
+  selftests (305 total).
+- MCP remote transports (fixes #63). `mcp_servers` entries can now
+  use a `url` instead of a `command`: streamable HTTP (plain JSON
+  replies or SSE frames) by default, or the legacy SSE transport
+  (`"transport": "sse"`), with optional `headers` and the same
+  per-call `timeout`. Remote tools register as
+  `mcp__<server>__<tool>` exactly like stdio ones; a non-200 response
+  or a connection failure at startup skips the server with a
+  per-server error naming the URL and the status. A local stub HTTP
+  MCP server drives the full list-tools/call-tool flow in the
+  selftest. 6 new selftests (264 total).
+- Stale-write protection (fixes #102). The prior-read registry now
+  stores a SHA-256 of the content read (hashed in bounded chunks) and
+  the file's device/inode next to mtime and size, so `edit_file` and
+  `write_file` also refuse same-size changes with a preserved mtime and
+  swapped-in replacements, and `write_file` no longer silently recreates
+  a file deleted since it was read. Both tools accept `force=true` to
+  override a changed (or, for `write_file`, deleted) file; it does not
+  waive the prior-read rule, and `"require_prior_read": false` still
+  disables all of these checks. This is a check-then-write guard, not a
+  lock: a change landing between the check and the write is still
+  overwritten. 16 new selftests (250 total).
 - `site_info` finally has selftest coverage (fixes #174). 7 new
   tests drive the real tool against stubbed homepage / sitemap.xml /
   robots.txt responses (no real HTTP): title, meta description,
@@ -11,6 +73,11 @@
   reversed and single-quoted attributes, the helper whose earlier
   bug (#130) shipped unnoticed for lack of coverage. 7 new selftests
   (234 total).
+- README Tools table now lists every tool (fixes #175). `make_audio`,
+  `make_video`, `spawn_agent` and `use_skill` were missing from the
+  table even though they are in `TOOL_SPECS`; all four rows are added,
+  and a new selftest fails if the table ever drifts from the tool
+  specs in code again. 1 new selftest (235 total).
 - Provider setup guides (fixes #77). New `docs/providers.md` covers
   every provider (Anthropic, OpenAI and OpenAI-compatible endpoints,
   Gemini, Moonshot, Groq, OpenRouter, Mistral, Ollama/local): where to

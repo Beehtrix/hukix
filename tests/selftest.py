@@ -6081,6 +6081,29 @@ class TestShellCompletions(unittest.TestCase):
         self.assertIn("_nexvora_sessions", script)
         self.assertIn("compdef _nexvora hukix nexvora", script)
 
+    def test_fish_script_contains_live_cli_surface(self):
+        script = la._fish_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            if flag != "--help":
+                self.assertIn("-l %s" % flag.lstrip("-"), script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn(provider, script, provider)
+        for word in ("completions", "config", "sessions", "export", "validate",
+                     "bash", "zsh", "fish", "__nexvora_sessions"):
+            self.assertIn(word, script, word)
+        self.assertIn("complete -c nexvora", script)
+        self.assertIn("complete -c hukix", script)
+
+    def test_fish_script_parses(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish not installed")
+        script = os.path.join(self.tmp, "comp.fish")
+        Path(script).write_text(la._fish_completions_script(),
+                                encoding="utf-8")
+        proc = subprocess.run(["fish", "-n", script], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_bash_script_parses(self):
         script = os.path.join(self.tmp, "comp.bash")
         Path(script).write_text(la._bash_completions_script(),
@@ -6123,7 +6146,8 @@ class TestShellCompletions(unittest.TestCase):
 
     def test_completions_subcommand(self):
         for shell, marker in (("bash", "_nexvora_complete"),
-                              ("zsh", "_nexvora()")):
+                              ("zsh", "_nexvora()"),
+                              ("fish", "complete -c nexvora")):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = la.main(["completions", shell])
@@ -6132,7 +6156,7 @@ class TestShellCompletions(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:
-                la.main(["completions", "fish"])
+                la.main(["completions", "powershell"])
         self.assertEqual(caught.exception.code, 2)
         with contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as caught:

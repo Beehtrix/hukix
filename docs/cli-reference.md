@@ -33,11 +33,11 @@ interactive session.
 |------|----------|---------|--------|
 | `--help` | — | — | Print the argparse help text and exit 0. |
 | `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "exit_code", "text"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
-| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
+| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.nexvora.json`. |
-| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local provider (Ollama) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
+| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.nexvora.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
@@ -77,7 +77,7 @@ session itself.
 | `/help` | List all REPL commands with one-line descriptions. |
 | `/doctor` | Show provider, model and setup diagnostics. |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
-| `/model [name]` | Show the current model, or switch to a named model. |
+| `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
@@ -129,14 +129,17 @@ also listed per provider in docs/providers.md.
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |
 | `GEMINI_API_KEY` | — | API key for the `gemini` provider. |
 | `GOOGLE_API_KEY` | — | Alternative API key for the `gemini` provider. |
 | `MOONSHOT_API_KEY` | — | API key for the `moonshot` provider. |
 | `GROQ_API_KEY` | — | API key for the `groq` provider. |
 | `OPENROUTER_API_KEY` | — | API key for the `openrouter` provider. |
 | `MISTRAL_API_KEY` | — | API key for the `mistral` provider. |
-| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` provider (no API key needed). |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` preset (no API key needed). |
+| `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
+| `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
+| `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
 
 ## Session export
 

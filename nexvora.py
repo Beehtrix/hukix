@@ -17,10 +17,12 @@ Providers (bring your own key — or none):
                                           OPENAI_BASE_URL for compatible
                                           endpoints: OpenRouter, NVIDIA NIM,
                                           Ollama, LM Studio, ...)
-  Ollama (local)   no key at all         --provider ollama; runs a local
-                                          open-weight model (default
-                                          qwen2.5-coder) on your own machine
-                                          via http://localhost:11434/v1
+  Local presets    no key at all         --provider ollama | lmstudio |
+                                          llamacpp | vllm; each preset sets
+                                          the runtime's default local base
+                                          URL (Ollama default model
+                                          qwen2.5-coder via
+                                          http://localhost:11434/v1)
 
 Usage:
   nexvora                             # interactive session
@@ -5086,9 +5088,75 @@ def _connector_key(credential_name):
         return None
 
 
+# Local-runtime presets (issue #32): one name selects the runtime's
+# default OpenAI-compatible base URL, a placeholder/default model and
+# the local quirks (no API key, smaller context budget, /models
+# discovery in the REPL). Explicit settings always win over a preset:
+# the per-preset base-URL env var beats OPENAI_BASE_URL, which beats
+# the preset default; an explicit model (--model / config / model env)
+# beats the preset's default model. LM Studio and llama.cpp serve
+# whatever model is loaded and accept the "local-model" placeholder;
+# vLLM serves models under their real names, so pass --model (bare
+# /model in the REPL lists what the server reports).
+LOCAL_CONTEXT_BUDGET = 24000
+LOCAL_PROVIDER_PRESETS = {
+    "ollama": {"base_url": "http://localhost:11434/v1",
+               "base_url_env": "OLLAMA_BASE_URL",
+               "default_model": "qwen2.5-coder"},
+    "lmstudio": {"base_url": "http://localhost:1234/v1",
+                 "base_url_env": "LMSTUDIO_BASE_URL",
+                 "default_model": "local-model"},
+    "llamacpp": {"base_url": "http://localhost:8080/v1",
+                 "base_url_env": "LLAMACPP_BASE_URL",
+                 "default_model": "local-model"},
+    "vllm": {"base_url": "http://localhost:8000/v1",
+             "base_url_env": "VLLM_BASE_URL",
+             "default_model": "local-model"},
+}
+
+
+def _parse_model_list(data):
+    """Model ids from an OpenAI-compatible GET /models payload.
+
+    Tolerates the usual {"data": [{"id": ...}, ...]} shape plus
+    bare-string entries; anything unusable is skipped, duplicates
+    collapse, and server order is preserved.
+    """
+    entries = data.get("data") if isinstance(data, dict) else None
+    models = []
+    for entry in entries or []:
+        model_id = entry.get("id") if isinstance(entry, dict) else entry
+        if isinstance(model_id, str) and model_id.strip() \
+                and model_id not in models:
+            models.append(model_id)
+    return models
+
+
+def list_local_models(base_url, api_key=None, timeout=2.0):
+    """Discover models from a local runtime: GET {base_url}/models.
+
+    Returns (models, error): on success a list of model ids and None;
+    on any failure (server down, HTTP error, non-JSON reply) an empty
+    list and a one-line error string. Never raises — discovery is a
+    convenience for /model, not a reason to crash the session.
+    """
+    url = (base_url or "").rstrip("/") + "/models"
+    headers = {"User-Agent": _PROVIDER_UA}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return [], "could not list models from %s: %s" % (url, e)
+    return _parse_model_list(data), None
+
+
 def make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
-                     or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").lower()
+                     or os.environ.get("LOOPHALT_AGENT_PROVIDER")
+                     or "").strip().lower()
     if not provider_name:
         if os.environ.get("ANTHROPIC_API_KEY"):
             provider_name = "anthropic"
@@ -5168,16 +5236,29 @@ def make_provider(provider_name=None, model=None):
                               "https://api.mistral.ai/v1")
         prov.name = "mistral"
         return prov
-    if provider_name == "ollama":
-        # Local open-weight model via Ollama — no API key exists or is needed.
-        prov = OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
-                              os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434/v1")
-        prov.context_budget = OLLAMA_CONTEXT_BUDGET
+    if provider_name in LOCAL_PROVIDER_PRESETS:
+        # Local runtime preset — no API key exists or is needed, so a
+        # dummy key (the preset name) fills the Authorization header
+        # the OpenAI-compatible servers expect to see.
+        preset = LOCAL_PROVIDER_PRESETS[provider_name]
+        base_url = (os.environ.get(preset["base_url_env"])
+                    or os.environ.get("OPENAI_BASE_URL")
+                    or preset["base_url"])
+        prov = OpenAIProvider(provider_name,
+                              model or _model_env() or preset["default_model"],
+                              base_url)
+        prov.name = provider_name
+        prov.context_budget = LOCAL_CONTEXT_BUDGET
         return prov
+    if provider_name:
+        raise ToolError(
+            "unknown provider %r — choose one of: %s"
+            % (provider_name, ", ".join(sorted(CONFIG_PROVIDERS))))
     raise ToolError(
         "no provider available — set ANTHROPIC_API_KEY or OPENAI_API_KEY "
         "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
-        "or use --provider ollama for a local model with no key")
+        "or use --provider ollama (or lmstudio, llamacpp, vllm) "
+        "for a local model with no key")
 
 
 # --------------------------------------------------------------------------
@@ -5213,8 +5294,9 @@ def _estimate_tokens(messages):
 
 
 DEFAULT_CONTEXT_BUDGET = 150000
-# qwen2.5-coder has a 32k window; leave headroom for the model's reply.
-OLLAMA_CONTEXT_BUDGET = 24000
+# Local models (e.g. qwen2.5-coder's 32k window) get a smaller budget;
+# leave headroom for the model's reply. NEXVORA_CONTEXT_BUDGET raises it.
+OLLAMA_CONTEXT_BUDGET = LOCAL_CONTEXT_BUDGET
 
 
 def _context_budget(provider=None):
@@ -6062,8 +6144,8 @@ def run_review(provider, ctx, base=""):
 
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
-                    "ollama", "gemini", "moonshot", "groq", "openrouter",
-                    "mistral"}
+                    "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
+                    "moonshot", "groq", "openrouter", "mistral"}
 
 
 def _config_value_summary(value):
@@ -6246,7 +6328,8 @@ REPL_COMMANDS = [
     ("/help", "list all REPL commands with one-line descriptions"),
     ("/doctor", "show provider, model and setup diagnostics"),
     ("/clear", "forget the conversation (memory file and skills re-applied)"),
-    ("/model [name]", "show the current model, or switch to a named model"),
+    ("/model [name]", "show the current model (local presets also list "
+                      "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -6261,8 +6344,8 @@ REPL_COMMANDS = [
 
 # API-key environment variables per provider, for /doctor. Mirrors
 # make_provider: keep the two in sync when a provider is added (a
-# selftest checks every CONFIG_PROVIDERS entry is covered). Ollama is
-# local and needs no key, hence the empty tuple.
+# selftest checks every CONFIG_PROVIDERS entry is covered). The local
+# presets need no key, hence the empty tuples.
 PROVIDER_KEY_ENVS = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
@@ -6274,6 +6357,9 @@ PROVIDER_KEY_ENVS = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
     "ollama": (),
+    "lmstudio": (),
+    "llamacpp": (),
+    "vllm": (),
 }
 
 
@@ -6470,6 +6556,27 @@ def handle_repl_command(line, session):
         if not name:
             print("Provider %s, model %s"
                   % (session.provider.name, session.provider.model))
+            if session.provider.name in LOCAL_PROVIDER_PRESETS:
+                # Local presets support discovery: list what the
+                # runtime actually serves so /model <name> choices
+                # come from the server, not from memory. A down
+                # server prints one line and changes nothing.
+                models, error = list_local_models(
+                    getattr(session.provider, "base_url", ""),
+                    getattr(session.provider, "api_key", None))
+                if models:
+                    print("Available models on %s (switch with "
+                          "/model <name>):" % session.provider.name)
+                    for model_id in models:
+                        marker = (" (current)"
+                                  if model_id == session.provider.model
+                                  else "")
+                        print("  %s%s" % (model_id, marker))
+                elif error:
+                    print(error)
+                else:
+                    print("No models reported by %s — is a model loaded?"
+                          % session.provider.name)
         else:
             session.provider.model = name
             print("Model switched to %s (provider %s) for the rest of "

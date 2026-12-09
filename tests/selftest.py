@@ -3971,6 +3971,183 @@ class TestMistralProvider(unittest.TestCase):
         self.assertEqual(prov.name, "mistral")
 
 
+class TestLocalProviderPresets(unittest.TestCase):
+    # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
+    # network: env is patched and urlopen / list_local_models stubbed.
+    EXPECTED = {
+        "ollama": ("http://localhost:11434/v1", "qwen2.5-coder",
+                   "OLLAMA_BASE_URL"),
+        "lmstudio": ("http://localhost:1234/v1", "local-model",
+                     "LMSTUDIO_BASE_URL"),
+        "llamacpp": ("http://localhost:8080/v1", "local-model",
+                     "LLAMACPP_BASE_URL"),
+        "vllm": ("http://localhost:8000/v1", "local-model",
+                 "VLLM_BASE_URL"),
+    }
+
+    def test_preset_defaults_and_no_key(self):
+        for name, (base_url, model, _env) in self.EXPECTED.items():
+            with self.subTest(preset=name), \
+                    patch.dict(os.environ, {}, clear=True):
+                prov = la.make_provider(name)
+            self.assertIsInstance(prov, la.OpenAIProvider)
+            self.assertEqual(prov.name, name)
+            self.assertEqual(prov.base_url, base_url)
+            self.assertEqual(prov.model, model)
+            # No key required: a dummy key fills the header.
+            self.assertEqual(prov.api_key, name)
+            self.assertEqual(prov.context_budget, la.LOCAL_CONTEXT_BUDGET)
+            self.assertIn(name, la.CONFIG_PROVIDERS)
+            self.assertEqual(la.PROVIDER_KEY_ENVS[name], ())
+
+    def test_preset_selected_by_config_value(self):
+        for name in self.EXPECTED:
+            _warnings, errors = la.validate_config_data(
+                {"provider": name})
+            self.assertEqual(errors, [], name)
+        _warnings, errors = la.validate_config_data(
+            {"provider": "lm-studio"})
+        self.assertTrue(any("provider" in e for e in errors), errors)
+
+    def test_explicit_settings_override_preset(self):
+        for name, (_base, _model, env_var) in self.EXPECTED.items():
+            with self.subTest(preset=name):
+                # OPENAI_BASE_URL beats the preset default.
+                with patch.dict(os.environ,
+                                {"OPENAI_BASE_URL": "http://generic:1/v1"},
+                                clear=True):
+                    prov = la.make_provider(name)
+                self.assertEqual(prov.base_url, "http://generic:1/v1")
+                # The per-preset env var beats OPENAI_BASE_URL.
+                with patch.dict(os.environ,
+                                {"OPENAI_BASE_URL": "http://generic:1/v1",
+                                 env_var: "http://specific:2/v1"},
+                                clear=True):
+                    prov = la.make_provider(name)
+                self.assertEqual(prov.base_url, "http://specific:2/v1")
+                # Model env beats the preset default; an explicit
+                # model beats the env.
+                with patch.dict(os.environ,
+                                {"NEXVORA_MODEL": "env-model"}, clear=True):
+                    self.assertEqual(la.make_provider(name).model,
+                                     "env-model")
+                    self.assertEqual(
+                        la.make_provider(name, "explicit-model").model,
+                        "explicit-model")
+
+    def test_unknown_preset_is_a_clean_error(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(la.ToolError) as ctx:
+                la.make_provider("lm-studio")
+        self.assertIn("unknown provider 'lm-studio'", str(ctx.exception))
+        self.assertIn("lmstudio", str(ctx.exception))
+
+    def test_parse_model_list(self):
+        self.assertEqual(
+            la._parse_model_list({"data": [{"id": "a"}, {"id": "b"},
+                                           {"id": "a"}, {"id": ""},
+                                           {"name": "c"}, "d", 7, None]}),
+            ["a", "b", "d"])
+        self.assertEqual(la._parse_model_list({"data": []}), [])
+        self.assertEqual(la._parse_model_list({}), [])
+        self.assertEqual(la._parse_model_list(["a"]), [])
+        self.assertEqual(la._parse_model_list(None), [])
+
+    def test_list_local_models_uses_models_endpoint(self):
+        seen = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"data": [{"id": "m1"}, {"id": "m2"}]}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["method"] = req.get_method()
+            seen["timeout"] = timeout
+            return FakeResp()
+
+        with patch.object(la.urllib.request, "urlopen", fake_urlopen):
+            models, error = la.list_local_models(
+                "http://localhost:1234/v1/", "lmstudio")
+        self.assertEqual(models, ["m1", "m2"])
+        self.assertIsNone(error)
+        self.assertEqual(seen["url"], "http://localhost:1234/v1/models")
+        self.assertEqual(seen["method"], "GET")
+        self.assertLessEqual(seen["timeout"], 5.0)
+
+    def test_list_local_models_fails_gracefully(self):
+        def refuse(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+
+        with patch.object(la.urllib.request, "urlopen", refuse):
+            models, error = la.list_local_models("http://localhost:8000/v1")
+        self.assertEqual(models, [])
+        self.assertIn("could not list models", error)
+
+        class GarbageResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b"<html>not json</html>"
+
+        with patch.object(la.urllib.request, "urlopen",
+                          lambda req, timeout=None: GarbageResp()):
+            models, error = la.list_local_models("http://localhost:8080/v1")
+        self.assertEqual(models, [])
+        self.assertIn("could not list models", error)
+
+    def test_model_command_lists_discovered_models(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            with patch.dict(os.environ, {}, clear=True):
+                provider = la.make_provider("lmstudio")
+            session = la.ReplSession(provider, ctx, [], "system", {},
+                                     max_steps=40)
+
+            def run(line):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    result = la.handle_repl_command(line, session)
+                return result, out.getvalue()
+
+            with patch.object(la, "list_local_models",
+                              return_value=(["local-model", "other"],
+                                            None)) as listing:
+                result, out = run("/model")
+            self.assertTrue(result)
+            listing.assert_called_once_with(
+                "http://localhost:1234/v1", "lmstudio")
+            self.assertIn("Provider lmstudio, model local-model", out)
+            self.assertIn("local-model (current)", out)
+            self.assertIn("other", out)
+            # A discovered name switches like any /model argument.
+            result, out = run("/model other")
+            self.assertTrue(result)
+            self.assertEqual(provider.model, "other")
+            # Discovery failure is one line, not a crash.
+            with patch.object(
+                    la, "list_local_models",
+                    return_value=([], "could not list models from x: down")):
+                result, out = run("/model")
+            self.assertTrue(result)
+            self.assertIn("Provider lmstudio, model other", out)
+            self.assertIn("could not list models", out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestProviderCliSync(unittest.TestCase):
     def test_cli_provider_choices_match_config_providers(self):
         with open(la.__file__, encoding="utf-8") as f:
@@ -4006,6 +4183,9 @@ class TestProviderGuides(unittest.TestCase):
                        "nvidia/nemotron-3-ultra-550b-a55b:free"),
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
         "ollama": (None, "qwen2.5-coder"),
+        "lmstudio": (None, "local-model"),
+        "llamacpp": (None, "local-model"),
+        "vllm": (None, "local-model"),
     }
 
     def test_guide_covers_every_provider(self):

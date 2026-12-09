@@ -1009,6 +1009,14 @@ def _within_root(root, p):
 
 
 def _resolve(ctx, path):
+    """Resolve a tool path inside the project root (issue #92).
+
+    Symlinks are followed first and the real path must be inside the
+    project root, so a symlink inside the project pointing outside it
+    is refused instead of read or written through. Every file-tool
+    path entry point goes through here; run_shell is the deliberate
+    exception (see its own note) — it is approval-gated, not confined.
+    """
     p = (ctx.root / path).resolve() if not os.path.isabs(path) else Path(path).resolve()
     if not _within_root(ctx.root, p):
         raise ToolError("path escapes the project root: %s" % path)
@@ -2626,12 +2634,21 @@ def check_site(root, path="."):
         else Path(path).resolve()
     if not base.is_dir():
         raise ToolError("site_check needs a directory: %s" % path)
+    findings = []
+    # rglob descends into symlinked directories, so a page or asset
+    # reached through a symlink is only read when its real path is
+    # still inside the site root (issue #92). An escaping symlink is
+    # reported and skipped, never read; a symlink to an in-project
+    # target keeps working.
     pages = sorted(p for p in base.rglob("*.html")
                    if not any(part in _SKIP_DIRS for part in p.parts))
-    findings = []
     titles = {}
     for page in pages:
         rel = str(page.relative_to(base))
+        if not _within_root(base, page.resolve()):
+            findings.append({"file": rel, "check": "symlink",
+                             "message": "symlink escapes site root — not checked"})
+            continue
         html_text = page.read_text(encoding="utf-8", errors="replace")
         parsed = _SitePageParser().parse(html_text)
         title = parsed.title.strip()
@@ -2664,6 +2681,10 @@ def check_site(root, path="."):
             target = (page.parent / href).resolve() \
                 if not href.startswith("/") \
                 else (base / href.lstrip("/")).resolve()
+            if not _within_root(base, target):
+                findings.append({"file": rel, "check": "link",
+                                 "message": "link escapes site root: %s" % href})
+                continue
             if target.is_dir():
                 target = target / "index.html"
             if not target.is_file():
@@ -2673,6 +2694,11 @@ def check_site(root, path="."):
         if asset.suffix not in (".css", ".js") or not asset.is_file():
             continue
         if any(part in _SKIP_DIRS for part in asset.parts):
+            continue
+        if not _within_root(base, asset.resolve()):
+            findings.append({"file": str(asset.relative_to(base)),
+                             "check": "symlink",
+                             "message": "symlink escapes site root — not checked"})
             continue
         if asset.stat().st_size <= SITE_CHECK_ASSET_LIMIT:
             continue
@@ -2857,6 +2883,18 @@ def check_permission(ctx, name, args):
     return "ask"
 
 
+# run_shell and confinement (issue #92) — a deliberate exception.
+#
+# File tools are hard-confined: every tool path goes through _resolve,
+# which follows symlinks and requires the real path to be inside the
+# project root. run_shell is NOT path-confined, by design: a shell
+# command legitimately needs to reach outside the root (system tools,
+# /tmp, git, the user's toolchain), and confining it would break the
+# builds and tests the agent runs. Its control is approval instead of
+# confinement — every command is shown to the user and needs a yes
+# (or an allow rule in .nexvora/permissions.json), with --no-network
+# and the environment scrub limiting what an approved command can do.
+# Do not "fix" run_shell by routing it through _resolve.
 def tool_run_shell(ctx, command, run_in_background=False):
     allowed = _shell_allowlisted(command, ctx.allow_shell)
     if not ctx.auto_yes and not allowed:

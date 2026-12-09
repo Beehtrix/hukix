@@ -1329,6 +1329,22 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(self.ctx, "scaffold_project", {"template": "rails", "name": "X"})
         self.assertIn("unknown template", out)
 
+    def test_scaffold_target_is_resolved(self):
+        # Issue #92 audit: scaffold_project resolves its target through
+        # _resolve and refuses a non-empty target, so a symlinked
+        # directory already inside the target cannot redirect writes
+        # outside the project root — the refusal happens first.
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(self.tmp) / "app-two"
+            (target / "static").mkdir(parents=True)
+            (target / "static").rmdir()
+            (target / "static").symlink_to(outside,
+                                           target_is_directory=True)
+            out = la.run_tool(self.ctx, "scaffold_project",
+                              {"template": "flask", "name": "App Two"})
+            self.assertIn("refusing to overwrite", out)
+            self.assertEqual(list(Path(outside).iterdir()), [])
+
     def test_binary_read_guard(self):
         p = Path(self.tmp) / "blob.bin"
         p.write_bytes(b"\x00\x01\x02binary")
@@ -4203,6 +4219,70 @@ class TestSiteCheck(unittest.TestCase):
         self.assertIn("7 finding(s)", out)
         self.assertIn("[link]", out)
         self.assertIn("missing.html", out)
+
+    def test_symlink_traps_are_not_read(self):
+        # Issue #92: symlinks inside the site pointing outside it must
+        # not be read — file symlinks (absolute and relative) and a
+        # symlinked directory — while a symlink to an in-project
+        # target keeps working. rglob does not descend into the
+        # symlinked directory, so its contents never even surface.
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / "secret.html"
+            secret.write_text(
+                "<html><head><title>TOPSECRET</title></head>"
+                "<body><h1>TOPSECRET</h1></body></html>")
+            big = Path(outside) / "big.css"
+            big.write_text("\n".join(".c%d { color: red; }" % i
+                                     for i in range(6000)))
+            site = Path(self.tmp) / "traps"
+            site.mkdir()
+            (site / "index.html").write_text(
+                "<html><head><title>Home</title>"
+                '<meta name="description" content="Home.">'
+                "</head><body><h1>Home</h1></body></html>")
+            # Absolute file symlink to an outside page.
+            (site / "leak.html").symlink_to(secret)
+            # Relative file symlink to an outside asset.
+            (site / "leak.css").symlink_to(
+                os.path.relpath(big, site))
+            # Relative directory symlink to the outside directory.
+            (site / "leakdir").symlink_to(
+                os.path.relpath(outside, site), target_is_directory=True)
+            # Legitimate in-project symlink keeps working.
+            (site / "real.html").write_text(
+                "<html><head><title>Real</title>"
+                '<meta name="description" content="Real.">'
+                "</head><body><h1>Real</h1></body></html>")
+            (site / "alias.html").symlink_to("real.html")
+            findings = la.check_site(site)
+            text = json.dumps(findings)
+            self.assertNotIn("TOPSECRET", text)
+            by_file = {f["file"]: f for f in findings}
+            self.assertEqual(by_file["leak.html"]["check"], "symlink")
+            self.assertEqual(by_file["leak.css"]["check"], "symlink")
+            self.assertFalse(any(f.startswith("leakdir/")
+                                 for f in by_file))
+            self.assertNotIn("alias.html", by_file)
+            # The in-project symlink was read as a normal page: it
+            # registers its title, so real.html then shows up as the
+            # duplicate of it.
+            self.assertEqual(by_file["real.html"]["check"], "title")
+
+    def test_link_escaping_site_root_is_flagged(self):
+        # Issue #92: an internal link that resolves outside the site
+        # root is reported, not silently treated as fine.
+        site = Path(self.tmp) / "links-escape"
+        site.mkdir()
+        (site / "index.html").write_text(
+            '<html><head><title>Home</title></head><body><h1>Home</h1>'
+            '<a href="../secret.html">Secret</a>'
+            '<a href="ok.html">Ok</a></body></html>')
+        (site / "ok.html").write_text(
+            "<html><head><title>Ok</title></head><body><h1>Ok</h1></body></html>")
+        findings = la.check_site(site)
+        links = [f for f in findings if f["check"] == "link"]
+        self.assertEqual([f["message"] for f in links],
+                         ["link escapes site root: ../secret.html"])
 
 
 class _SiteFakeResponse:

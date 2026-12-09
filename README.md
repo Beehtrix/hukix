@@ -113,7 +113,8 @@ save the output as `_nexvora` in a directory on `$fpath` and run
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (provider/model diagnostics), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
-`/save` / `/resume`, `/sessions search <query>` (full-text search over
+`/save` / `/resume`, `/sessions` (list saved sessions with message
+count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
 the current model (with a local preset it also lists the models the
 runtime serves) and `/model <name>` switches models mid-session;
@@ -301,7 +302,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 443 tests, no network or API key —
+python3 -m unittest tests.selftest   # 451 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

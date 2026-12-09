@@ -6272,6 +6272,63 @@ def restore_session_checkpoints(ctx, data):
     ctx.todos = todos
 
 
+def list_saved_sessions():
+    """List saved sessions, newest first (issue #38).
+
+    Returns [{name, saved_at, messages, model, provider}]: the message
+    count and model come from the saved payload; sessions saved before
+    those were recorded report their messages with model/provider None.
+    Corrupt or non-session files are skipped, like search_sessions.
+    """
+    paths = []
+    for path in _session_dir().glob("*.json"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0
+        paths.append((mtime, path))
+    paths.sort(key=lambda item: item[0], reverse=True)
+    sessions = []
+    for mtime, path in paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            continue
+        saved_at = data.get("saved_at")
+        if not isinstance(saved_at, str) or not saved_at:
+            saved_at = datetime.fromtimestamp(mtime).isoformat(
+                timespec="seconds")
+        sessions.append({"name": path.stem,
+                         "saved_at": saved_at,
+                         "messages": len(messages),
+                         "model": data.get("model"),
+                         "provider": data.get("provider")})
+    return sessions
+
+
+def _current_session_unsaved(ctx, messages):
+    """True when the live conversation differs from its saved copy (#38).
+
+    The REPL auto-saves "last" after every turn, so a conversation
+    that only ever lived as "last" is never unsaved; a resumed named
+    session goes stale the moment the user chats past it, because the
+    auto-save still targets "last". The comparison is against the
+    redacted saved copy, which is what save_session wrote to disk.
+    """
+    if not messages:
+        return False
+    name = getattr(ctx, "session_name", None) or "last"
+    data = load_session_data(name)
+    if data is None:
+        return True
+    return data.get("messages") != _redact_value(messages)
+
+
 # --------------------------------------------------------------------------
 # Session transcript export (issue #55)
 # --------------------------------------------------------------------------
@@ -7137,7 +7194,8 @@ REPL_COMMANDS = [
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
-    ("/sessions search <query>", "search saved sessions by message text"),
+    ("/sessions", "list saved sessions (or /sessions search <query> to "
+                  "search message text)"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
@@ -7231,14 +7289,15 @@ class ReplSession:
         self.max_steps = max_steps
 
 
-def handle_repl_command(line, session):
+def handle_repl_command(line, session, input_fn=None):
     """Handle one slash command from the interactive REPL.
 
     Returns "exit" when the session should end (already saved),
     a string when the line was a custom command expanded to a prompt
     for the agent, True when the line was a command (keep looping),
     and False when the line is not a command and should go to the
-    agent unchanged.
+    agent unchanged. `input_fn` answers confirmation prompts
+    (defaults to input); the selftest passes a scripted one.
     """
     ctx = session.ctx
     if line in ("/exit", "/quit"):
@@ -7397,12 +7456,31 @@ def handle_repl_command(line, session):
             **_session_save_kwargs(ctx, session.provider)))
         return True
     if line == "/resume" or line.startswith("/resume "):
-        data = load_session_data(line[7:].strip() or "last")
+        name = line[7:].strip() or "last"
+        if _current_session_unsaved(ctx, session.messages):
+            # The live conversation would be replaced, and its changes
+            # are not in the named session's saved copy (issue #38) —
+            # confirm before discarding them. The auto-save to "last"
+            # still holds a copy, so answering "no" loses nothing.
+            ask = input_fn or input
+            try:
+                answer = ask(
+                    "Current session has unsaved changes. Resume %r and "
+                    "discard them? [y/N] " % name).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer not in ("y", "yes"):
+                print("Resume cancelled.")
+                return True
+        data = load_session_data(name)
         if data is None:
             print("No such saved session.")
         else:
             session.messages[:] = data.get("messages") or []
             restore_session_checkpoints(ctx, data)
+            # The resumed session is now the live one, so later
+            # unsaved-change checks compare against its saved copy.
+            ctx.session_name = name
             print("Resumed (%d messages)." % len(session.messages))
         return True
     if line == "/export" or line.startswith("/export "):
@@ -7431,7 +7509,17 @@ def handle_repl_command(line, session):
             if query:
                 run_session_search(query)
                 return True
-        print("Usage: /sessions search <query>")
+        if rest:
+            print("Usage: /sessions [search <query>]")
+            return True
+        sessions = list_saved_sessions()
+        if not sessions:
+            print("No saved sessions.")
+            return True
+        for saved in sessions:
+            print("%-16s %s  %d messages  %s" % (
+                saved["name"], saved["saved_at"], saved["messages"],
+                saved["model"] or "(model not recorded)"))
         return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."

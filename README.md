@@ -153,6 +153,14 @@ requests/responses, retries, tool dispatch, compaction) to a plain-text
 file, and `--verbose` writes the same events to stderr; API keys and
 Authorization headers are redacted from the log.
 
+## VS Code extension
+
+`vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
+three commands: **Nexvora: Open Agent in Terminal**, **Nexvora: Review Current
+Diff** and **Nexvora: Build From a Prompt…**. Install it from source or package
+a `.vsix`; settings and the command list are in
+[vscode-extension/README.md](vscode-extension/README.md).
+
 ## What it does on a build
 
 1. **Plans** — a visible todo list (`todo_write`) before any file is touched
@@ -292,7 +300,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 420 tests, no network or API key —
+python3 -m unittest tests.selftest   # 430 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

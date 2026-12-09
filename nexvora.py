@@ -6546,9 +6546,181 @@ def gather_review(root, base=""):
     return diff, files, [u for u in untracked.splitlines() if u.strip()]
 
 
-def run_review(provider, ctx, base=""):
-    """One read-only review turn over the current diff. Returns the text."""
-    diff, files, untracked = gather_review(ctx.root, base)
+# --------------------------------------------------------------------------
+# Reviewing a pull request (issue #100)
+# --------------------------------------------------------------------------
+# --review also accepts a PR number or a github.com PR URL for the
+# current repo. The PR's diff is fetched from the GitHub REST API
+# (GITHUB_TOKEN or GH_TOKEN when set, else unauthenticated) and reviewed
+# exactly like a local diff: same prompt shape, same Loophalt scan, same
+# model-review format, with file:line citations in the PR's head. With
+# --post the review is published as a PR comment after it is shown
+# locally; without it nothing is written to GitHub.
+
+_PR_URL_RE = re.compile(
+    r"https?://github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:[/?#].*)?$")
+
+
+def parse_pr_ref(value):
+    """Parse a --review PR target: a bare number or a GitHub PR URL.
+
+    Returns (owner, repo, number) with owner/repo None for a bare
+    number (resolved from the git remote), or None when the value is
+    not a PR reference at all (a base ref like "main").
+    """
+    value = (value or "").strip()
+    if re.fullmatch(r"\d+", value):
+        return (None, None, int(value))
+    m = _PR_URL_RE.match(value)
+    if m:
+        return (m.group(1), m.group(2).removesuffix(".git"),
+                int(m.group(3)))
+    return None
+
+
+def _github_slug(root):
+    """(owner, repo) from the git remote origin URL, or None when the
+    remote is not a github.com remote."""
+    try:
+        url = _git(root, ["config", "--get", "remote.origin.url"]).strip()
+    except ToolError:
+        return None
+    m = re.match(r"(?:https?://github\.com/|git@github\.com:)"
+                 r"([^/\s]+)/([^/\s]+?)(?:\.git)?$", url)
+    if not m:
+        return None
+    return (m.group(1), m.group(2))
+
+
+def _github_api_get(path, accept, urlopen=None):
+    """One authenticated-when-possible GET against api.github.com.
+
+    Returns (status, body-bytes). Raises ToolError on HTTP errors so
+    callers can say which PR fetch failed and why.
+    """
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    headers = {"Accept": accept,
+               "X-GitHub-Api-Version": "2022-11-28",
+               "User-Agent": "nexvora-review"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(
+        "https://api.github.com" + path, headers=headers, method="GET")
+    opener = urlopen or urllib.request.urlopen
+    try:
+        with opener(req, timeout=60) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:300]
+        if e.code == 404:
+            raise ToolError("GitHub API: not found (%s)" % path)
+        if e.code in (401, 403):
+            raise ToolError(
+                "GitHub API refused the request (HTTP %d): %s — set "
+                "GITHUB_TOKEN for a higher rate limit / private repos"
+                % (e.code, detail))
+        raise ToolError("GitHub API HTTP %d: %s" % (e.code, detail))
+    except urllib.error.URLError as e:
+        raise ToolError("GitHub API unreachable: %s" % e)
+
+
+def fetch_pr(owner, repo, number, urlopen=None):
+    """PR metadata + unified diff from the GitHub REST API.
+
+    Returns {"number", "title", "base_ref", "head_sha", "diff"}; the
+    diff is the PR's change set against its base, exactly as GitHub
+    computes it. `urlopen` is injectable for the selftest.
+    """
+    _status, meta_raw = _github_api_get(
+        "/repos/%s/%s/pulls/%d" % (owner, repo, number),
+        "application/vnd.github+json", urlopen=urlopen)
+    try:
+        meta = json.loads(meta_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ToolError("GitHub API returned an unreadable PR: %s" % e)
+    _status, diff_raw = _github_api_get(
+        "/repos/%s/%s/pulls/%d" % (owner, repo, number),
+        "application/vnd.github.diff", urlopen=urlopen)
+    return {"number": number,
+            "title": meta.get("title") or "(untitled)",
+            "base_ref": (meta.get("base") or {}).get("ref") or "",
+            "head_sha": (meta.get("head") or {}).get("sha") or "",
+            "diff": diff_raw.decode("utf-8", errors="replace")}
+
+
+def _diff_files(diff):
+    """Changed file paths from a unified diff's +++ headers."""
+    files = []
+    for line in (diff or "").splitlines():
+        if line.startswith("+++ b/"):
+            path = line[6:].strip()
+            if path and path != "/dev/null" and path not in files:
+                files.append(path)
+    return files
+
+
+def post_pr_comment(owner, repo, number, body, urlopen=None):
+    """Post `body` as a comment on the PR (issue comments endpoint).
+
+    Needs GITHUB_TOKEN or GH_TOKEN; raises ToolError without one or
+    when GitHub refuses. Returns the comment's HTML URL.
+    """
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not token:
+        raise ToolError(
+            "--post needs a GitHub token: set GITHUB_TOKEN (or GH_TOKEN)")
+    payload = json.dumps({"body": body}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.github.com/repos/%s/%s/issues/%d/comments"
+        % (owner, repo, number), data=payload, method="POST",
+        headers={"Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28",
+                 "User-Agent": "nexvora-review",
+                 "Authorization": "Bearer " + token,
+                 "Content-Type": "application/json"})
+    opener = urlopen or urllib.request.urlopen
+    try:
+        with opener(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:300]
+        raise ToolError("posting the review comment failed "
+                        "(HTTP %d): %s" % (e.code, detail))
+    except urllib.error.URLError as e:
+        raise ToolError("posting the review comment failed: %s" % e)
+    return data.get("html_url") or ""
+
+
+def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
+               pr_poster=None):
+    """One read-only review turn over the current diff — or, when `base`
+    is a PR number or URL, over that PR's diff against its base.
+    Returns the review text.
+
+    With post=True the review is published as a PR comment after it has
+    been shown locally (agent_turn prints it); without it nothing is
+    written to GitHub. post=True without a PR target is a usage error
+    raised before any model call.
+    """
+    pr = None
+    pr_ref = parse_pr_ref(base) if base else None
+    if post and pr_ref is None:
+        raise ToolError("--post needs a pull request: "
+                        "use --review <number|URL> --post")
+    if pr_ref is not None:
+        owner, repo, number = pr_ref
+        if owner is None:
+            slug = _github_slug(ctx.root)
+            if slug is None:
+                raise ToolError(
+                    "--review %s: cannot tell which repo this is — "
+                    "no github.com remote origin" % base)
+            owner, repo = slug
+        fetcher = pr_fetcher or fetch_pr
+        pr = fetcher(owner, repo, number)
+        diff, files, untracked = pr["diff"], _diff_files(pr["diff"]), []
+    else:
+        diff, files, untracked = gather_review(ctx.root, base)
     if not diff.strip() and not untracked:
         return "Nothing to review — no changes found."
     scan_notes = []
@@ -6564,7 +6736,17 @@ def run_review(provider, ctx, base=""):
                     scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
             except Exception:
                 continue
-    prompt = ["Review this change.", "", "Changed files: %s" % (", ".join(files) or "(none)")]
+    if pr is not None:
+        prompt = ["Review pull request #%d (%s/%s): %s"
+                  % (pr["number"], owner, repo, pr["title"]),
+                  "Base: %s; line numbers in the diff below refer to the "
+                  "PR head (%s)." % (pr["base_ref"],
+                                     pr["head_sha"][:12] or "unknown"),
+                  "",
+                  "Changed files: %s" % (", ".join(files) or "(none)")]
+    else:
+        prompt = ["Review this change.", "",
+                  "Changed files: %s" % (", ".join(files) or "(none)")]
     if untracked:
         prompt.append("Untracked files (not in the diff): %s" % ", ".join(untracked))
     prompt.append("")
@@ -6577,10 +6759,16 @@ def run_review(provider, ctx, base=""):
     ctx.plan_mode = True  # a review never edits
     try:
         messages = []
-        return agent_turn(provider, ctx, messages, "\n".join(prompt),
+        text = agent_turn(provider, ctx, messages, "\n".join(prompt),
                           max_steps=12, system=REVIEW_SYSTEM)
     finally:
         ctx.plan_mode = was_plan
+    if post:
+        poster = pr_poster or post_pr_comment
+        url = poster(owner, repo, pr["number"], text)
+        ctx.print_fn("Posted review as a comment on PR #%d%s"
+                     % (pr["number"], (": " + url) if url else ""))
+    return text
 
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
@@ -7271,7 +7459,9 @@ def _build_main_parser():
     append_group.add_argument("--append-system-prompt-file", default=None, metavar="PATH",
                               help="append the contents of PATH after the project memory file and skills catalogue")
     ap.add_argument("--review", nargs="?", const="", default=None,
-                    help="review the current diff (optionally against a base ref, e.g. --review main) and exit")
+                    help="review the current diff (optionally against a base ref, e.g. --review main) or a pull request by number or URL (e.g. --review 123) and exit")
+    ap.add_argument("--post", action="store_true",
+                    help="with --review <PR number|URL>, publish the review as a PR comment after showing it locally (nothing is written to GitHub without this flag)")
     ap.add_argument("--automate", default=None, metavar="INSTRUCTION",
                     help="design one automation from a plain instruction using the model, save it, print the spec and exit")
     ap.add_argument("--run-automations", action="store_true",
@@ -7652,7 +7842,7 @@ def main(argv=None):
     messages = []
     if ns.review is not None:
         try:
-            run_review(provider, ctx, ns.review)
+            run_review(provider, ctx, ns.review, post=ns.post)
         except ToolError as e:
             print("error: %s" % e, file=sys.stderr)
             return 2

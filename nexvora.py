@@ -7476,7 +7476,7 @@ def _fish_completions_script():
         '# Install: nexvora completions fish | source',
         '#   or save to ~/.config/fish/completions/nexvora.fish.',
         "function __nexvora_sessions",
-        '    test -d "$HOME/.nexvora/sessions"; and command ls -1 "$HOME/.nexvora/sessions" 2>/dev/null | string replace -r \'\\\\.json$\' \'\'',
+        "    test -d \"$HOME/.nexvora/sessions\"; and command ls -1 \"$HOME/.nexvora/sessions\" 2>/dev/null | string replace -r '" r"\.json$" " ' ''",
         "end",
     ]
     for cmd in ("nexvora", "hukix"):

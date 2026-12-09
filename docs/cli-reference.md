@@ -16,7 +16,7 @@ nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
-nexvora completions bash                      # print a bash completion script (zsh also available)
+nexvora completions bash                      # print a bash completion script (zsh and fish also available)
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 ```
 
@@ -68,7 +68,7 @@ interactive session.
 |------------|-------|--------|
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
-| `nexvora completions <shell>` | — | Print an installable completion script for `bash` or `zsh` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash) or, for zsh, after `compinit` — or save the zsh output as `_nexvora` in a directory on `$fpath`. |
+| `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands

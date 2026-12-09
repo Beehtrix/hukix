@@ -12,7 +12,7 @@ It also reads the live web: hand it any URL and it will profile the site
 
 Zero dependencies. Python 3.9+ standard library only. Bring your own
 model key — Anthropic, any OpenAI-compatible endpoint, or a local model
-via Ollama with no key at all.
+via Ollama, LM Studio, llama.cpp or vLLM with no key at all.
 
 > Nexvora is the agent shell of a bigger programme: every tool in the
 > Loophalt org (scanner, SEO suite, MergeGate) feeds its data into this
@@ -48,18 +48,29 @@ export OPENAI_BASE_URL=...          # optional: any OpenAI-compatible endpoint
 export NEXVORA_MODEL=...            # optional: override the model name
 ```
 
-**No key at all — run a local open-weight model.** Install
-[Ollama](https://ollama.com), pull a coding model, and the agent runs
-entirely on your own machine:
+**No key at all — run a local open-weight model.** A named preset
+selects each local runtime's default endpoint; explicit `--model`,
+`OPENAI_BASE_URL` or the per-preset base-URL variable overrides it:
 
 ```bash
 ollama pull qwen2.5-coder
-nexvora --provider ollama
+nexvora --provider ollama        # http://localhost:11434/v1
+
+nexvora --provider lmstudio      # LM Studio server, http://localhost:1234/v1
+nexvora --provider llamacpp      # llama.cpp server, http://localhost:8080/v1
+nexvora --provider vllm --model <served-model-name>
+                                 # vLLM server, http://localhost:8000/v1
 ```
 
-Anthropic and OpenAI are only two of the eight providers — Gemini,
+Or pin a preset in `.nexvora.json`: `{"provider": "lmstudio"}`. Inside
+a session, bare `/model` lists the models the local runtime reports
+(its OpenAI-compatible `/models` endpoint), and `/model <name>`
+switches to one of them.
+
+Anthropic and OpenAI are only two of the providers — Gemini,
 Moonshot (Kimi), Groq, OpenRouter and Mistral are built in too, plus
-any OpenAI-compatible endpoint via `OPENAI_BASE_URL`. The full
+the four local presets above and any OpenAI-compatible endpoint via
+`OPENAI_BASE_URL`. The full
 per-provider setup guides — where to get a key, which env vars each
 provider reads, default models, tool-calling/vision support, known
 limitations, and auth / rate-limit / model-not-found troubleshooting —
@@ -87,11 +98,25 @@ Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
 130 interrupted) and `--json` output are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
+Shell completions cover subcommands, flags, provider names and saved
+session names (for `--resume` and `sessions export`):
+
+```bash
+eval "$(nexvora completions bash)"   # bash: add to ~/.bashrc to keep it
+eval "$(nexvora completions zsh)"    # zsh: add to ~/.zshrc, after compinit
+```
+
+The scripts complete both `hukix` and `nexvora`. For zsh you can also
+save the output as `_nexvora` in a directory on `$fpath` and run
+`compinit`.
+
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (provider/model diagnostics), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
-`/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
-the current model and `/model <name>` switches models mid-session;
+`/save` / `/resume`, `/sessions search <query>` (full-text search over
+saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
+the current model (with a local preset it also lists the models the
+runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
 project skills, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
@@ -152,6 +177,7 @@ Authorization headers are redacted from the log.
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
+| `ask_user` | One structured clarifying question mid-turn: 2–4 options plus free text in the REPL, answered as the tool result (question and answer land in the transcript). In one-shot/headless mode it picks no option and reports no user available instead of hanging |
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
@@ -214,7 +240,10 @@ Disabled jobs never run. With no model provider configured,
 `--automate` and `--run-automations` fail with a clear error and save
 nothing — an automation is never fabricated.
 
-Sessions auto-save (`last`) and can be named; writes/edits snapshot to
+Sessions auto-save (`last`) and can be named; `nexvora sessions search <query>` (or `/sessions search <query>` in
+the REPL) searches message text across saved sessions and prints
+matching names with context snippets and the `--resume` command that
+reopens each one; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
 model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
@@ -239,14 +268,14 @@ of dropping messages, and provider calls retry with backoff on
 `.nexvora.json`, default 8000 chars) are spilled in full to a file
 under the session directory, with only the head and tail kept in the
 transcript. The guard's budget follows the provider: 150k tokens for hosted
-models, 24k for the local Ollama provider (a 32k window). If your Ollama
-model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
+models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
+If your local model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
 to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 
 ## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
-  security scanner (113 checks), standalone, GitHub Action, MCP server
+  security scanner (123 checks), standalone, GitHub Action, MCP server
 - **[loophalt/mergegate](https://github.com/loophalt/mergegate)** — PR
   triage for maintainers: slop scoring, duplicate-PR detection
 - **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**
@@ -256,7 +285,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 373 tests, no network or API key —
+python3 -m unittest tests.selftest   # 414 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

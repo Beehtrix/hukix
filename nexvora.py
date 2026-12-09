@@ -17,10 +17,12 @@ Providers (bring your own key — or none):
                                           OPENAI_BASE_URL for compatible
                                           endpoints: OpenRouter, NVIDIA NIM,
                                           Ollama, LM Studio, ...)
-  Ollama (local)   no key at all         --provider ollama; runs a local
-                                          open-weight model (default
-                                          qwen2.5-coder) on your own machine
-                                          via http://localhost:11434/v1
+  Local presets    no key at all         --provider ollama | lmstudio |
+                                          llamacpp | vllm; each preset sets
+                                          the runtime's default local base
+                                          URL (Ollama default model
+                                          qwen2.5-coder via
+                                          http://localhost:11434/v1)
 
 Usage:
   nexvora                             # interactive session
@@ -401,6 +403,28 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "ask_user",
+        "description": ("Ask the user one structured clarifying question mid-turn, "
+                        "with 2-4 options to choose from (they may also type a "
+                        "free-text answer instead). Use it only when a decision "
+                        "is genuinely the user's and guessing could waste work. "
+                        "In one-shot/headless mode there is no user to answer: "
+                        "the tool returns at once saying so and picks no option, "
+                        "so proceed with your best judgement and state your "
+                        "assumption."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string",
+                             "description": "The clarifying question to present"},
+                "options": {"type": "array", "items": {"type": "string"},
+                            "minItems": 2, "maxItems": 4,
+                            "description": "2-4 answer options for the user to choose from"},
+            },
+            "required": ["question", "options"],
+        },
+    },
+    {
         "name": "loophalt_scan",
         "description": "Run the Loophalt security scanner on a file or directory inside the project and return its findings (rule ID, severity, file, line). Run this after writing or changing code, and fix critical/high findings before finishing.",
         "properties": {
@@ -692,12 +716,19 @@ class Context:
                  depth=0, provider=None, system_prompt=None,
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-                 shell_env_allowlist=None, no_network=False):
+                 shell_env_allowlist=None, no_network=False,
+                 interactive=False):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
         self.input_fn = input_fn or input
         self.print_fn = print_fn or print
+        # True only for the interactive REPL, where a user is present to
+        # answer ask_user (issue #21). One-shot/headless runs, reviews,
+        # automations and sub-agents stay False (the default), so
+        # ask_user degrades gracefully instead of blocking on input
+        # nobody will type. main() wires this from the run mode.
+        self.interactive = bool(interactive)
         self.shell_timeout = shell_timeout
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
@@ -862,7 +893,8 @@ class Context:
         checkpoint = {
             "id": self._conversation_checkpoint_seq,
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "label": " ".join(str(label or "").split())[:120],
+            "label": _redact_secrets(
+                " ".join(str(label or "").split())[:120]),
             "messages": copy.deepcopy(messages),
             "file_snapshot_id": self._file_checkpoint_seq,
         }
@@ -2789,6 +2821,73 @@ def tool_todo_write(ctx, items):
     return "\n".join(lines)
 
 
+def tool_ask_user(ctx, question, options):
+    """Ask the user one structured clarifying question (issue #21).
+
+    In the REPL the question and its 2-4 options are presented and the
+    user answers by number or with free text; an empty or out-of-range
+    numeric answer re-prompts, and EOF (closed stdin) ends the question
+    without an answer rather than hanging. In one-shot/headless mode
+    (ctx.interactive is False) no input is read at all: the result says
+    no user is available and no option was chosen. Either way the
+    result text carries the question, the options and the answer (or
+    its absence), so all three land in the session transcript as the
+    tool result.
+    """
+    if not isinstance(question, str) or not question.strip():
+        raise ToolError("ask_user needs a non-empty question")
+    if not isinstance(options, list) or not 2 <= len(options) <= 4:
+        raise ToolError("ask_user needs 2-4 options")
+    cleaned = []
+    for option in options:
+        if not isinstance(option, str) or not option.strip():
+            raise ToolError("ask_user options must be non-empty strings")
+        cleaned.append(option.strip())
+    question = question.strip()
+    lines = ["Question: %s" % question, "Options:"]
+    lines += ["  %d. %s" % (i, option)
+              for i, option in enumerate(cleaned, 1)]
+    if not getattr(ctx, "interactive", False):
+        lines.append("Answer: (none — no user available in "
+                     "one-shot/headless mode; no option was chosen. "
+                     "Proceed with your best judgement and state your "
+                     "assumption.)")
+        return "\n".join(lines)
+    ctx.print_fn("")
+    ctx.print_fn(question)
+    for i, option in enumerate(cleaned, 1):
+        ctx.print_fn("  %d. %s" % (i, option))
+    ctx.print_fn("  Or type your own answer.")
+    while True:
+        try:
+            answer = str(ctx.input_fn(
+                "Choose 1-%d or type your answer: " % len(cleaned))).strip()
+        except EOFError:
+            lines.append("Answer: (none — input closed before the user "
+                         "answered; no option was chosen.)")
+            return "\n".join(lines)
+        if not answer:
+            ctx.print_fn("Please enter a number (1-%d) or type your "
+                         "answer." % len(cleaned))
+            continue
+        numeric = re.fullmatch(r"(\d+)[.)]?", answer)
+        if numeric:
+            choice = int(numeric.group(1))
+            if not 1 <= choice <= len(cleaned):
+                ctx.print_fn("Please choose a number between 1 and %d, "
+                             "or type your answer." % len(cleaned))
+                continue
+            lines.append("Answer: %s (option %d)"
+                         % (cleaned[choice - 1], choice))
+            return "\n".join(lines)
+        for i, option in enumerate(cleaned, 1):
+            if answer.casefold() == option.casefold():
+                lines.append("Answer: %s (option %d)" % (option, i))
+                return "\n".join(lines)
+        lines.append("Answer: %s (free text)" % answer)
+        return "\n".join(lines)
+
+
 def _run_child_agent(ctx, task, steps, index=None):
     """Run one sub-agent turn in a fresh context (own messages, todos and
     checkpoint stack; same project, same provider). Returns its final
@@ -2807,7 +2906,11 @@ def _run_child_agent(ctx, task, steps, index=None):
                     depth=ctx.depth + 1, provider=provider,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
-                    no_network=ctx.no_network)
+                    no_network=ctx.no_network,
+                    # Sub-agents never prompt the user directly (issue
+                    # #21): ask_user in a child — possibly one of several
+                    # running concurrently — reports no user available.
+                    interactive=False)
     # Issue #137: children inherit the parent's --system-prompt /
     # --append-system-prompt overrides. Without overrides the child keeps
     # the built-in prompt, so default behaviour is unchanged.
@@ -3289,6 +3392,7 @@ TOOL_FUNCS = {
     "site_info": tool_site_info,
     "site_check": tool_site_check,
     "todo_write": tool_todo_write,
+    "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
@@ -4313,21 +4417,90 @@ _DEBUG_FH = None
 _DEBUG_VERBOSE = False
 
 
-def _redact_secrets(text):
-    """Replace secret values in a log line with [redacted].
+# Known secret shapes (issue #89): provider / platform keys with
+# recognisable prefixes, JWTs, and private-key blocks. Each pattern
+# matches the secret VALUE only, so the surrounding label survives and
+# the removal stays visible as [redacted].
+_SECRET_VALUE_RES = [
+    re.compile(p) for p in (
+        r"sk-ant-[A-Za-z0-9_-]{10,}",      # Anthropic
+        r"sk-(?:proj-)?[A-Za-z0-9]{20,}",   # OpenAI-style (incl. sk-proj-...)
+        r"gh[pousr]_[A-Za-z0-9]{20,}",     # GitHub personal / OAuth / ...
+        r"github_pat_[A-Za-z0-9_]{20,}",   # GitHub fine-grained PAT
+        r"AKIA[0-9A-Z]{16}",               # AWS access key id
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",   # Slack
+        r"AIza[0-9A-Za-z_-]{35}",          # Google API key
+        r"hf_[A-Za-z0-9]{20,}",            # Hugging Face
+        r"npm_[A-Za-z0-9]{20,}",           # npm
+        r"pypi-[A-Za-z0-9_-]{10,}",        # PyPI
+        r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    )
+]
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL)
+# Secret assignments: key = "value" / "key": value / token=... -- the
+# value must look like an opaque token (no dots or parens, so
+# `password = os.environ.get(...)` code is left alone).
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)((?:api[_-]?key|apikey|secret|token|password|passwd|pwd|auth"
+    r"|access[_-]?key|client[_-]?secret)['\"]?\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9_\-/+]{8,})(?![A-Za-z0-9_\-/+().])")
+# Credentials embedded in a URL, and secrets in query strings.
+_URL_CRED_RE = re.compile(r"(?i)(https?://[^\s/@:]+:)([^\s/@]{1,})(@)")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|token|access_token|secret)=)[^&\s'\"]*")
 
-    Values of environment variables whose names look secret (KEY, TOKEN,
-    SECRET, PASSWORD) are replaced, as are Authorization header values and
-    Bearer tokens, so a debug log can be pasted into a bug report.
+
+def _redact_secrets(text, extra_values=None):
+    """Replace secret values in `text` with [redacted].
+
+    Covers, in order: explicitly supplied values (the configured
+    provider key -- which may come from a connector rather than the
+    environment, so it is passed in by callers that know it), values
+    of environment variables whose names look secret (KEY, TOKEN,
+    SECRET, PASSWORD), known key patterns, secret assignments,
+    credentials in URLs and query strings, and Authorization / Bearer
+    header values. The marker is visible, so the model knows content
+    was removed rather than absent. Non-strings pass through
+    unchanged; a debug log can be pasted into a bug report.
     """
+    if not isinstance(text, str):
+        return text
+    for value in extra_values or ():
+        if value and len(value) >= 8:
+            text = text.replace(value, "[redacted]")
     for name, value in os.environ.items():
         upper = name.upper()
         if value and len(value) >= 8 and any(
                 word in upper for word in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
             text = text.replace(value, "[redacted]")
+    text = _PRIVATE_KEY_RE.sub("[redacted]", text)
+    for pattern in _SECRET_VALUE_RES:
+        text = pattern.sub("[redacted]", text)
+    text = _SECRET_ASSIGN_RE.sub(r"\1[redacted]", text)
+    text = _URL_CRED_RE.sub(r"\1[redacted]\3", text)
+    text = _QUERY_SECRET_RE.sub(r"\1[redacted]", text)
     text = re.sub(r"(Authorization:\s*)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     text = re.sub(r"(Bearer\s+)\S+", r"\1[redacted]", text, flags=re.IGNORECASE)
     return text
+
+
+def _redact_value(value, extra_values=None):
+    """Deep-copy `value`, replacing secrets in every string with
+    [redacted] (issue #89).
+
+    Used for saved-session payloads: the transcript that lands on disk
+    carries no secret, while the caller's in-memory messages are
+    untouched.
+    """
+    if isinstance(value, str):
+        return _redact_secrets(value, extra_values)
+    if isinstance(value, dict):
+        return {k: _redact_value(v, extra_values) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v, extra_values) for v in value]
+    return value
 
 
 def set_debug_sink(path=None, verbose=False):
@@ -5016,9 +5189,75 @@ def _connector_key(credential_name):
         return None
 
 
+# Local-runtime presets (issue #32): one name selects the runtime's
+# default OpenAI-compatible base URL, a placeholder/default model and
+# the local quirks (no API key, smaller context budget, /models
+# discovery in the REPL). Explicit settings always win over a preset:
+# the per-preset base-URL env var beats OPENAI_BASE_URL, which beats
+# the preset default; an explicit model (--model / config / model env)
+# beats the preset's default model. LM Studio and llama.cpp serve
+# whatever model is loaded and accept the "local-model" placeholder;
+# vLLM serves models under their real names, so pass --model (bare
+# /model in the REPL lists what the server reports).
+LOCAL_CONTEXT_BUDGET = 24000
+LOCAL_PROVIDER_PRESETS = {
+    "ollama": {"base_url": "http://localhost:11434/v1",
+               "base_url_env": "OLLAMA_BASE_URL",
+               "default_model": "qwen2.5-coder"},
+    "lmstudio": {"base_url": "http://localhost:1234/v1",
+                 "base_url_env": "LMSTUDIO_BASE_URL",
+                 "default_model": "local-model"},
+    "llamacpp": {"base_url": "http://localhost:8080/v1",
+                 "base_url_env": "LLAMACPP_BASE_URL",
+                 "default_model": "local-model"},
+    "vllm": {"base_url": "http://localhost:8000/v1",
+             "base_url_env": "VLLM_BASE_URL",
+             "default_model": "local-model"},
+}
+
+
+def _parse_model_list(data):
+    """Model ids from an OpenAI-compatible GET /models payload.
+
+    Tolerates the usual {"data": [{"id": ...}, ...]} shape plus
+    bare-string entries; anything unusable is skipped, duplicates
+    collapse, and server order is preserved.
+    """
+    entries = data.get("data") if isinstance(data, dict) else None
+    models = []
+    for entry in entries or []:
+        model_id = entry.get("id") if isinstance(entry, dict) else entry
+        if isinstance(model_id, str) and model_id.strip() \
+                and model_id not in models:
+            models.append(model_id)
+    return models
+
+
+def list_local_models(base_url, api_key=None, timeout=2.0):
+    """Discover models from a local runtime: GET {base_url}/models.
+
+    Returns (models, error): on success a list of model ids and None;
+    on any failure (server down, HTTP error, non-JSON reply) an empty
+    list and a one-line error string. Never raises — discovery is a
+    convenience for /model, not a reason to crash the session.
+    """
+    url = (base_url or "").rstrip("/") + "/models"
+    headers = {"User-Agent": _PROVIDER_UA}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    try:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return [], "could not list models from %s: %s" % (url, e)
+    return _parse_model_list(data), None
+
+
 def make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
-                     or os.environ.get("LOOPHALT_AGENT_PROVIDER") or "").lower()
+                     or os.environ.get("LOOPHALT_AGENT_PROVIDER")
+                     or "").strip().lower()
     if not provider_name:
         if os.environ.get("ANTHROPIC_API_KEY"):
             provider_name = "anthropic"
@@ -5098,16 +5337,29 @@ def make_provider(provider_name=None, model=None):
                               "https://api.mistral.ai/v1")
         prov.name = "mistral"
         return prov
-    if provider_name == "ollama":
-        # Local open-weight model via Ollama — no API key exists or is needed.
-        prov = OpenAIProvider("ollama", model or _model_env() or "qwen2.5-coder",
-                              os.environ.get("OLLAMA_BASE_URL") or "http://localhost:11434/v1")
-        prov.context_budget = OLLAMA_CONTEXT_BUDGET
+    if provider_name in LOCAL_PROVIDER_PRESETS:
+        # Local runtime preset — no API key exists or is needed, so a
+        # dummy key (the preset name) fills the Authorization header
+        # the OpenAI-compatible servers expect to see.
+        preset = LOCAL_PROVIDER_PRESETS[provider_name]
+        base_url = (os.environ.get(preset["base_url_env"])
+                    or os.environ.get("OPENAI_BASE_URL")
+                    or preset["base_url"])
+        prov = OpenAIProvider(provider_name,
+                              model or _model_env() or preset["default_model"],
+                              base_url)
+        prov.name = provider_name
+        prov.context_budget = LOCAL_CONTEXT_BUDGET
         return prov
+    if provider_name:
+        raise ToolError(
+            "unknown provider %r — choose one of: %s"
+            % (provider_name, ", ".join(sorted(CONFIG_PROVIDERS))))
     raise ToolError(
         "no provider available — set ANTHROPIC_API_KEY or OPENAI_API_KEY "
         "(+ OPENAI_BASE_URL for an OpenAI-compatible endpoint), "
-        "or use --provider ollama for a local model with no key")
+        "or use --provider ollama (or lmstudio, llamacpp, vllm) "
+        "for a local model with no key")
 
 
 # --------------------------------------------------------------------------
@@ -5143,8 +5395,9 @@ def _estimate_tokens(messages):
 
 
 DEFAULT_CONTEXT_BUDGET = 150000
-# qwen2.5-coder has a 32k window; leave headroom for the model's reply.
-OLLAMA_CONTEXT_BUDGET = 24000
+# Local models (e.g. qwen2.5-coder's 32k window) get a smaller budget;
+# leave headroom for the model's reply. NEXVORA_CONTEXT_BUDGET raises it.
+OLLAMA_CONTEXT_BUDGET = LOCAL_CONTEXT_BUDGET
 
 
 def _context_budget(provider=None):
@@ -5318,7 +5571,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     snapshot = getattr(ctx, "snapshot_conversation", None)
     if snapshot is not None:
         snapshot(messages, user_text)
-    messages.append({"role": "user", "content": user_text})
+    # Issue #89: the model never sees a secret from the prompt or a
+    # tool result -- the configured provider key included, even when it
+    # came from a connector rather than the environment.
+    _provider_key = getattr(provider, "api_key", None)
+    messages.append({"role": "user",
+                     "content": _redact_secrets(user_text, [_provider_key])})
     final_text = ""
     usage_in = usage_out = 0
     budget = _context_budget(provider)
@@ -5392,11 +5650,13 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 # Unparseable call: not a tool execution error. Do not run
                 # it; tell the model exactly what was wrong and requery.
                 malformed.append(tc)
-                result = _malformed_call_message(tc)
+                result = _redact_secrets(
+                    _malformed_call_message(tc), [_provider_key])
                 debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
             else:
                 ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
                 result = run_tool(ctx, tc["name"], tc["args"])
+                result = _redact_secrets(result, [_provider_key])
                 result = _bound_tool_output(ctx, tc["name"], result)
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "name": tc["name"], "content": result})
@@ -5608,7 +5868,10 @@ def save_session(name, messages, root=None, checkpoints=None,
     # export can show them in its header. Sessions saved before this
     # have no such keys; the exporter reports them as not recorded
     # rather than inventing values.
-    payload = {"version": VERSION, "messages": messages,
+    # Issue #89: the saved transcript carries no secret. Tool
+    # results are already redacted on entry; this pass catches anything
+    # else (a pasted key, an assistant echo) before it lands on disk.
+    payload = {"version": VERSION, "messages": _redact_value(messages),
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
                "provider": provider or None,
@@ -5616,7 +5879,7 @@ def save_session(name, messages, root=None, checkpoints=None,
                "usage": ({"input": int(usage.get("input") or 0),
                           "output": int(usage.get("output") or 0)}
                          if isinstance(usage, dict) else None),
-               "checkpoints": copy.deepcopy(checkpoints or []),
+               "checkpoints": _redact_value(checkpoints or []),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints)}
     path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
@@ -5782,6 +6045,153 @@ def export_session(name, output=None):
         print("Exported to %s" % output)
     else:
         sys.stdout.write(text)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Full-text search over saved sessions (issue #54)
+# --------------------------------------------------------------------------
+
+SEARCH_SNIPPET_CONTEXT = 60
+SEARCH_DEFAULT_LIMIT = 20
+SEARCH_SNIPPETS_PER_SESSION = 3
+
+
+def _message_text(message):
+    """Plain text of one saved message (str content, or text blocks)."""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                for key in ("text", "content"):
+                    if isinstance(block.get(key), str):
+                        parts.append(block[key])
+                        break
+        return "\n".join(parts)
+    return ""
+
+
+def _search_snippet(text, term):
+    """One-line context snippet around the first hit of `term`.
+
+    Whitespace is collapsed and the text passes through _export_text
+    (untrusted markers stripped, secrets redacted) before slicing, so
+    a secret next to — or equal to — the match never reaches the
+    terminal. Ellipses mark where context was cut.
+    """
+    collapsed = " ".join(_export_text(text).split())
+    lowered = collapsed.lower()
+    idx = lowered.find(term)
+    if idx < 0:
+        # The match itself was redacted; centre on the marker instead.
+        idx = lowered.find("[redacted]")
+        term = "[redacted]" if idx >= 0 else ""
+    if idx < 0:
+        return collapsed[:2 * SEARCH_SNIPPET_CONTEXT]
+    start = max(0, idx - SEARCH_SNIPPET_CONTEXT)
+    end = min(len(collapsed), idx + len(term) + SEARCH_SNIPPET_CONTEXT)
+    snippet = collapsed[start:end]
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(collapsed):
+        snippet += "…"
+    return snippet
+
+
+def search_sessions(query, limit=SEARCH_DEFAULT_LIMIT,
+                    snippets_per_session=SEARCH_SNIPPETS_PER_SESSION):
+    """Search message text across saved sessions (issue #54).
+
+    Local-only streaming scan, newest session first, stopping as soon
+    as `limit` matching sessions are collected, so hundreds of saved
+    sessions stay fast. Matching is case-insensitive; a multi-word
+    query is an AND — every term must appear somewhere in the
+    session's messages (not necessarily in one message). Corrupt or
+    non-session files are skipped. Returns a list of
+    {"name", "saved_at", "snippets": [{"role", "snippet"}, ...]} with
+    at most `snippets_per_session` snippets per session.
+    """
+    terms = list(dict.fromkeys(
+        term.lower() for term in (query or "").split()))
+    if not terms or limit <= 0 or snippets_per_session <= 0:
+        return []
+    paths = []
+    for path in _session_dir().glob("*.json"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0
+        paths.append((mtime, path))
+    paths.sort(key=lambda item: item[0], reverse=True)
+    results = []
+    for _mtime, path in paths:
+        if len(results) >= limit:
+            break
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            continue
+        found = set()
+        snippets = []
+        for message in messages:
+            text = _message_text(message)
+            if not text:
+                continue
+            lowered = text.lower()
+            matched = [term for term in terms if term in lowered]
+            if not matched:
+                continue
+            found.update(matched)
+            if len(snippets) < snippets_per_session:
+                # Centre the snippet on the earliest hit in the text.
+                term = min(matched, key=lowered.find)
+                snippets.append({
+                    "role": message.get("role") or "message",
+                    "snippet": _search_snippet(text, term)})
+            if len(found) == len(terms) and \
+                    len(snippets) >= snippets_per_session:
+                break
+        if len(found) == len(terms):
+            results.append({"name": path.stem,
+                            "saved_at": data.get("saved_at"),
+                            "snippets": snippets})
+    return results
+
+
+def run_session_search(query, limit=SEARCH_DEFAULT_LIMIT):
+    """`nexvora sessions search <query>` / REPL `/sessions search`.
+
+    Prints matching session names with context snippets and the
+    /resume (or --resume) command that reopens each one. Returns 0
+    whether or not anything matched; an empty query is a usage error
+    handled by the caller.
+    """
+    results = search_sessions(query, limit=limit)
+    if not results:
+        print("No saved sessions match %r." % query)
+        return 0
+    print("%d session(s) matching %r:" % (len(results), query))
+    for result in results:
+        header = "- %s" % result["name"]
+        if result.get("saved_at"):
+            header += " (%s)" % result["saved_at"]
+        print(header)
+        for hit in result["snippets"]:
+            print("    [%s] %s" % (hit["role"], hit["snippet"]))
+        print("    resume: /resume %s  (or: nexvora --resume %s)"
+              % (result["name"], result["name"]))
     return 0
 
 
@@ -6170,8 +6580,8 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
-                    "ollama", "gemini", "moonshot", "groq", "openrouter",
-                    "mistral"}
+                    "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
+                    "moonshot", "groq", "openrouter", "mistral"}
 
 
 def _config_value_summary(value):
@@ -6354,7 +6764,8 @@ REPL_COMMANDS = [
     ("/help", "list all REPL commands with one-line descriptions"),
     ("/doctor", "show provider, model and setup diagnostics"),
     ("/clear", "forget the conversation (memory file and skills re-applied)"),
-    ("/model [name]", "show the current model, or switch to a named model"),
+    ("/model [name]", "show the current model (local presets also list "
+                      "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -6364,13 +6775,14 @@ REPL_COMMANDS = [
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
+    ("/sessions search <query>", "search saved sessions by message text"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
 # API-key environment variables per provider, for /doctor. Mirrors
 # make_provider: keep the two in sync when a provider is added (a
-# selftest checks every CONFIG_PROVIDERS entry is covered). Ollama is
-# local and needs no key, hence the empty tuple.
+# selftest checks every CONFIG_PROVIDERS entry is covered). The local
+# presets need no key, hence the empty tuples.
 PROVIDER_KEY_ENVS = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
@@ -6382,6 +6794,9 @@ PROVIDER_KEY_ENVS = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
     "ollama": (),
+    "lmstudio": (),
+    "llamacpp": (),
+    "vllm": (),
 }
 
 
@@ -6578,6 +6993,27 @@ def handle_repl_command(line, session):
         if not name:
             print("Provider %s, model %s"
                   % (session.provider.name, session.provider.model))
+            if session.provider.name in LOCAL_PROVIDER_PRESETS:
+                # Local presets support discovery: list what the
+                # runtime actually serves so /model <name> choices
+                # come from the server, not from memory. A down
+                # server prints one line and changes nothing.
+                models, error = list_local_models(
+                    getattr(session.provider, "base_url", ""),
+                    getattr(session.provider, "api_key", None))
+                if models:
+                    print("Available models on %s (switch with "
+                          "/model <name>):" % session.provider.name)
+                    for model_id in models:
+                        marker = (" (current)"
+                                  if model_id == session.provider.model
+                                  else "")
+                        print("  %s%s" % (model_id, marker))
+                elif error:
+                    print(error)
+                else:
+                    print("No models reported by %s — is a model loaded?"
+                          % session.provider.name)
         else:
             session.provider.model = name
             print("Model switched to %s (provider %s) for the rest of "
@@ -6617,6 +7053,15 @@ def handle_repl_command(line, session):
         out_path.write_text(render_session_markdown(data, name=name),
                             encoding="utf-8")
         print("Exported to %s" % out_path)
+        return True
+    if line == "/sessions" or line.startswith("/sessions "):
+        rest = line[len("/sessions"):].strip()
+        if rest == "search" or rest.startswith("search "):
+            query = rest[len("search"):].strip()
+            if query:
+                run_session_search(query)
+                return True
+        print("Usage: /sessions search <query>")
         return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."
@@ -6717,29 +7162,57 @@ def validate_config(root):
     return 0
 
 
-def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args[:2] == ["sessions", "export"]:
-        export_ap = argparse.ArgumentParser(
-            prog="nexvora sessions export",
-            description="Render a saved session as a Markdown transcript "
-                        "(secrets redacted, long tool output truncated).")
-        export_ap.add_argument("name", nargs="?", default="last",
-                               help="saved session name (default: last)")
-        export_ap.add_argument("--output", default=None, metavar="PATH",
-                               help="write the transcript to PATH "
-                                    "instead of stdout")
-        export_ns = export_ap.parse_args(args[2:])
-        return export_session(export_ns.name, export_ns.output)
-    if args[:2] == ["config", "validate"]:
-        validate_ap = argparse.ArgumentParser(
-            prog="nexvora config validate",
-            description="Validate .nexvora.json without starting a session.")
-        validate_ap.add_argument("--cwd", default=".",
-                                 help="project root (default: current directory)")
-        validate_ns = validate_ap.parse_args(args[2:])
-        return validate_config(validate_ns.cwd)
+def _build_export_parser():
+    export_ap = argparse.ArgumentParser(
+        prog="nexvora sessions export",
+        description="Render a saved session as a Markdown transcript "
+                    "(secrets redacted, long tool output truncated).")
+    export_ap.add_argument("name", nargs="?", default="last",
+                           help="saved session name (default: last)")
+    export_ap.add_argument("--output", default=None, metavar="PATH",
+                           help="write the transcript to PATH "
+                                "instead of stdout")
+    return export_ap
 
+
+def _build_search_parser():
+    search_ap = argparse.ArgumentParser(
+        prog="nexvora sessions search",
+        description="Search message text across saved sessions "
+                    "(case-insensitive; every query word must "
+                    "appear in a session). Prints matching session "
+                    "names with context snippets and the --resume "
+                    "command that reopens each one.")
+    search_ap.add_argument("query", nargs="+",
+                           help="words to search for")
+    search_ap.add_argument("--limit", type=int,
+                           default=SEARCH_DEFAULT_LIMIT,
+                           metavar="N",
+                           help="maximum sessions to return "
+                                "(default: %d)"
+                                % SEARCH_DEFAULT_LIMIT)
+    return search_ap
+
+
+def _build_validate_parser():
+    validate_ap = argparse.ArgumentParser(
+        prog="nexvora config validate",
+        description="Validate .nexvora.json without starting a session.")
+    validate_ap.add_argument("--cwd", default=".",
+                             help="project root (default: current directory)")
+    return validate_ap
+
+
+def _build_completions_parser():
+    completions_ap = argparse.ArgumentParser(
+        prog="nexvora completions",
+        description="Print an installable shell completion script.")
+    completions_ap.add_argument("shell", choices=("bash", "zsh"),
+                                help="shell to generate completions for")
+    return completions_ap
+
+
+def _build_main_parser():
     ap = argparse.ArgumentParser(
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.",
@@ -6796,6 +7269,223 @@ def main(argv=None):
     ap.add_argument("--verbose", action="store_true",
                     help="write debug events to stderr (see --debug-file)")
     ap.add_argument("--version", action="version", version="nexvora %s" % VERSION)
+    return ap
+
+
+# Shell completions (issue #45). The generated scripts complete
+# subcommands, flags, provider names and saved session names (read from
+# ~/.nexvora/sessions at completion time, not baked in). They complete
+# both `hukix` and `nexvora`, the two names this tool is invoked by.
+# The flag lists are derived from the live parsers, so a flag added in
+# code shows up in the scripts without a second edit.
+_COMPLETION_SHELLS = ("bash", "zsh")
+_PATH_FLAGS = ("--cwd", "--output", "--scanner", "--debug-file",
+               "--system-prompt-file", "--append-system-prompt-file")
+
+
+def _completion_flags(parser):
+    """Sorted --flags of a parser (one entry per option string)."""
+    flags = set()
+    for action in parser._actions:
+        flags.update(action.option_strings)
+    return sorted(flags)
+
+
+def _bash_completions_script():
+    flags = " ".join(_completion_flags(_build_main_parser()))
+    export_flags = " ".join(_completion_flags(_build_export_parser()))
+    validate_flags = " ".join(_completion_flags(_build_validate_parser()))
+    providers = " ".join(sorted(CONFIG_PROVIDERS))
+    path_flags = " || ".join('"$prev" == "%s"' % f for f in _PATH_FLAGS)
+    return """# bash completion for nexvora / hukix.
+# Generated by `nexvora completions bash` (issue #45).
+# Install: eval "$(nexvora completions bash)"
+#   or save to a file and source it from ~/.bashrc.
+_nexvora_session_names() {
+    if [[ -d "$HOME/.nexvora/sessions" ]]; then
+        ls "$HOME/.nexvora/sessions" 2>/dev/null | sed 's/\\.json$//'
+    fi
+}
+
+_nexvora_complete() {
+    local cur prev
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ "$prev" == "--provider" ]]; then
+        COMPREPLY=( $(compgen -W "%(providers)s" -- "$cur") )
+        return 0
+    fi
+    if [[ "$prev" == "--resume" ]]; then
+        COMPREPLY=( $(compgen -W "$(_nexvora_session_names)" -- "$cur") )
+        return 0
+    fi
+    if [[ %(path_flags)s ]]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+        return 0
+    fi
+    if [[ "$cur" == --* ]]; then
+        case "${COMP_WORDS[1]}" in
+            sessions)
+                COMPREPLY=( $(compgen -W "%(export_flags)s" -- "$cur") )
+                ;;
+            config)
+                COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
+                ;;
+            *)
+                COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
+                ;;
+        esac
+        return 0
+    fi
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "completions config sessions" -- "$cur") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        sessions)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "export" -- "$cur") )
+            elif [[ "${COMP_WORDS[2]}" == "export" && $COMP_CWORD -eq 3 ]]; then
+                COMPREPLY=( $(compgen -W "$(_nexvora_session_names)" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "%(export_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
+        config)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "validate" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
+        completions)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") )
+            fi
+            return 0
+            ;;
+    esac
+    COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
+    return 0
+}
+complete -F _nexvora_complete hukix nexvora
+""" % {"providers": providers, "path_flags": path_flags,
+       "export_flags": export_flags, "validate_flags": validate_flags,
+       "flags": flags}
+
+
+def _zsh_completions_script():
+    providers = " ".join(sorted(CONFIG_PROVIDERS))
+    specs = []
+    for action in _build_main_parser()._actions:
+        for opt in action.option_strings:
+            if action.nargs == 0:
+                specs.append("'%s'" % opt)
+            elif opt == "--provider":
+                specs.append("'%s:provider:(%s)'" % (opt, providers))
+            elif opt == "--resume":
+                specs.append("'%s:session:_nexvora_sessions'" % opt)
+            elif opt in _PATH_FLAGS:
+                specs.append("'%s:path:_files'" % opt)
+            else:
+                specs.append("'%s:value:'" % opt)
+    main_args = " \\\n        ".join(specs)
+    return """#compdef hukix nexvora
+# zsh completion for nexvora / hukix.
+# Generated by `nexvora completions zsh` (issue #45).
+# Install: save as _nexvora in a directory on $fpath, then run compinit;
+#   or eval "$(nexvora completions zsh)" in ~/.zshrc (after compinit).
+_nexvora_sessions() {
+    local -a names
+    names=(${HOME}/.nexvora/sessions/*.json(N:t:r))
+    _describe -t sessions 'saved session' names
+}
+
+_nexvora() {
+    if (( CURRENT == 2 )); then
+        _describe -t subcommands 'nexvora subcommand' \\
+            'sessions:saved session commands' \\
+            'config:configuration commands' \\
+            'completions:print shell completion scripts'
+        return
+    fi
+    case "$words[2]" in
+        sessions)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'sessions subcommand' \\
+                    'export:render a saved session as Markdown'
+                return
+            fi
+            _arguments \\
+                '--output[write the transcript to PATH]:path:_files' \\
+                '--help[show help]' \\
+                '1:session name:_nexvora_sessions'
+            return
+            ;;
+        config)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'config subcommand' \\
+                    'validate:validate .nexvora.json'
+                return
+            fi
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]'
+            return
+            ;;
+        completions)
+            if (( CURRENT == 3 )); then
+                _describe -t shells 'shell' \\
+                    'bash:bash completion script' \\
+                    'zsh:zsh completion script'
+                return
+            fi
+            return
+            ;;
+    esac
+    _arguments \\
+        %(main_args)s
+}
+compdef _nexvora hukix nexvora
+""" % {"main_args": main_args}
+
+
+def print_completions(shell):
+    """Print the completion script for bash or zsh (issue #45)."""
+    if shell == "bash":
+        print(_bash_completions_script())
+    elif shell == "zsh":
+        print(_zsh_completions_script())
+    else:
+        print("error: unknown shell %r (expected bash or zsh)" % shell,
+              file=sys.stderr)
+        return 2
+    return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:2] == ["sessions", "export"]:
+        export_ns = _build_export_parser().parse_args(args[2:])
+        return export_session(export_ns.name, export_ns.output)
+    if args[:2] == ["sessions", "search"]:
+        search_ap = _build_search_parser()
+        search_ns = search_ap.parse_args(args[2:])
+        if search_ns.limit < 1:
+            search_ap.error("--limit must be at least 1")
+        return run_session_search(" ".join(search_ns.query),
+                                  limit=search_ns.limit)
+    if args[:2] == ["config", "validate"]:
+        validate_ns = _build_validate_parser().parse_args(args[2:])
+        return validate_config(validate_ns.cwd)
+    if args[:1] == ["completions"]:
+        completions_ns = _build_completions_parser().parse_args(args[1:])
+        return print_completions(completions_ns.shell)
+
+    ap = _build_main_parser()
     ns = ap.parse_args(args)
     set_debug_sink(ns.debug_file, ns.verbose)
     json_mode = bool(ns.json)
@@ -6844,7 +7534,15 @@ def main(argv=None):
                   shell_env_allowlist=list(
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
-                  no_network=bool(ns.no_network or cfg.get("no_network")))
+                  no_network=bool(ns.no_network or cfg.get("no_network")),
+                  # ask_user (issue #21) may prompt only in the REPL:
+                  # a one-shot prompt, --review, --automate,
+                  # --run-automations and --rewind are headless, so
+                  # they get the no-user-available fallback.
+                  interactive=(not ns.prompt and ns.review is None
+                               and ns.automate is None
+                               and not ns.run_automations
+                               and ns.rewind is None))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)

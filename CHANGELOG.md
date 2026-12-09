@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.nexvora/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.
+
 - Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).
 
 - `grep` rejects nested-quantifier patterns that hang the search (fixes #169). A hand-rolled scanner catches a quantifier applied to a group that itself contains a quantifier and fails fast with a clear message, while exact-count quantifiers like `(a{2})+` and everyday patterns pass through. 2 new selftests (281 total).

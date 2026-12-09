@@ -6184,5 +6184,80 @@ class TestAskUser(unittest.TestCase):
             self.assertEqual(seen[0].interactive, expected, argv)
 
 
+
+class TestAutoMemory(unittest.TestCase):
+    """Auto-memory (issue #50): remember, recall, /memory, deletion."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_save_then_recall_in_new_session(self):
+        result = la.tool_remember(
+            self.ctx, "tests need the FOO env var set")
+        self.assertIn("remembered", result)
+        store = self.root / ".nexvora" / "memory.md"
+        text = store.read_text(encoding="utf-8")
+        self.assertIn("- tests need the FOO env var set "
+                      "(source: session last, ", text)
+        # A fresh context (new session) loads the fact into context.
+        name, mem_text = la.load_memory(self.root)
+        self.assertIn(".nexvora/memory.md", name)
+        self.assertIn("tests need the FOO env var set", mem_text)
+        system = la.build_system_prompt(la.Context(self.root))
+        self.assertIn("tests need the FOO env var set", system)
+
+    def test_memory_command_lists_facts_and_origin(self):
+        la.tool_remember(self.ctx, "deploys go through script Y",
+                         source="session deploy-fix")
+        printed = []
+        session = la.ReplSession(None, self.ctx, [], "", {}, 40)
+        with patch("builtins.print", printed.append):
+            self.assertTrue(la.handle_repl_command("/memory", session))
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("deploys go through script Y", out)
+        self.assertIn("session deploy-fix", out)
+
+    def test_user_deletion_stops_recall(self):
+        la.tool_remember(self.ctx, "the staging DB is reset nightly")
+        store = self.root / ".nexvora" / "memory.md"
+        kept = [ln for ln in store.read_text(encoding="utf-8").splitlines()
+                if "staging DB" not in ln]
+        store.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        _name, mem_text = la.load_memory(self.root)
+        self.assertNotIn("staging DB", mem_text)
+
+    def test_secrets_are_refused_not_stored(self):
+        for fact in ("the API key is sk-ant-abcdefghijklmnopqrst",
+                     "password is hunter2hunter2",
+                     "token=abcdefgh12345678 for deploys"):
+            with self.assertRaises(la.ToolError, msg=fact):
+                la.tool_remember(self.ctx, fact)
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        self.assertFalse((self.root / ".nexvora" / "memory.md").exists())
+
+    def test_duplicate_and_validation(self):
+        la.tool_remember(self.ctx, "builds run through make release")
+        again = la.tool_remember(self.ctx, "Builds run through make release")
+        self.assertIn("already remembered", again)
+        self.assertEqual(len(la.load_auto_memory(self.root)), 1)
+        with self.assertRaises(la.ToolError):
+            la.tool_remember(self.ctx, "   ")
+        with self.assertRaises(la.ToolError):
+            la.tool_remember(self.ctx, "x" * 501)
+
+    def test_remember_is_a_write_tool(self):
+        self.assertIn("remember", la.WRITE_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "remember", {"fact": "a fact"})
+        self.assertIn("plan mode", result)
+        self.assertEqual(la.load_auto_memory(self.root), [])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

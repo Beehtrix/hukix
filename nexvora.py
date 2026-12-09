@@ -264,6 +264,21 @@ TOOL_SPECS = [
         "required": ["src", "dst"],
     },
     {
+        "name": "remember",
+        "description": ("Save one distilled project fact to the auto-memory store "
+                        "(.nexvora/memory.md, plain Markdown the user can read, edit "
+                        "or delete) so later sessions load it into context. Use it "
+                        "for durable project knowledge ('tests need env var X', "
+                        "'deploys go through script Y'), one fact per call. Never "
+                        "save secrets: facts that look like credentials are refused. "
+                        "/memory lists stored facts and their origin."),
+        "properties": {
+            "fact": {"type": "string", "description": "One distilled fact, in plain words"},
+            "source": {"type": "string", "description": "Where the fact came from (default: the current session)"},
+        },
+        "required": ["fact"],
+    },
+    {
         "name": "list_files",
         "description": ("List the files in a project directory (recursive, skipping .git, node_modules, "
                         "__pycache__ and other noise). Respects .gitignore by default. "
@@ -751,6 +766,9 @@ class Context:
         self.conversation_checkpoints = []
         self._conversation_checkpoint_seq = 0
         self.todos = []
+        # Name of the session this context belongs to, when known;
+        # recorded as the origin of auto-memory facts (issue #50).
+        self.session_name = None
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
         # --system-prompt / --append-system-prompt overrides (None = default);
@@ -1393,6 +1411,138 @@ def tool_move_file(ctx, src, dst):
     ctx.forget_read(src_p)
     ctx.forget_read(dst_p)
     return "moved %s to %s (undo moves it back)" % (src, dst)
+
+
+# --------------------------------------------------------------------------
+# Auto-memory (issue #50): distilled facts the agent writes back
+#
+# Memory files (NEXVORA.md etc.) are read-only input; nothing the agent
+# learns in a session survived into the next one. The remember tool
+# appends one fact per line to .nexvora/memory.md in the project root:
+#
+#   - tests need the FOO env var (source: session last, 2026-12-09)
+#
+# load_memory_files loads that file last (after the hierarchical memory
+# files), so a later session starts with the facts in context. The
+# store is plain Markdown: the user can read it, edit a fact, or delete
+# a line, and the next session simply recalls what remains. /memory
+# lists the facts with their origin. Secrets are never stored: a
+# denylist plus the secret redactor (#89) run on save, and a fact that
+# either flags is refused outright rather than stored mangled.
+# --------------------------------------------------------------------------
+
+AUTO_MEMORY_REL = Path(".nexvora") / "memory.md"
+AUTO_MEMORY_MAX_FACTS = 200
+AUTO_MEMORY_MAX_FACT_CHARS = 500
+_AUTO_MEMORY_LINE_RE = re.compile(
+    r"^-\s+(.+?)\s+\(source:\s*(.+?),\s*(\d{4}-\d{2}-\d{2})\)\s*$")
+# Denylist: a credential named with its value ("password is ...",
+# "api_key: ..."), on top of the redactor's known secret shapes.
+_AUTO_MEMORY_DENY_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
+    r"|client[_-]?secret|private[_-]?key)\b\s*(is|:|=)\s*\S+")
+
+
+def _auto_memory_file(root):
+    return Path(root) / AUTO_MEMORY_REL
+
+
+def parse_auto_memory(text):
+    """Facts from auto-memory Markdown: [{fact, source, date}, ...].
+
+    Lines the remember tool wrote carry their origin; a plain bullet
+    the user added by hand still counts as a fact, with no origin.
+    Headings, comments and prose are ignored, so editing the file by
+    hand never breaks recall.
+    """
+    facts = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _AUTO_MEMORY_LINE_RE.match(line)
+        if match:
+            facts.append({"fact": match.group(1).strip(),
+                          "source": match.group(2).strip(),
+                          "date": match.group(3)})
+        elif line.startswith("- ") and line[2:].strip():
+            facts.append({"fact": line[2:].strip(),
+                          "source": "", "date": ""})
+    return facts
+
+
+def load_auto_memory(root):
+    """Stored auto-memory facts for a project ([] when there are none)."""
+    try:
+        text = _auto_memory_file(root).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_auto_memory(text)
+
+
+def format_auto_memory(root):
+    """The /memory listing: every stored fact and where it came from."""
+    facts = load_auto_memory(root)
+    if not facts:
+        return ("No auto-memory facts yet (%s). The agent saves one with "
+                "the remember tool." % AUTO_MEMORY_REL)
+    lines = ["Auto-memory (%s) — edit or delete lines there to change "
+             "what is recalled:" % AUTO_MEMORY_REL]
+    for entry in facts:
+        origin = ", ".join(part for part in
+                           (entry["source"], entry["date"]) if part)
+        lines.append("- %s%s" % (entry["fact"],
+                                 " (source: %s)" % origin if origin else ""))
+    return "\n".join(lines)
+
+
+def tool_remember(ctx, fact, source=None):
+    """Save one distilled fact to .nexvora/memory.md (issue #50)."""
+    if not isinstance(fact, str) or not fact.strip():
+        raise ToolError("remember needs a non-empty fact")
+    fact = " ".join(fact.split())
+    if len(fact) > AUTO_MEMORY_MAX_FACT_CHARS:
+        raise ToolError("fact is too long (%d chars; at most %d) — "
+                        "distil it to one line"
+                        % (len(fact), AUTO_MEMORY_MAX_FACT_CHARS))
+    # Never store secrets: the denylist catches "password is ..." and
+    # the redactor (#89) catches known key shapes, assignments, URL
+    # credentials and secret-looking environment values. A flagged fact
+    # is refused, not stored with the secret blanked out.
+    if _AUTO_MEMORY_DENY_RE.search(fact) or _redact_secrets(fact) != fact:
+        raise ToolError("refusing to remember that: it looks like it "
+                        "contains a secret, and secrets are never stored "
+                        "in auto-memory")
+    origin = " ".join(str(source or "").split()) or (
+        "session %s" % ctx.session_name if getattr(ctx, "session_name", None)
+        else "current session")
+    if _redact_secrets(origin) != origin:
+        origin = "current session"
+    path = _auto_memory_file(ctx.root)
+    existing = load_auto_memory(ctx.root)
+    for entry in existing:
+        if entry["fact"].lower() == fact.lower():
+            return "already remembered: %s" % fact
+    if len(existing) >= AUTO_MEMORY_MAX_FACTS:
+        raise ToolError("auto-memory is full (%d facts in %s) — delete "
+                        "stale lines there first"
+                        % (len(existing), AUTO_MEMORY_REL))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Auto-memory\n\n"
+                "<!-- Facts the agent distilled from earlier sessions. "
+                "Edit or delete any line; the next session recalls what "
+                "remains. -->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    text += "- %s (source: %s, %s)\n" % (
+        fact, origin, datetime.now().strftime("%Y-%m-%d"))
+    ctx.checkpoint(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text)
+    return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
@@ -3381,6 +3531,7 @@ TOOL_FUNCS = {
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
+    "remember": tool_remember,
     "list_files": tool_list_files,
     "grep": tool_grep,
     "run_shell": tool_run_shell,
@@ -3404,7 +3555,8 @@ TOOL_FUNCS = {
     "remove_automation": tool_remove_automation,
 }
 
-WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "run_shell",
+WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
+               "run_shell",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation"}
 
@@ -5750,6 +5902,9 @@ def load_memory_files(root):
         # as ../AGENTS.md and the project file as NEXVORA.md.
         label = os.path.relpath(candidate, root_path)
         _add(candidate, label)
+    # Auto-memory (issue #50) loads last: facts distilled from earlier
+    # sessions, after the user-authored memory files they supplement.
+    _add(_auto_memory_file(root_path), ".nexvora/memory.md")
     if found:
         debug_log("memory", "loaded: " + ", ".join(
             label for label, _ in found))
@@ -6597,6 +6752,7 @@ REPL_COMMANDS = [
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context into a short summary"),
     ("/skills", "list project skills"),
+    ("/memory", "list auto-memory facts and their origin"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
@@ -6755,6 +6911,9 @@ def handle_repl_command(line, session):
                                     or "(no description)"))
         else:
             print("No project skills (.nexvora/skills/) in this project.")
+        return True
+    if line == "/memory":
+        print(format_auto_memory(ctx.root))
         return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode
@@ -7395,6 +7554,7 @@ def main(argv=None):
 
     commands = load_commands(ctx.root)
     ctx.skills = load_skills(ctx.root)
+    ctx.session_name = ns.resume or "last"
     mem_name, _mem_text = load_memory(ctx.root)
     system = build_system_prompt(ctx)
     _debug_system_prompt(system)

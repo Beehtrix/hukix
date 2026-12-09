@@ -3355,6 +3355,45 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(ran, [])
         self.assertEqual(provider.calls, 0)
 
+    def test_run_history_records_success_and_failure(self):
+        self._create()
+        now = datetime(2026, 12, 4, 12, 0)
+        provider = ScriptedProvider([{
+            "text": "Report ready.",
+            "tool_calls": [],
+            "usage": {"input": 12, "output": 4},
+        }])
+        la.run_due_automations(provider, self.ctx, now=now)
+        with patch.object(provider, "chat", side_effect=la.ToolError("provider offline")):
+            la.run_due_automations(provider, self.ctx, now=now + timedelta(minutes=15))
+
+        success, failure = self._spec("pr-watch")["history"]
+        self.assertEqual(success["name"], "pr-watch")
+        self.assertEqual(success["status"], "ok")
+        self.assertEqual(success["stop_reason"], "completed")
+        self.assertEqual(success["steps"], 1)
+        self.assertEqual(success["usage"], {"input": 12, "output": 4})
+        self.assertEqual(success["summary"], "Report ready.")
+        self.assertLessEqual(success["started_at"], success["finished_at"])
+        self.assertEqual(failure["status"], "error")
+        self.assertEqual(failure["stop_reason"], "error")
+        self.assertIn("outcome: error", la.run_tool(self.ctx, "list_automations", {}))
+        history = la.run_tool(self.ctx, "list_automations", {"history_for": "pr-watch"})
+        self.assertIn("Report ready.", history)
+        self.assertIn("[error]", history)
+
+    def test_run_history_keeps_only_the_latest_entries(self):
+        self._create()
+        spec = self._spec("pr-watch")
+        spec["history"] = [{"summary": "old %d" % i} for i in range(50)]
+        la._save_automation(self.ctx, spec)
+        provider = ScriptedProvider([{"text": "Latest", "tool_calls": []}])
+        la.run_due_automations(provider, self.ctx, now=datetime(2026, 12, 4, 12))
+        history = self._spec("pr-watch")["history"]
+        self.assertEqual(len(history), 50)
+        self.assertEqual(history[0]["summary"], "old 1")
+        self.assertEqual(history[-1]["summary"], "Latest")
+
     def test_run_due_with_stub_provider(self):
         self._create()
         provider = ScriptedProvider(

@@ -501,8 +501,11 @@ TOOL_SPECS = [
     },
     {
         "name": "list_automations",
-        "description": "List this project's automations with schedule, enabled state, last run and next due time.",
-        "properties": {},
+        "description": ("List automations with schedule, last outcome and next due time, "
+                        "or show the run history for a named automation."),
+        "properties": {
+            "history_for": {"type": "string", "description": "Automation name whose run history to show"},
+        },
         "required": [],
     },
     {
@@ -3067,8 +3070,24 @@ def tool_make_automation(ctx, name, schedule, task, enabled=True):
                "enabled" if spec["enabled"] else "disabled"))
 
 
-def tool_list_automations(ctx):
+def tool_list_automations(ctx, history_for=None):
     specs = _load_automations(ctx)
+    if history_for is not None:
+        name = _validate_automation_name(history_for)
+        spec = next((spec for spec in specs if spec["name"] == name), None)
+        if spec is None:
+            raise ToolError("no automation named %r" % name)
+        history = spec.get("history", [])
+        if not history:
+            return "no runs recorded for %r" % name
+        lines = ["Run history for %s (newest first):" % name]
+        for run in reversed(history):
+            usage = run["usage"]
+            lines.append("- %s to %s [%s] %s; %d step(s); %d in / %d out — %s"
+                         % (run["started_at"], run["finished_at"], run["status"],
+                            run["stop_reason"], run["steps"], usage["input"],
+                            usage["output"], run["summary"]))
+        return "\n".join(lines)
     if not specs:
         return "no automations defined in this project (.nexvora/automations/ is empty)"
     now = datetime.now()
@@ -3076,10 +3095,13 @@ def tool_list_automations(ctx):
     for spec in specs:
         when = "DUE NOW" if automation_is_due(spec, now) else \
             "next due %s" % automation_next_due(spec, now).isoformat(timespec="minutes")
-        lines.append("- %s [%s] schedule %s — %s; last run: %s"
+        history = spec.get("history", [])
+        outcome = "; outcome: %s" % history[-1]["status"] if history else ""
+        lines.append("- %s [%s] schedule %s — %s; last run: %s%s"
                      % (spec["name"],
                         "enabled" if spec.get("enabled", True) else "disabled",
-                        spec.get("schedule"), when, spec.get("last_run") or "never"))
+                        spec.get("schedule"), when, spec.get("last_run") or "never",
+                        outcome))
     return "\n".join(lines)
 
 
@@ -3096,7 +3118,7 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
     """Execute every due automation once through the normal agent loop.
 
     Appends one line per run to .nexvora/automations/logs/<name>.log and
-    stamps last_run in the spec — also on failure, so a broken job does
+    stores the last 50 runs and stamps last_run in the spec — also on failure, so a broken job does
     not hot-loop on every scheduler tick. A job that fails — with a
     ToolError or any unexpected exception — is recorded as an error and
     the remaining due jobs still run. Returns a list of
@@ -3107,11 +3129,16 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
     for spec in _load_automations(ctx):
         if not automation_is_due(spec, now):
             continue
-        messages = []
+        started_at = datetime.now()
+        stats = {"steps": 0, "usage": {"input": 0, "output": 0},
+                 "stop_reason": "error"}
         try:
-            final = agent_turn(provider, ctx, messages, spec["task"],
-                               max_steps=max_steps, system=system)
+            final = agent_turn(provider, ctx, [], spec["task"],
+                               max_steps=max_steps, system=system, stats=stats)
             status, summary = "ok", (final or "").strip()
+            stats["stop_reason"] = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+            if stats["stop_reason"] != TURN_COMPLETED:
+                status = "stopped"
         except ToolError as e:
             status, summary = "error", str(e)
         except Exception as e:
@@ -3123,13 +3150,22 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None):
             finish_background_tasks(ctx)
         stamp = now.isoformat(timespec="seconds")
         spec["last_run"] = stamp
+        entry = {
+            "name": spec["name"],
+            "started_at": started_at.isoformat(timespec="seconds"),
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "status": status,
+            "summary": " ".join(summary.split())[:300],
+            **stats,
+        }
+        spec["history"] = (spec.get("history", []) + [entry])[-50:]
         _save_automation(ctx, spec)
         log_path = _resolve(ctx, ".nexvora/automations/logs/%s.log" % spec["name"])
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write("%s [%s] schedule=%s status=%s — %s\n"
                      % (stamp, spec["name"], spec.get("schedule"), status,
-                        " ".join(summary.split())[:300]))
+                        entry["summary"]))
         results.append({"name": spec["name"], "status": status, "summary": summary})
     return results
 
@@ -5189,7 +5225,8 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
-def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
+def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
+               stats=None):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
     Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
@@ -5222,7 +5259,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
     overflow_retried = False
     if os.environ.get("NEXVORA_DEBUG"):
         print("context budget: %d tokens" % budget, file=sys.stderr)
-    for _ in range(max_steps):
+    for step in range(max_steps):
+        if stats is not None:
+            stats["steps"] = step + 1
         _guard_context(messages, budget)
         if _estimate_tokens(messages) > budget:
             _compact_context(provider, system or SYSTEM_PROMPT, messages,
@@ -5267,6 +5306,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
         usage_out += u.get("output", 0)
         ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
         ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
+        if stats is not None:
+            stats["usage"] = {"input": usage_in, "output": usage_out}
         msg = {"role": "assistant", "content": resp["text"]}
         if resp["tool_calls"]:
             msg["tool_calls"] = resp["tool_calls"]

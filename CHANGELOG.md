@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Automations keep their last 50 runs with timing, outcome, steps, token
+  usage, and a summary. Use `list_automations` to see the last outcome or
+  pass `history_for` to view a job's recorded runs (fixes #99).
+
 - `run_shell` hardening (fixes #14). Child processes no longer inherit
   the agent's full environment: secret-looking variables (a `KEY` /
   `TOKEN` / `SECRET` / `PASSWORD` / … word in the name, plus known

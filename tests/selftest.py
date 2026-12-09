@@ -2377,6 +2377,9 @@ class TestReview(unittest.TestCase):
 class TestSkills(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-skills-")
+        home_patch = patch.object(la.Path, "home", return_value=Path(self.tmp) / "home")
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
         base = Path(self.tmp) / ".nexvora" / "skills"
         (base / "seo-audit").mkdir(parents=True)
         (base / "seo-audit" / "SKILL.md").write_text(
@@ -2442,6 +2445,111 @@ class TestSkills(unittest.TestCase):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("docs/writing-skills.md", readme)
+
+
+class TestUserExtensions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="nexvora-user-extensions-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.root = Path(self.tmp.name) / "project"
+        self.home.mkdir()
+        self.root.mkdir()
+        home_patch = patch.object(la.Path, "home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+
+    def _write(self, root, path, text):
+        target = root / ".nexvora" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def _session(self):
+        ctx = la.Context(self.root, print_fn=lambda *args: None)
+        ctx.skills = la.load_skills(self.root)
+        return la.ReplSession(ScriptedProvider([]), ctx, [],
+                              la.build_system_prompt(ctx),
+                              la.load_commands(self.root), max_steps=40)
+
+    def _run(self, session, line):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = la.handle_repl_command(line, session)
+        return result, output.getvalue()
+
+    def test_user_skills_load_both_layouts_and_are_usable(self):
+        self._write(self.home, "skills/review/SKILL.md",
+                    "---\nname: review\ndescription: Review a diff\n---\nCheck tests.")
+        self._write(self.home, "skills/release.md", "Check the changelog.")
+        session = self._session()
+        self.assertEqual(sorted(session.ctx.skills), ["release", "review"])
+        self.assertEqual(session.ctx.skills["review"]["source"], "user-level")
+        self.assertEqual(session.ctx.skills["release"]["description"], "")
+        self.assertIn("- review: Review a diff", session.system)
+        self.assertEqual(la.run_tool(session.ctx, "use_skill", {"name": "review"}),
+                         "Check tests.")
+
+    def test_project_skill_wins_by_frontmatter_name(self):
+        self._write(self.home, "skills/user-file.md",
+                    "---\nname: review\ndescription: User review\n---\nUser body.")
+        self._write(self.home, "skills/other.md", "Keep this user skill.")
+        self._write(self.root, "skills/project-file/SKILL.md",
+                    "---\nname: review\ndescription: Project review\n---\nProject body.")
+        skills = la.load_skills(self.root)
+        self.assertEqual(sorted(skills), ["other", "review"])
+        self.assertEqual(skills["review"], {
+            "description": "Project review", "body": "Project body.",
+            "source": "project"})
+        self.assertEqual(skills["other"]["source"], "user-level")
+
+    def test_missing_user_directories_preserve_project_entries(self):
+        self._write(self.root, "skills/local.md", "Project instructions.")
+        self._write(self.root, "commands/local.md", "Project command.")
+        self.assertEqual(list(la.load_skills(self.root)), ["local"])
+        self.assertEqual(la.load_commands(self.root), {"local": "Project command."})
+        self.assertFalse((self.home / ".nexvora").exists())
+
+    def test_missing_directories_leave_no_catalogue(self):
+        self.assertEqual(la.load_skills(self.root), {})
+        self.assertEqual(la.skills_catalogue(la.load_skills(self.root)), "")
+        self.assertEqual(la.load_commands(self.root), {})
+
+    def test_user_commands_expand_and_project_command_wins(self):
+        self._write(self.home, "commands/greet.md", "Hello $1: $ARGUMENTS")
+        self._write(self.home, "commands/review.md", "User review")
+        self._write(self.root, "commands/review.md", "Project review $1")
+        session = self._session()
+        self.assertEqual(session.commands.sources,
+                         {"greet": "user-level", "review": "project"})
+        result, _ = self._run(session, '/greet "Jane Doe"')
+        self.assertEqual(result, 'Hello Jane Doe: "Jane Doe"')
+        result, _ = self._run(session, "/review changes")
+        self.assertEqual(result, "Project review changes")
+
+    def test_repl_lists_each_extension_source(self):
+        for root, name in ((self.home, "personal"), (self.root, "local")):
+            self._write(root, "skills/%s.md" % name, "Instructions.")
+            self._write(root, "commands/%s.md" % name, "Prompt.")
+        session = self._session()
+        _, skills = self._run(session, "/skills")
+        self.assertIn("- personal: (no description) (user-level)", skills)
+        self.assertIn("- local: (no description) (project)", skills)
+        _, commands = self._run(session, "/help")
+        self.assertIn("/personal (user-level)", commands)
+        self.assertIn("/local (project)", commands)
+
+    def test_clear_reloads_user_extensions_and_sources(self):
+        session = self._session()
+        self._write(self.home, "skills/new.md", "New instructions.")
+        self._write(self.home, "commands/new.md", "New prompt.")
+        self._run(session, "/clear")
+        self.assertIn("new", session.ctx.skills)
+        self.assertEqual(session.commands["new"], "New prompt.")
+        self.assertEqual(session.commands.sources["new"], "user-level")
+        self._write(self.root, "commands/new.md", "Project override.")
+        self._run(session, "/clear")
+        self.assertEqual(session.commands["new"], "Project override.")
+        self.assertEqual(session.commands.sources["new"], "project")
 
 
 class TestStreaming(unittest.TestCase):

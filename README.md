@@ -118,10 +118,16 @@ saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
 the current model (with a local preset it also lists the models the
 runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
-project skills, so edits made mid-session take effect.
+skills and custom commands, so edits made mid-session take effect.
 Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
 and positional `$1`..`$9` are substituted; quoted text stays one
-argument). Project skills live in `.nexvora/skills/` — to write your
+argument). Skills live in `.nexvora/skills/`. For skills and commands
+available across projects, use `~/.nexvora/skills/` and
+`~/.nexvora/commands/*.md`. Both skill layouts work in either location;
+project entries override user-level entries of the same name (the
+frontmatter `name` for skills, the filename stem for commands).
+`/skills` and `/help` label each entry as `project` or `user-level`.
+To write your
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
@@ -185,7 +191,7 @@ Authorization headers are redacted from the log.
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
-| `use_skill` | Load a project skill's full instructions by name — skills live in `.nexvora/skills/` and are listed in the system prompt with a one-line description each |
+| `use_skill` | Load a skill's full instructions by name — skills live in `~/.nexvora/skills/` or the project's `.nexvora/skills/` (project names win) and are listed in the system prompt with a one-line description each |
 | `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
 | `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
 

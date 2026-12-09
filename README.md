@@ -220,7 +220,9 @@ model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
 (`PreToolUse` can block a call by exiting 2, `PostToolUse`,
 `UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event
-on stdin). Run
+on stdin). `docs/hooks.md` documents the event contract, which events
+can block, and three complete, tested recipes in `examples/hooks/`
+(dangerous-command validator, auto-format on edit, scan on write). Run
 `nexvora config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
@@ -254,7 +256,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 350 tests, no network or API key —
+python3 -m unittest tests.selftest   # 361 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

@@ -3112,6 +3112,25 @@ class TestSubAgents(unittest.TestCase):
         self.assertIn("[sub-agent result]", tool_msgs[0]["content"])
         self.assertIn("There are 3 files.", tool_msgs[0]["content"])
 
+    def test_child_system_prompt_inherits_parent_override(self):
+        # issue #137: a --system-prompt override must reach sub-agents
+        class CapturingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.systems = getattr(self, "systems", []) + [system]
+                return super().chat(system, messages)
+
+        self.ctx.system_prompt = "You are terse."
+        provider = CapturingProvider([
+            {"text": "", "tool_calls": [call("c1", "spawn_agent",
+                                             {"task": "count the files"})]},
+            {"text": "3 files.", "tool_calls": []},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "delegate it")
+        child_system = provider.systems[1]
+        self.assertIn("You are terse.", child_system)
+        self.assertIn("SUB-AGENT", child_system)
+
     def test_depth_cap(self):
         self.ctx.depth = 1
         self.ctx.provider = ScriptedProvider([])

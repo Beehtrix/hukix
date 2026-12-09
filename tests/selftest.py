@@ -254,6 +254,16 @@ class ToolTest(unittest.TestCase):
         self.assertIn("1\tone", out)
         self.assertIn("2\ttwo", out)
 
+    def test_interrupted_write_keeps_original_file(self):
+        target = self.root / "keep.txt"
+        target.write_text("original\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "keep.txt"})  # overwrite needs a prior read
+        with patch("nexvora.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                la.tool_write_file(self.ctx, "keep.txt", "new content\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "original\n")
+        self.assertEqual(list(self.root.glob(".keep.txt.*.tmp")), [])
+
     def test_read_file_utf8_ranges_and_empty_file(self):
         (self.root / "text.txt").write_text("first\ncafé\nlast\n", encoding="utf-8")
         out = la.run_tool(self.ctx, "read_file", {

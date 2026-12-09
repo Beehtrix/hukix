@@ -1174,6 +1174,40 @@ def tool_read_many_files(ctx, files):
     return _truncate("\n\n".join(sections))
 
 
+def _atomic_write_text(p, content):
+    """Write text via temp file + rename so an interrupted write never
+    leaves a truncated target (issue #81). The temp file is removed on any
+    failure, including Ctrl+C."""
+    # Write through symlinks so the link is kept and its target is updated.
+    target = Path(os.path.realpath(str(p)))
+    try:
+        st = os.stat(str(target))
+    except FileNotFoundError:
+        st = None
+    # O_CREAT with 0o666 lets the umask pick the mode for new files, as a
+    # plain write would; existing files keep their mode and owner below.
+    tmp = str(target.parent / ("." + target.name + "." + os.urandom(8).hex() + ".tmp"))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            if st is not None:
+                os.fchmod(f.fileno(), st.st_mode & 0o7777)
+                try:
+                    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                except OSError:
+                    pass  # not permitted for non-root; keep current owner
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(target))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def tool_write_file(ctx, path, content, force=False):
     p = _resolve(ctx, path)
     # Overwriting an existing file is an edit: it needs a prior read, and
@@ -1182,7 +1216,7 @@ def tool_write_file(ctx, path, content, force=False):
     ctx.check_prior_read(p, path, force)
     ctx.checkpoint(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
+    _atomic_write_text(p, content)
     # Record what was written (write_text translates "\n" to os.linesep),
     # not whatever may be on disk by now.
     written = content.replace("\n", os.linesep).encode("utf-8")

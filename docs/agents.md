@@ -1,0 +1,90 @@
+# Sub-agent definitions
+
+Sub-agents are reusable, named agent roles a team can share in the repo.
+Instead of describing the same role in every ad-hoc `spawn_agent` task,
+write it once as a Markdown file and delegate to it by name.
+
+## Where definitions live
+
+| Location | Scope |
+|----------|-------|
+| `.hukix/agents/*.md` | This project |
+| `~/.hukix/agents/*.md` | Every project, for this user |
+| `.nexvora/agents/*.md`, `~/.nexvora/agents/*.md` | Legacy spelling, still loaded |
+
+A project definition overrides a user-level definition of the same
+name, and a `.hukix` definition overrides a `.nexvora` one. A shipped
+example, `reviewer`, lives in the repo's own `.hukix/agents/`.
+
+## Format
+
+One flat `*.md` file per agent. Frontmatter is the simple `key: value`
+block between `---` lines at the top (the same format as skills):
+
+```markdown
+---
+name: reviewer
+description: Review code read-only and report findings; never edits files
+tools: read_file, read_many_files, list_files, grep, search_code
+---
+
+You review code. You never change it.
+
+1. Read the files you are asked about before judging them.
+2. Report findings grouped by severity, each with file:line, what is
+   wrong, why it matters, and the concrete fix.
+```
+
+Frontmatter keys:
+
+- `name` — the name the main agent and the REPL use. Defaults to the
+  filename stem, so `reviewer.md` without a `name` key is `reviewer`.
+- `description` — one line. This is the trigger the main agent matches
+  a task against, so write what the agent is for, not how it works.
+  Keep it to one line, at most 120 characters.
+- `tools` (or `allowed_tools`) — comma-separated tool names the agent
+  may use. When absent, the agent may use any tool.
+- `disallowed_tools` — comma-separated tool names the agent may never
+  use. Disallowed wins over the allowed list.
+- `model` — recorded for now; it does not switch the child's model.
+
+The body is the agent's instructions, appended to the child's system
+prompt when it runs as that agent.
+
+## Using a sub-agent
+
+The main agent sees the catalogue in its system prompt and delegates
+with the `spawn_agent` tool, passing the name in the `agent` argument.
+In the REPL, force one turn to run as a named agent with an `@name`
+mention:
+
+```
+nexvora> @reviewer review the auth module
+```
+
+`/agents` lists the loaded definitions and their source
+(`project` or `user-level`). `/clear` re-loads definitions edited
+mid-session, like skills.
+
+## How tool restrictions are enforced
+
+Restrictions are enforced in the dispatcher (`run_tool`), not just
+requested in prose: when a context runs as a named agent, any tool
+call outside its definition is refused with an error naming the
+definition and the allowed tools, and the file is never touched.
+One honest limit: the tool schema the model sees is still the full
+set (it is built once per process), so a restricted child may *try* a
+disallowed tool — it just cannot *run* it.
+
+## Common mistakes
+
+- A typo in `tools` is not dropped silently: it is recorded in the
+  definition's `invalid_tools` and the name is still enforced as
+  written, so check the spelling against the Tools table in the
+  README (MCP tools use their full `mcp__...` name).
+- An allowed list that omits `spawn_agent` also means the child cannot
+  delegate further — and sub-agents cannot spawn sub-agents anyway
+  (depth cap), so leave it out unless you want the error to be
+  explicit.
+- A definition with no `description` still loads, but the main agent
+  has nothing to match a task against, so it will rarely be picked.

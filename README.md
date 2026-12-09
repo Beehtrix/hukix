@@ -116,7 +116,7 @@ description — `/doctor` (setup checkup), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
-saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
+saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
 the current model (with a local preset it also lists the models the
 runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
@@ -134,7 +134,16 @@ own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
-in the repo. Project memory is hierarchical: a user-level file
+in the repo. Sub-agent definitions are the same idea for reusable
+agent roles: Markdown files with frontmatter (`name`, `description`,
+tool restrictions) in `.hukix/agents/*.md`, or `~/.hukix/agents/*.md`
+for every project (legacy `.nexvora/agents/` also works). The main
+agent delegates to one by name with `spawn_agent` (`agent` argument),
+and the REPL can force one turn to run as one with `@name`
+(`@reviewer review the auth module`); its tool restrictions are
+enforced by the dispatcher. `/agents` lists the loaded definitions.
+See [docs/agents.md](docs/agents.md); a read-only `reviewer` example
+ships in the repo's own `.hukix/agents/`. Project memory is hierarchical: a user-level file
 (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
@@ -147,7 +156,7 @@ crashing.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
-the order base, project memory, skills catalogue, appended text.
+the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
 Set `NEXVORA_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
@@ -196,7 +205,7 @@ a `.vsix`; settings and the command list are in
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
 | `ask_user` | One structured clarifying question mid-turn: 2–4 options plus free text in the REPL, answered as the tool result (question and answer land in the transcript). In one-shot/headless mode it picks no option and reports no user available instead of hanging |
-| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. For several at once, use `spawn_agents` |
+| `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
@@ -303,7 +312,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 465 tests, no network or API key —
+python3 -m unittest tests.selftest   # 479 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

@@ -10,7 +10,7 @@ zero-dependency security scanner — and only then calls the job done.
 It also reads the live web: hand it any URL and it will profile the site
 (tech stack, SEO signals, sitemap, contacts) before it writes a line.
 
-Zero dependencies. Python 3.9+ standard library only. Bring your own
+Zero dependencies. Python 3.10+ standard library only. Bring your own
 model key — Anthropic, any OpenAI-compatible endpoint, or a local model
 via Ollama, LM Studio, llama.cpp or vLLM with no key at all.
 
@@ -294,13 +294,13 @@ python3 -m unittest tests.selftest   # 411 tests, no network or API key —
 ### Continuous integration
 
 `.github/workflows/selftest.yml` runs the full selftest on every push
-to `main` and on every pull request, on Python 3.9 (oldest supported)
+to `main` and on every pull request, on Python 3.10 (oldest supported)
 and 3.14 (current) on Linux. The suite needs no network, API key, or
 third-party packages, so the workflow installs nothing and caches
 nothing; a run takes about a minute. To make failures block merge, a
 maintainer enables both matrix checks as required status checks: repo
 Settings → Branches → branch protection for `main` → Require status
-checks → `selftest (3.9)` and `selftest (3.14)`.
+checks → `selftest (3.10)` and `selftest (3.14)`.
 
 ## Roadmap
 

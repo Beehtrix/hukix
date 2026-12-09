@@ -1834,6 +1834,151 @@ class TestSessionExport(unittest.TestCase):
         self.assertIn("No such saved session.", out.getvalue())
 
 
+class TestSessionSearch(unittest.TestCase):
+    # Issue #54: full-text search over saved sessions — hits, misses,
+    # snippet context, CLI and REPL paths, corrupt files skipped.
+    SECRET = "search-fixture-secret-value-1234"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        la.save_session("bakery", [
+            {"role": "user",
+             "content": "Build a landing page for the Bakery"},
+            {"role": "assistant",
+             "content": "The bakery page now has a menu section."},
+        ], root=self.root)
+        la.save_session("deploy", [
+            {"role": "user", "content": "Fix the deploy pipeline"},
+            {"role": "tool", "name": "run_shell",
+             "content": "deploy finished; bakery webhook pinged"},
+        ], root=self.root)
+        la.save_session("unrelated", [
+            {"role": "user", "content": "Write a haiku about rain"},
+        ], root=self.root)
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hit_miss_and_case_insensitive(self):
+        results = la.search_sessions("BAKERY")
+        self.assertEqual({r["name"] for r in results},
+                         {"bakery", "deploy"})
+        for result in results:
+            self.assertTrue(result["snippets"])
+            self.assertIn("bakery",
+                          result["snippets"][0]["snippet"].lower())
+        self.assertEqual(la.search_sessions("nonexistentword"), [])
+        self.assertEqual(la.search_sessions(""), [])
+        self.assertEqual(la.search_sessions("   "), [])
+
+    def test_multi_word_query_is_and_across_messages(self):
+        # Both terms in one session (different messages) matches;
+        # a session holding only one term does not.
+        results = la.search_sessions("bakery menu")
+        self.assertEqual([r["name"] for r in results], ["bakery"])
+        self.assertEqual(la.search_sessions("bakery haiku"), [])
+
+    def test_snippet_has_match_and_bounded_context(self):
+        la.save_session("long", [
+            {"role": "user",
+             "content": ("filler words before the needle appears here "
+                         + "padding " * 40
+                         + "needlepoint context after "
+                         + "trailing " * 40)},
+        ], root=self.root)
+        results = la.search_sessions("needlepoint")
+        self.assertEqual([r["name"] for r in results], ["long"])
+        snippet = results[0]["snippets"][0]["snippet"]
+        self.assertIn("needlepoint context after", snippet)
+        self.assertTrue(snippet.startswith("…"))
+        self.assertTrue(snippet.endswith("…"))
+        self.assertLessEqual(
+            len(snippet), 2 * la.SEARCH_SNIPPET_CONTEXT
+            + len("needlepoint") + 2)
+        self.assertNotIn("\n", snippet)
+
+    def test_corrupt_files_skipped_and_results_capped(self):
+        sessions = la._session_dir()
+        (sessions / "broken.json").write_text("{not json",
+                                              encoding="utf-8")
+        (sessions / "notasession.json").write_text(
+            json.dumps({"messages": "nope"}), encoding="utf-8")
+        la.save_session("many", [
+            {"role": "user", "content": "bakery note %d" % i}
+            for i in range(10)
+        ], root=self.root)
+        results = la.search_sessions("bakery", limit=2)
+        self.assertEqual(len(results), 2)
+        results = la.search_sessions("bakery")
+        many = [r for r in results if r["name"] == "many"][0]
+        self.assertEqual(len(many["snippets"]),
+                         la.SEARCH_SNIPPETS_PER_SESSION)
+
+    def test_snippet_redacts_secrets(self):
+        # Written raw (bypassing save_session's redaction) so the
+        # search snippet itself must do the redacting.
+        payload = {"messages": [
+            {"role": "user",
+             "content": "bakery key is %s ok" % self.SECRET}]}
+        (la._session_dir() / "leaky.json").write_text(
+            json.dumps(payload), encoding="utf-8")
+        with patch.dict(os.environ,
+                        {"SEARCH_TEST_API_KEY": self.SECRET}):
+            results = la.search_sessions("bakery")
+        leaky = [r for r in results if r["name"] == "leaky"][0]
+        snippet = leaky["snippets"][0]["snippet"]
+        self.assertNotIn(self.SECRET, snippet)
+        self.assertIn("[redacted]", snippet)
+
+    def test_cli_search_hit_and_miss(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "search", "bakery", "menu"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("- bakery", text)
+        self.assertIn("menu section", text)
+        self.assertIn("/resume bakery", text)
+        self.assertIn("nexvora --resume bakery", text)
+        self.assertNotIn("- deploy", text)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "search", "nonexistentword"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No saved sessions match", out.getvalue())
+
+    def test_repl_sessions_search_and_usage(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(
+                "/sessions search bakery menu", session)
+        self.assertTrue(result)
+        self.assertIn("- bakery", out.getvalue())
+        self.assertIn("/resume bakery", out.getvalue())
+        for line in ("/sessions", "/sessions search", "/sessions bogus"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = la.handle_repl_command(line, session)
+            self.assertTrue(result, line)
+            self.assertIn("Usage: /sessions search <query>",
+                          out.getvalue())
+
+
 class TestSecretRedaction(unittest.TestCase):
     # Issue #89: secrets are redacted from tool results before they
     # enter the conversation, and from session export/save. Fixture

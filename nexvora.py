@@ -5947,6 +5947,153 @@ def export_session(name, output=None):
     return 0
 
 
+# --------------------------------------------------------------------------
+# Full-text search over saved sessions (issue #54)
+# --------------------------------------------------------------------------
+
+SEARCH_SNIPPET_CONTEXT = 60
+SEARCH_DEFAULT_LIMIT = 20
+SEARCH_SNIPPETS_PER_SESSION = 3
+
+
+def _message_text(message):
+    """Plain text of one saved message (str content, or text blocks)."""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                for key in ("text", "content"):
+                    if isinstance(block.get(key), str):
+                        parts.append(block[key])
+                        break
+        return "\n".join(parts)
+    return ""
+
+
+def _search_snippet(text, term):
+    """One-line context snippet around the first hit of `term`.
+
+    Whitespace is collapsed and the text passes through _export_text
+    (untrusted markers stripped, secrets redacted) before slicing, so
+    a secret next to — or equal to — the match never reaches the
+    terminal. Ellipses mark where context was cut.
+    """
+    collapsed = " ".join(_export_text(text).split())
+    lowered = collapsed.lower()
+    idx = lowered.find(term)
+    if idx < 0:
+        # The match itself was redacted; centre on the marker instead.
+        idx = lowered.find("[redacted]")
+        term = "[redacted]" if idx >= 0 else ""
+    if idx < 0:
+        return collapsed[:2 * SEARCH_SNIPPET_CONTEXT]
+    start = max(0, idx - SEARCH_SNIPPET_CONTEXT)
+    end = min(len(collapsed), idx + len(term) + SEARCH_SNIPPET_CONTEXT)
+    snippet = collapsed[start:end]
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(collapsed):
+        snippet += "…"
+    return snippet
+
+
+def search_sessions(query, limit=SEARCH_DEFAULT_LIMIT,
+                    snippets_per_session=SEARCH_SNIPPETS_PER_SESSION):
+    """Search message text across saved sessions (issue #54).
+
+    Local-only streaming scan, newest session first, stopping as soon
+    as `limit` matching sessions are collected, so hundreds of saved
+    sessions stay fast. Matching is case-insensitive; a multi-word
+    query is an AND — every term must appear somewhere in the
+    session's messages (not necessarily in one message). Corrupt or
+    non-session files are skipped. Returns a list of
+    {"name", "saved_at", "snippets": [{"role", "snippet"}, ...]} with
+    at most `snippets_per_session` snippets per session.
+    """
+    terms = list(dict.fromkeys(
+        term.lower() for term in (query or "").split()))
+    if not terms or limit <= 0 or snippets_per_session <= 0:
+        return []
+    paths = []
+    for path in _session_dir().glob("*.json"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            mtime = 0
+        paths.append((mtime, path))
+    paths.sort(key=lambda item: item[0], reverse=True)
+    results = []
+    for _mtime, path in paths:
+        if len(results) >= limit:
+            break
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            continue
+        found = set()
+        snippets = []
+        for message in messages:
+            text = _message_text(message)
+            if not text:
+                continue
+            lowered = text.lower()
+            matched = [term for term in terms if term in lowered]
+            if not matched:
+                continue
+            found.update(matched)
+            if len(snippets) < snippets_per_session:
+                # Centre the snippet on the earliest hit in the text.
+                term = min(matched, key=lowered.find)
+                snippets.append({
+                    "role": message.get("role") or "message",
+                    "snippet": _search_snippet(text, term)})
+            if len(found) == len(terms) and \
+                    len(snippets) >= snippets_per_session:
+                break
+        if len(found) == len(terms):
+            results.append({"name": path.stem,
+                            "saved_at": data.get("saved_at"),
+                            "snippets": snippets})
+    return results
+
+
+def run_session_search(query, limit=SEARCH_DEFAULT_LIMIT):
+    """`nexvora sessions search <query>` / REPL `/sessions search`.
+
+    Prints matching session names with context snippets and the
+    /resume (or --resume) command that reopens each one. Returns 0
+    whether or not anything matched; an empty query is a usage error
+    handled by the caller.
+    """
+    results = search_sessions(query, limit=limit)
+    if not results:
+        print("No saved sessions match %r." % query)
+        return 0
+    print("%d session(s) matching %r:" % (len(results), query))
+    for result in results:
+        header = "- %s" % result["name"]
+        if result.get("saved_at"):
+            header += " (%s)" % result["saved_at"]
+        print(header)
+        for hit in result["snippets"]:
+            print("    [%s] %s" % (hit["role"], hit["snippet"]))
+        print("    resume: /resume %s  (or: nexvora --resume %s)"
+              % (result["name"], result["name"]))
+    return 0
+
+
 def latest_session_for_root(root):
     """(name, messages) of the newest session saved for root, or None.
 
@@ -6339,6 +6486,7 @@ REPL_COMMANDS = [
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
+    ("/sessions search <query>", "search saved sessions by message text"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
@@ -6617,6 +6765,15 @@ def handle_repl_command(line, session):
                             encoding="utf-8")
         print("Exported to %s" % out_path)
         return True
+    if line == "/sessions" or line.startswith("/sessions "):
+        rest = line[len("/sessions"):].strip()
+        if rest == "search" or rest.startswith("search "):
+            query = rest[len("search"):].strip()
+            if query:
+                run_session_search(query)
+                return True
+        print("Usage: /sessions search <query>")
+        return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."
         print(run_tool(ctx, "loophalt_scan", {"path": target}))
@@ -6727,6 +6884,25 @@ def _build_export_parser():
                            help="write the transcript to PATH "
                                 "instead of stdout")
     return export_ap
+
+
+def _build_search_parser():
+    search_ap = argparse.ArgumentParser(
+        prog="nexvora sessions search",
+        description="Search message text across saved sessions "
+                    "(case-insensitive; every query word must "
+                    "appear in a session). Prints matching session "
+                    "names with context snippets and the --resume "
+                    "command that reopens each one.")
+    search_ap.add_argument("query", nargs="+",
+                           help="words to search for")
+    search_ap.add_argument("--limit", type=int,
+                           default=SEARCH_DEFAULT_LIMIT,
+                           metavar="N",
+                           help="maximum sessions to return "
+                                "(default: %d)"
+                                % SEARCH_DEFAULT_LIMIT)
+    return search_ap
 
 
 def _build_validate_parser():
@@ -7004,6 +7180,13 @@ def main(argv=None):
     if args[:2] == ["sessions", "export"]:
         export_ns = _build_export_parser().parse_args(args[2:])
         return export_session(export_ns.name, export_ns.output)
+    if args[:2] == ["sessions", "search"]:
+        search_ap = _build_search_parser()
+        search_ns = search_ap.parse_args(args[2:])
+        if search_ns.limit < 1:
+            search_ap.error("--limit must be at least 1")
+        return run_session_search(" ".join(search_ns.query),
+                                  limit=search_ns.limit)
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)

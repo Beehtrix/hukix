@@ -15,6 +15,8 @@ nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora config validate                       # check .nexvora.json without starting a session
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
+nexvora completions bash                      # print a bash completion script (zsh also available)
+nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 ```
 
 Run `nexvora --help` for the same flag list from the shell. This
@@ -32,11 +34,11 @@ interactive session.
 |------|----------|---------|--------|
 | `--help` | — | — | Print the argparse help text and exit 0. |
 | `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "exit_code", "text"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
-| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
+| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.nexvora.json`. |
-| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local provider (Ollama) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
+| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
 | `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.nexvora.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
@@ -64,6 +66,8 @@ interactive session.
 |------------|-------|--------|
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
+| `nexvora completions <shell>` | — | Print an installable completion script for `bash` or `zsh` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash) or, for zsh, after `compinit` — or save the zsh output as `_nexvora` in a directory on `$fpath`. |
+| `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands
 
@@ -75,7 +79,7 @@ session itself.
 | `/help` | List all REPL commands with one-line descriptions. |
 | `/doctor` | Show provider, model and setup diagnostics. |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
-| `/model [name]` | Show the current model, or switch to a named model. |
+| `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
@@ -85,6 +89,7 @@ session itself.
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
+| `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
 ## Configuration file (`.nexvora.json`)
@@ -127,14 +132,17 @@ also listed per provider in docs/providers.md.
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |
 | `GEMINI_API_KEY` | — | API key for the `gemini` provider. |
 | `GOOGLE_API_KEY` | — | Alternative API key for the `gemini` provider. |
 | `MOONSHOT_API_KEY` | — | API key for the `moonshot` provider. |
 | `GROQ_API_KEY` | — | API key for the `groq` provider. |
 | `OPENROUTER_API_KEY` | — | API key for the `openrouter` provider. |
 | `MISTRAL_API_KEY` | — | API key for the `mistral` provider. |
-| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` provider (no API key needed). |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Base URL of the local Ollama server for the `ollama` preset (no API key needed). |
+| `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
+| `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
+| `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
 
 ## Session export
 
@@ -161,6 +169,20 @@ Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
 as recorded; no dollar cost is shown, because the repo has no price
 table to compute one from.
+
+## Session search
+
+`nexvora sessions search <query...>` searches message text across all
+saved sessions, locally — no index is built or kept. Matching is
+case-insensitive, and a multi-word query is an AND: every word must
+appear somewhere in a session's messages. Sessions are scanned
+newest first and the scan stops once `--limit` matches (default 20)
+are collected, so it stays fast with hundreds of saved sessions;
+corrupt session files are skipped. Each match prints the session
+name, up to three one-line context snippets (secrets redacted, as in
+session export), and the `/resume <name>` / `nexvora --resume <name>`
+command that reopens it. Exit 0 whether or not anything matched.
+`/sessions search <query>` is the REPL equivalent.
 
 ## Shell hardening: environment scrubbing and `--no-network`
 

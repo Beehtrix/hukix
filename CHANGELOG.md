@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).
+
+- `grep` rejects nested-quantifier patterns that hang the search (fixes #169). A hand-rolled scanner catches a quantifier applied to a group that itself contains a quantifier and fails fast with a clear message, while exact-count quantifiers like `(a{2})+` and everyday patterns pass through. 2 new selftests (281 total).
+
+- Editing a non-UTF-8 file no longer silently corrupts it (fixes #132). `edit_file` round-trips bytes outside the edit via latin-1 instead of replacing them with U+FFFD. 3 new selftests (178 total).
+
+- `run_shell` allowlist matching is now a first-word exact match (fixes #129). A command starting with an allowlisted word no longer slips chained commands past approval; unquoted chaining after the first word still asks. 5 new selftests (175 total).
+
 - Documented hook recipes (fixes #72). `docs/hooks.md` documents the
   hook event contract in one page (stdin JSON, exit codes, environment,
   which events can block and which are observe-only), and three complete,
@@ -13,6 +21,15 @@
   PostToolUse scan-on-write hook wiring the Loophalt scanner after file
   changes. 11 new selftests run each recipe as a real subprocess
   (361 total).
+
+- Shell completions for bash and zsh (fixes #45). `nexvora completions
+  bash|zsh` prints an installable script completing subcommands, flags,
+  provider names and saved session names (`--resume`, `sessions
+  export`); the flag lists are derived from the live argument parsers,
+  so a flag added in code shows up in the scripts without a second
+  edit. Both scripts complete `hukix` and `nexvora`. 7 new selftests
+  drive the generated bash script in a clean shell and syntax-check the
+  zsh script (378 total).
 
 - Automations keep their last 50 runs with timing, outcome, steps, token
   usage, and a summary. Use `list_automations` to see the last outcome or

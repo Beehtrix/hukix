@@ -1834,6 +1834,348 @@ class TestSessionExport(unittest.TestCase):
         self.assertIn("No such saved session.", out.getvalue())
 
 
+class TestSessionSearch(unittest.TestCase):
+    # Issue #54: full-text search over saved sessions — hits, misses,
+    # snippet context, CLI and REPL paths, corrupt files skipped.
+    SECRET = "search-fixture-secret-value-1234"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        la.save_session("bakery", [
+            {"role": "user",
+             "content": "Build a landing page for the Bakery"},
+            {"role": "assistant",
+             "content": "The bakery page now has a menu section."},
+        ], root=self.root)
+        la.save_session("deploy", [
+            {"role": "user", "content": "Fix the deploy pipeline"},
+            {"role": "tool", "name": "run_shell",
+             "content": "deploy finished; bakery webhook pinged"},
+        ], root=self.root)
+        la.save_session("unrelated", [
+            {"role": "user", "content": "Write a haiku about rain"},
+        ], root=self.root)
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hit_miss_and_case_insensitive(self):
+        results = la.search_sessions("BAKERY")
+        self.assertEqual({r["name"] for r in results},
+                         {"bakery", "deploy"})
+        for result in results:
+            self.assertTrue(result["snippets"])
+            self.assertIn("bakery",
+                          result["snippets"][0]["snippet"].lower())
+        self.assertEqual(la.search_sessions("nonexistentword"), [])
+        self.assertEqual(la.search_sessions(""), [])
+        self.assertEqual(la.search_sessions("   "), [])
+
+    def test_multi_word_query_is_and_across_messages(self):
+        # Both terms in one session (different messages) matches;
+        # a session holding only one term does not.
+        results = la.search_sessions("bakery menu")
+        self.assertEqual([r["name"] for r in results], ["bakery"])
+        self.assertEqual(la.search_sessions("bakery haiku"), [])
+
+    def test_snippet_has_match_and_bounded_context(self):
+        la.save_session("long", [
+            {"role": "user",
+             "content": ("filler words before the needle appears here "
+                         + "padding " * 40
+                         + "needlepoint context after "
+                         + "trailing " * 40)},
+        ], root=self.root)
+        results = la.search_sessions("needlepoint")
+        self.assertEqual([r["name"] for r in results], ["long"])
+        snippet = results[0]["snippets"][0]["snippet"]
+        self.assertIn("needlepoint context after", snippet)
+        self.assertTrue(snippet.startswith("…"))
+        self.assertTrue(snippet.endswith("…"))
+        self.assertLessEqual(
+            len(snippet), 2 * la.SEARCH_SNIPPET_CONTEXT
+            + len("needlepoint") + 2)
+        self.assertNotIn("\n", snippet)
+
+    def test_corrupt_files_skipped_and_results_capped(self):
+        sessions = la._session_dir()
+        (sessions / "broken.json").write_text("{not json",
+                                              encoding="utf-8")
+        (sessions / "notasession.json").write_text(
+            json.dumps({"messages": "nope"}), encoding="utf-8")
+        la.save_session("many", [
+            {"role": "user", "content": "bakery note %d" % i}
+            for i in range(10)
+        ], root=self.root)
+        results = la.search_sessions("bakery", limit=2)
+        self.assertEqual(len(results), 2)
+        results = la.search_sessions("bakery")
+        many = [r for r in results if r["name"] == "many"][0]
+        self.assertEqual(len(many["snippets"]),
+                         la.SEARCH_SNIPPETS_PER_SESSION)
+
+    def test_snippet_redacts_secrets(self):
+        # Written raw (bypassing save_session's redaction) so the
+        # search snippet itself must do the redacting.
+        payload = {"messages": [
+            {"role": "user",
+             "content": "bakery key is %s ok" % self.SECRET}]}
+        (la._session_dir() / "leaky.json").write_text(
+            json.dumps(payload), encoding="utf-8")
+        with patch.dict(os.environ,
+                        {"SEARCH_TEST_API_KEY": self.SECRET}):
+            results = la.search_sessions("bakery")
+        leaky = [r for r in results if r["name"] == "leaky"][0]
+        snippet = leaky["snippets"][0]["snippet"]
+        self.assertNotIn(self.SECRET, snippet)
+        self.assertIn("[redacted]", snippet)
+
+    def test_cli_search_hit_and_miss(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "search", "bakery", "menu"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("- bakery", text)
+        self.assertIn("menu section", text)
+        self.assertIn("/resume bakery", text)
+        self.assertIn("nexvora --resume bakery", text)
+        self.assertNotIn("- deploy", text)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["sessions", "search", "nonexistentword"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No saved sessions match", out.getvalue())
+
+    def test_repl_sessions_search_and_usage(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(
+                "/sessions search bakery menu", session)
+        self.assertTrue(result)
+        self.assertIn("- bakery", out.getvalue())
+        self.assertIn("/resume bakery", out.getvalue())
+        for line in ("/sessions", "/sessions search", "/sessions bogus"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = la.handle_repl_command(line, session)
+            self.assertTrue(result, line)
+            self.assertIn("Usage: /sessions search <query>",
+                          out.getvalue())
+
+
+class TestSecretRedaction(unittest.TestCase):
+    # Issue #89: secrets are redacted from tool results before they
+    # enter the conversation, and from session export/save. Fixture
+    # secrets are planted in file content and shell output; none may
+    # survive into the transcript. Redaction is visibly marked.
+    SK_ANT = "sk-ant-api03-9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d"
+    SK_PROJ = "sk-proj-9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a4f"
+    SK_GH = "ghp_9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a4f"
+    SK_AWS = "AKIAIOSFODNN7EXAMPLE"
+    SK_SLACK = "xoxb-test-token-1234567890"
+    SK_GOOGLE = "AIza9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b3a"
+    SK_HF = "hf_9f2c4b7a1e5d3f8a6c0d9e7b5a4f6e8d2c1b"
+    SK_JWT = ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+              "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U")
+    SK_PRIVKEY = ("-----BEGIN RSA PRIVATE KEY-----\n"
+                  "MIIEowIBAAKCAQEA7fixturekeymaterial\n"
+                  "-----END RSA PRIVATE KEY-----")
+    SECRET_ENV = "env-secret-value-12345"
+    # No recognisable prefix and never in the environment: only the
+    # configured-provider-key path (extra_values) can catch this one.
+    PROVIDER_KEY = "provider-key-9f2c4b7a1e5d3f8a"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda *a: None)
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        self.tmp.cleanup()
+
+    def test_known_key_patterns_redacted(self):
+        for secret in (self.SK_ANT, self.SK_PROJ, self.SK_GH, self.SK_AWS,
+                       self.SK_SLACK, self.SK_GOOGLE, self.SK_HF,
+                       self.SK_JWT, self.SK_PRIVKEY):
+            text = la._redact_secrets("leaked value: " + secret)
+            self.assertNotIn(secret, text, secret[:12])
+            self.assertIn("[redacted]", text, secret[:12])
+
+    def test_secret_assignments_urls_and_queries_redacted(self):
+        cases = [
+            ('api_key = "hunter2-secret-value"',
+             'api_key = "[redacted]"'),
+            ("'token': 'abc12345-def67890'",
+             "'token': '[redacted]'"),
+            ("https://user:s3cret-pass-123@github.com/loophalt/hukix.git",
+             "https://user:[redacted]@github.com/loophalt/hukix.git"),
+            ("https://example.com/cb?token=abc12345def67890&x=1",
+             "https://example.com/cb?token=[redacted]&x=1"),
+        ]
+        for given, expected in cases:
+            self.assertEqual(la._redact_secrets(given), expected, given)
+
+    def test_code_with_env_get_is_left_alone(self):
+        # A secret-shaped name holding code, not a value, is not a leak.
+        line = 'password = os.environ.get("DB_PASSWORD")'
+        self.assertEqual(la._redact_secrets(line), line)
+        self.assertEqual(
+            la._redact_secrets("secret = calculate_hash()"),
+            "secret = calculate_hash()")
+
+    def test_env_value_and_provider_key_redacted(self):
+        text = ("env key %s and provider key %s"
+                % (self.SECRET_ENV, self.PROVIDER_KEY))
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            redacted = la._redact_secrets(text, [self.PROVIDER_KEY])
+        self.assertNotIn(self.SECRET_ENV, redacted)
+        self.assertNotIn(self.PROVIDER_KEY, redacted)
+        self.assertEqual(redacted.count("[redacted]"), 2)
+
+    def test_tool_result_redacted_before_entering_conversation(self):
+        # A leaked .env read and a shell dump: neither may reach the
+        # model-facing transcript, including the configured provider
+        # key, which is not in the environment and matches no pattern.
+        (self.root / ".env").write_text(
+            "OPENAI_API_KEY=%s\nPROVIDER_KEY=%s\n"
+            % (self.SK_ANT, self.PROVIDER_KEY), encoding="utf-8")
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "read_file", {"path": ".env"})]},
+            {"text": "done", "tool_calls": []},
+        ])
+        provider.api_key = self.PROVIDER_KEY
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "read the .env")
+        self.assertEqual(final, "done")
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertNotIn(self.SK_ANT, tool_results[0])
+        self.assertNotIn(self.PROVIDER_KEY, tool_results[0])
+        self.assertIn("[redacted]", tool_results[0])
+
+    def test_user_prompt_with_provider_key_is_redacted(self):
+        class RecordingProvider(ScriptedProvider):
+            def chat(self, system, messages):
+                self.seen = [dict(m) for m in messages]
+                return super().chat(system, messages)
+
+        provider = RecordingProvider([{"text": "ok", "tool_calls": []}])
+        provider.api_key = self.PROVIDER_KEY
+        messages = []
+        la.agent_turn(provider, self.ctx, messages,
+                      "my key is %s, use it" % self.PROVIDER_KEY)
+        self.assertNotIn(self.PROVIDER_KEY, messages[0]["content"])
+        self.assertIn("[redacted]", messages[0]["content"])
+        seen = " ".join(m.get("content", "") for m in provider.seen)
+        self.assertNotIn(self.PROVIDER_KEY, seen)
+
+    def test_spill_file_is_redacted(self):
+        spills = Path(tempfile.mkdtemp(prefix="nexvora-spills-"))
+        try:
+            ctx = la.Context(self.root, auto_yes=True,
+                             print_fn=lambda *a: None,
+                             max_tool_output_chars=100)
+            big = "filler text here\n%s\n%s" % (
+                self.SK_GH, "y" * 200)
+            (self.root / "big.txt").write_text(big, encoding="utf-8")
+            provider = ScriptedProvider([
+                {"text": "", "tool_calls": [
+                    call("1", "read_file", {"path": "big.txt"})]},
+                {"text": "done", "tool_calls": []},
+            ])
+            messages = []
+            with patch.object(la, "_session_dir", return_value=spills):
+                la.agent_turn(provider, ctx, messages, "read big.txt")
+            spilled = list((spills / "spills").glob("*.txt"))
+            self.assertEqual(len(spilled), 1)
+            content = spilled[0].read_text(encoding="utf-8")
+            self.assertNotIn(self.SK_GH, content)
+            self.assertIn("[redacted]", content)
+        finally:
+            shutil.rmtree(spills, ignore_errors=True)
+
+    def test_save_session_redacts_transcript_on_disk(self):
+        messages = [
+            {"role": "user", "content": "read the config"},
+            {"role": "tool", "name": "read_file",
+             "content": "api_key=%s" % self.SK_ANT},
+            {"role": "assistant", "content": "noted",
+             "tool_calls": [{"id": "t1", "name": "run_shell",
+                            "args": {"command": "echo %s"
+                                     % self.SECRET_ENV}}]},
+        ]
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            la.save_session("secret", messages, root=self.root)
+        # The caller's in-memory messages are untouched...
+        self.assertIn(self.SK_ANT, messages[1]["content"])
+        # ...but the file on disk carries no secret.
+        raw = (Path(self.tmp.name) / ".nexvora" / "sessions"
+               / "secret.json").read_text(encoding="utf-8")
+        self.assertNotIn(self.SK_ANT, raw)
+        self.assertNotIn(self.SECRET_ENV, raw)
+        self.assertIn("[redacted]", raw)
+        data = la.load_session_data("secret")
+        saved = " ".join(m.get("content", "")
+                         for m in data["messages"])
+        self.assertNotIn(self.SK_ANT, saved)
+        self.assertNotIn(self.SECRET_ENV, saved)
+
+    def test_export_redacts_file_and_shell_secrets(self):
+        data = {"messages": [
+            {"role": "user", "content": "show me the secrets"},
+            {"role": "assistant", "content": "Here they are.",
+             "tool_calls": [{"id": "t1", "name": "read_file",
+                            "args": {"path": ".env"}}]},
+            {"role": "tool", "tool_call_id": "t1", "name": "read_file",
+             "content": "GITHUB_TOKEN=%s" % self.SK_GH},
+            {"role": "assistant", "content": "And shell output.",
+             "tool_calls": [{"id": "t2", "name": "run_shell",
+                            "args": {"command": "env"}}]},
+            {"role": "tool", "tool_call_id": "t2", "name": "run_shell",
+             "content": "KEY=%s\nplain=ok" % self.SK_ANT},
+        ]}
+        with patch.dict(os.environ,
+                        {"MY_TEST_API_KEY": self.SECRET_ENV}):
+            text = la.render_session_markdown(data, name="work")
+        self.assertNotIn(self.SK_GH, text)
+        self.assertNotIn(self.SK_ANT, text)
+        self.assertIn("[redacted]", text)
+        self.assertIn("plain=ok", text)
+
+    def test_snapshot_label_redacted(self):
+        label = "check the key %s now" % self.SK_ANT
+        cp = self.ctx.snapshot_conversation([], label)
+        self.assertNotIn(self.SK_ANT, cp["label"])
+        self.assertIn("[redacted]", cp["label"])
+
+
 class _StubProvider:
     """Minimal provider stub for compaction tests."""
     name = "stub"
@@ -3774,6 +4116,183 @@ class TestMistralProvider(unittest.TestCase):
         self.assertEqual(prov.name, "mistral")
 
 
+class TestLocalProviderPresets(unittest.TestCase):
+    # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
+    # network: env is patched and urlopen / list_local_models stubbed.
+    EXPECTED = {
+        "ollama": ("http://localhost:11434/v1", "qwen2.5-coder",
+                   "OLLAMA_BASE_URL"),
+        "lmstudio": ("http://localhost:1234/v1", "local-model",
+                     "LMSTUDIO_BASE_URL"),
+        "llamacpp": ("http://localhost:8080/v1", "local-model",
+                     "LLAMACPP_BASE_URL"),
+        "vllm": ("http://localhost:8000/v1", "local-model",
+                 "VLLM_BASE_URL"),
+    }
+
+    def test_preset_defaults_and_no_key(self):
+        for name, (base_url, model, _env) in self.EXPECTED.items():
+            with self.subTest(preset=name), \
+                    patch.dict(os.environ, {}, clear=True):
+                prov = la.make_provider(name)
+            self.assertIsInstance(prov, la.OpenAIProvider)
+            self.assertEqual(prov.name, name)
+            self.assertEqual(prov.base_url, base_url)
+            self.assertEqual(prov.model, model)
+            # No key required: a dummy key fills the header.
+            self.assertEqual(prov.api_key, name)
+            self.assertEqual(prov.context_budget, la.LOCAL_CONTEXT_BUDGET)
+            self.assertIn(name, la.CONFIG_PROVIDERS)
+            self.assertEqual(la.PROVIDER_KEY_ENVS[name], ())
+
+    def test_preset_selected_by_config_value(self):
+        for name in self.EXPECTED:
+            _warnings, errors = la.validate_config_data(
+                {"provider": name})
+            self.assertEqual(errors, [], name)
+        _warnings, errors = la.validate_config_data(
+            {"provider": "lm-studio"})
+        self.assertTrue(any("provider" in e for e in errors), errors)
+
+    def test_explicit_settings_override_preset(self):
+        for name, (_base, _model, env_var) in self.EXPECTED.items():
+            with self.subTest(preset=name):
+                # OPENAI_BASE_URL beats the preset default.
+                with patch.dict(os.environ,
+                                {"OPENAI_BASE_URL": "http://generic:1/v1"},
+                                clear=True):
+                    prov = la.make_provider(name)
+                self.assertEqual(prov.base_url, "http://generic:1/v1")
+                # The per-preset env var beats OPENAI_BASE_URL.
+                with patch.dict(os.environ,
+                                {"OPENAI_BASE_URL": "http://generic:1/v1",
+                                 env_var: "http://specific:2/v1"},
+                                clear=True):
+                    prov = la.make_provider(name)
+                self.assertEqual(prov.base_url, "http://specific:2/v1")
+                # Model env beats the preset default; an explicit
+                # model beats the env.
+                with patch.dict(os.environ,
+                                {"NEXVORA_MODEL": "env-model"}, clear=True):
+                    self.assertEqual(la.make_provider(name).model,
+                                     "env-model")
+                    self.assertEqual(
+                        la.make_provider(name, "explicit-model").model,
+                        "explicit-model")
+
+    def test_unknown_preset_is_a_clean_error(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(la.ToolError) as ctx:
+                la.make_provider("lm-studio")
+        self.assertIn("unknown provider 'lm-studio'", str(ctx.exception))
+        self.assertIn("lmstudio", str(ctx.exception))
+
+    def test_parse_model_list(self):
+        self.assertEqual(
+            la._parse_model_list({"data": [{"id": "a"}, {"id": "b"},
+                                           {"id": "a"}, {"id": ""},
+                                           {"name": "c"}, "d", 7, None]}),
+            ["a", "b", "d"])
+        self.assertEqual(la._parse_model_list({"data": []}), [])
+        self.assertEqual(la._parse_model_list({}), [])
+        self.assertEqual(la._parse_model_list(["a"]), [])
+        self.assertEqual(la._parse_model_list(None), [])
+
+    def test_list_local_models_uses_models_endpoint(self):
+        seen = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"data": [{"id": "m1"}, {"id": "m2"}]}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            seen["method"] = req.get_method()
+            seen["timeout"] = timeout
+            return FakeResp()
+
+        with patch.object(la.urllib.request, "urlopen", fake_urlopen):
+            models, error = la.list_local_models(
+                "http://localhost:1234/v1/", "lmstudio")
+        self.assertEqual(models, ["m1", "m2"])
+        self.assertIsNone(error)
+        self.assertEqual(seen["url"], "http://localhost:1234/v1/models")
+        self.assertEqual(seen["method"], "GET")
+        self.assertLessEqual(seen["timeout"], 5.0)
+
+    def test_list_local_models_fails_gracefully(self):
+        def refuse(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+
+        with patch.object(la.urllib.request, "urlopen", refuse):
+            models, error = la.list_local_models("http://localhost:8000/v1")
+        self.assertEqual(models, [])
+        self.assertIn("could not list models", error)
+
+        class GarbageResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b"<html>not json</html>"
+
+        with patch.object(la.urllib.request, "urlopen",
+                          lambda req, timeout=None: GarbageResp()):
+            models, error = la.list_local_models("http://localhost:8080/v1")
+        self.assertEqual(models, [])
+        self.assertIn("could not list models", error)
+
+    def test_model_command_lists_discovered_models(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            with patch.dict(os.environ, {}, clear=True):
+                provider = la.make_provider("lmstudio")
+            session = la.ReplSession(provider, ctx, [], "system", {},
+                                     max_steps=40)
+
+            def run(line):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    result = la.handle_repl_command(line, session)
+                return result, out.getvalue()
+
+            with patch.object(la, "list_local_models",
+                              return_value=(["local-model", "other"],
+                                            None)) as listing:
+                result, out = run("/model")
+            self.assertTrue(result)
+            listing.assert_called_once_with(
+                "http://localhost:1234/v1", "lmstudio")
+            self.assertIn("Provider lmstudio, model local-model", out)
+            self.assertIn("local-model (current)", out)
+            self.assertIn("other", out)
+            # A discovered name switches like any /model argument.
+            result, out = run("/model other")
+            self.assertTrue(result)
+            self.assertEqual(provider.model, "other")
+            # Discovery failure is one line, not a crash.
+            with patch.object(
+                    la, "list_local_models",
+                    return_value=([], "could not list models from x: down")):
+                result, out = run("/model")
+            self.assertTrue(result)
+            self.assertIn("Provider lmstudio, model other", out)
+            self.assertIn("could not list models", out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestProviderCliSync(unittest.TestCase):
     def test_cli_provider_choices_match_config_providers(self):
         with open(la.__file__, encoding="utf-8") as f:
@@ -3809,6 +4328,9 @@ class TestProviderGuides(unittest.TestCase):
                        "nvidia/nemotron-3-ultra-550b-a55b:free"),
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
         "ollama": (None, "qwen2.5-coder"),
+        "lmstudio": (None, "local-model"),
+        "llamacpp": (None, "local-model"),
+        "vllm": (None, "local-model"),
     }
 
     def test_guide_covers_every_provider(self):
@@ -5376,6 +5898,290 @@ class TestShellHardening(unittest.TestCase):
             ["--allow-shell-env", "BAD-NAME", "do it"])
         self.assertEqual(rc, 2)
         self.assertIn("--allow-shell-env", err)
+
+
+class TestShellCompletions(unittest.TestCase):
+    """Shell completions (issue #45): `nexvora completions bash|zsh`
+    prints an installable script covering subcommands, flags, provider
+    names and saved session names."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-completions-")
+        self.home = os.path.join(self.tmp, "home")
+        sessions = os.path.join(self.home, ".nexvora", "sessions")
+        os.makedirs(sessions)
+        for name in ("alpha", "beta"):
+            Path(sessions, name + ".json").write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _bash_complete(self, words, cword):
+        """Run the generated bash script in a clean bash and drive the
+        completion function with the given words; return COMPREPLY."""
+        script = os.path.join(self.tmp, "comp.bash")
+        Path(script).write_text(la._bash_completions_script(),
+                                encoding="utf-8")
+        driver = os.path.join(self.tmp, "drive.sh")
+        Path(driver).write_text(
+            "source %s\n"
+            "COMP_WORDS=(%s)\n"
+            "COMP_CWORD=%d\n"
+            "COMPREPLY=()\n"
+            "_nexvora_complete\n"
+            "printf '%%s\\n' \"${COMPREPLY[@]}\"\n"
+            % (script, " ".join(words), cword), encoding="utf-8")
+        env = dict(os.environ, HOME=self.home)
+        proc = subprocess.run(["bash", driver], capture_output=True,
+                              text=True, timeout=30, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.split()
+
+    def test_bash_script_contains_live_cli_surface(self):
+        script = la._bash_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            self.assertIn(flag, script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn(provider, script, provider)
+        for word in ("completions", "config", "sessions", "export",
+                     "validate", "bash", "zsh"):
+            self.assertIn(word, script, word)
+        self.assertIn("complete -F _nexvora_complete hukix nexvora",
+                      script)
+
+    def test_zsh_script_contains_live_cli_surface(self):
+        script = la._zsh_completions_script()
+        for flag in la._completion_flags(la._build_main_parser()):
+            self.assertIn("'%s" % flag, script, flag)
+        for provider in sorted(la.CONFIG_PROVIDERS):
+            self.assertIn(provider, script, provider)
+        self.assertIn("_nexvora_sessions", script)
+        self.assertIn("compdef _nexvora hukix nexvora", script)
+
+    def test_bash_script_parses(self):
+        script = os.path.join(self.tmp, "comp.bash")
+        Path(script).write_text(la._bash_completions_script(),
+                                encoding="utf-8")
+        proc = subprocess.run(["bash", "-n", script], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_zsh_script_parses(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh not installed")
+        script = os.path.join(self.tmp, "comp.zsh")
+        Path(script).write_text(la._zsh_completions_script(),
+                                encoding="utf-8")
+        proc = subprocess.run(["zsh", "-n", script], capture_output=True,
+                              text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_bash_completes_subcommands_providers_and_sessions(self):
+        self.assertEqual(
+            self._bash_complete(["nexvora", ""], 1),
+            ["completions", "config", "sessions"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "--provider", ""], 2),
+            sorted(la.CONFIG_PROVIDERS))
+        self.assertEqual(
+            self._bash_complete(["nexvora", "--resume", ""], 2),
+            ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "sessions", ""], 2), ["export"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "sessions", "export", ""], 3),
+            ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "completions", ""], 2),
+            ["bash", "zsh"])
+        flags = self._bash_complete(["nexvora", "--"], 1)
+        self.assertIn("--provider", flags)
+        self.assertIn("--resume", flags)
+
+    def test_completions_subcommand(self):
+        for shell, marker in (("bash", "_nexvora_complete"),
+                              ("zsh", "_nexvora()")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["completions", shell])
+            self.assertEqual(rc, 0, shell)
+            self.assertIn(marker, out.getvalue(), shell)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                la.main(["completions", "fish"])
+        self.assertEqual(caught.exception.code, 2)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                la.main(["completions"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_completions_documented(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("completions", readme)
+        self.assertIn("nexvora completions bash", readme)
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        self.assertIn("`nexvora completions", reference)
+
+
+class TestAskUser(unittest.TestCase):
+    """ask_user (issue #21): structured clarifying questions mid-turn.
+
+    The REPL presents the question with 2-4 options plus free text and
+    returns the chosen answer as the tool result (so question and
+    answer land in the session transcript); one-shot/headless mode
+    picks no option, reports no user available and never reads input.
+    """
+
+    QUESTION = "Which database should the app use?"
+    OPTIONS = ["SQLite", "Postgres", "MySQL"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.prompts = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ctx(self, answers, interactive=True):
+        scripted = iter(answers)
+
+        def input_fn(prompt=""):
+            self.prompts.append(prompt)
+            return next(scripted)
+
+        return la.Context(self.root, input_fn=input_fn,
+                          print_fn=self.printed.append,
+                          interactive=interactive)
+
+    def test_repl_answer_by_number(self):
+        ctx = self._ctx(["2"])
+        result = la.run_tool(ctx, "ask_user",
+                             {"question": self.QUESTION,
+                              "options": self.OPTIONS})
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("1. SQLite", result)
+        self.assertIn("Answer: Postgres (option 2)", result)
+        # The user saw the question, the options and the free-text path.
+        shown = "\n".join(self.printed)
+        self.assertIn(self.QUESTION, shown)
+        self.assertIn("3. MySQL", shown)
+        self.assertIn("type your own answer", shown)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repl_free_text_answer(self):
+        ctx = self._ctx(["DuckDB, it is embedded"])
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Answer: DuckDB, it is embedded (free text)",
+                      result)
+        self.assertIn("Question: %s" % self.QUESTION, result)
+
+    def test_repl_invalid_answers_reprompt(self):
+        ctx = self._ctx(["9", "", "1"])
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Answer: SQLite (option 1)", result)
+        self.assertEqual(len(self.prompts), 3)
+        shown = "\n".join(self.printed)
+        self.assertIn("between 1 and 3", shown)
+
+    def test_repl_eof_never_hangs_and_picks_nothing(self):
+        def input_fn(prompt=""):
+            raise EOFError
+
+        ctx = la.Context(self.root, input_fn=input_fn,
+                         print_fn=self.printed.append, interactive=True)
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("Answer: (none", result)
+        self.assertIn("no option was chosen", result)
+
+    def test_headless_fallback_reads_no_input(self):
+        def input_fn(prompt=""):
+            raise AssertionError("headless ask_user must not read input")
+
+        # interactive defaults to False: one-shot/headless contexts.
+        ctx = la.Context(self.root, input_fn=input_fn,
+                         print_fn=self.printed.append)
+        self.assertFalse(ctx.interactive)
+        result = la.run_tool(ctx, "ask_user",
+                             {"question": self.QUESTION,
+                              "options": self.OPTIONS})
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("2. Postgres", result)
+        self.assertIn("no user available", result)
+        self.assertIn("no option was chosen", result)
+        self.assertNotIn("Answer: Postgres", result)
+
+    def test_question_and_answer_land_in_transcript(self):
+        ctx = self._ctx(["2"])
+        provider = ScriptedProvider([
+            {"text": "Need a decision first.", "tool_calls": [
+                call("1", "ask_user", {"question": self.QUESTION,
+                                       "options": self.OPTIONS})]},
+            {"text": "Using Postgres.", "tool_calls": []},
+        ])
+        messages = []
+        final = la.agent_turn(provider, ctx, messages, "build the app")
+        self.assertEqual(final, "Using Postgres.")
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertIn(self.QUESTION, tool_results[0])
+        self.assertIn("Answer: Postgres (option 2)", tool_results[0])
+
+    def test_validation_rejects_bad_shapes(self):
+        ctx = self._ctx(["1"])
+        for question, options in (
+                ("", self.OPTIONS), ("   ", self.OPTIONS),
+                (self.QUESTION, ["only one"]),
+                (self.QUESTION, ["a", "b", "c", "d", "e"]),
+                (self.QUESTION, "SQLite or Postgres"),
+                (self.QUESTION, ["SQLite", "  "]),
+                (self.QUESTION, ["SQLite", 42])):
+            with self.assertRaises(la.ToolError, msg=(question, options)):
+                la.tool_ask_user(ctx, question, options)
+        self.assertEqual(self.prompts, [])  # never prompted
+
+    def test_subagent_context_is_not_interactive(self):
+        ctx = self._ctx(["1"])
+        ctx.provider = object()
+        seen = {}
+
+        def fake_turn(provider, child, messages, task, **kwargs):
+            seen["interactive"] = child.interactive
+            return "child done"
+
+        with patch.object(la, "agent_turn", fake_turn):
+            self.assertEqual(la._run_child_agent(ctx, "task", 5),
+                             "child done")
+        self.assertFalse(seen["interactive"])
+
+    def test_main_wires_interactive_only_for_repl(self):
+        real_context = la.Context
+        for argv, expected in ((["do it"], False),
+                               (["--run-automations"], False),
+                               ([], True)):
+            seen = []
+
+            def factory(*args, **kwargs):
+                ctx = real_context(*args, **kwargs)
+                seen.append(ctx)
+                return ctx
+
+            with patch.object(la, "make_provider",
+                              return_value=_CompletingProvider()), \
+                    patch.object(la, "Context", factory), \
+                    patch("builtins.input", side_effect=EOFError):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = la.main(["--cwd", str(self.root)] + argv)
+            self.assertEqual(rc, 0, argv)
+            self.assertEqual(len(seen), 1, argv)
+            self.assertEqual(seen[0].interactive, expected, argv)
 
 
 if __name__ == "__main__":

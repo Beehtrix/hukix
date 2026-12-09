@@ -78,9 +78,20 @@ no key, for Ollama) is the only route.
 
 - A missing key fails before any network call, with the variable named:
   `error: GROQ_API_KEY is not set`.
-- An HTTP error from the provider surfaces as
-  `provider HTTP <code>: <response body>` — the body usually says
-  exactly what is wrong (bad key, no credits, unknown model).
+- A provider failure is classified into one kind — `auth`,
+  `rate-limit`, `context-overflow`, `model-not-found`, `network` or
+  `unknown` — and reported as one line with the concrete next step,
+  e.g. `provider error (auth): The provider rejected the API key.
+  Next step: Check the key for this provider (docs/providers.md) and
+  retry.` The classification comes from the HTTP status and the
+  provider's own error payload (Anthropic `authentication_error` /
+  `rate_limit_error`, OpenAI `context_length_exceeded` /
+  `insufficient_quota`, Gemini `RESOURCE_EXHAUSTED`), so the same
+  failure reads the same way on every provider.
+- A `context-overflow` is special: the turn compacts the conversation
+  and retries the call once instead of stopping at a dead end. If the
+  transcript is too short to compact, the error tells you to run
+  `/compact` and retry.
 - Transient failures (HTTP 429 and 5xx, network errors) are retried
   with exponential backoff, honouring the provider's `Retry-After`
   header when it sends one. Other 4xx errors are not retried: they need

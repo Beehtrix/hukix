@@ -3040,7 +3040,21 @@ class TestSiteInfo(unittest.TestCase):
                                          ctype="text/plain")
             raise AssertionError("unexpected fetch: %s" % url)
 
-        with patch.object(la.urllib.request, "urlopen", fake):
+        # _fetch_raw fetches through an opener built with
+        # build_opener(_SSRFRedirectHandler()) and pre-checks DNS via
+        # socket.getaddrinfo, so stub both the same way _profile does —
+        # patching urlopen alone no longer intercepts the fetch.
+        fake_infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                       ("93.184.216.34", 443))]
+
+        class _FakeOpener:
+            def open(self, req, timeout=30):
+                return fake(req, timeout=timeout)
+
+        with patch.object(la.urllib.request, "build_opener",
+                          lambda *handlers: _FakeOpener()), \
+                patch.object(la.socket, "getaddrinfo",
+                             return_value=fake_infos):
             out = la.tool_site_info(self.ctx, "https://example.com")
         self.assertIn("sitemap URLs: 4", out)
         pages = out[out.index("Pages (from sitemap)"):]

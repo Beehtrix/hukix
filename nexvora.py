@@ -123,6 +123,7 @@ MAX_READ_FILE_BYTES = 1_048_576
 MAX_READ_MANY_FILES = 20  # files per read_many_files call
 READ_FILE_CHUNK_SIZE = 8192
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
+PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
 
 
 class ToolError(Exception):
@@ -4367,7 +4368,7 @@ class ProviderError(ToolError):
         super().__init__(format_provider_error(self.kind, self.detail))
 
 
-def _http_json(url, payload, headers, timeout=300, retries=3):
+def _http_json(url, payload, headers, timeout=300, retries=3, budget=None):
     """POST JSON with retry on transient failures (429 / 5xx / network).
 
     Backoff: 1s, 2s, 4s between attempts, raised to the server's
@@ -4378,11 +4379,24 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
     auth / rate-limit / context-overflow / model-not-found / network /
     unknown (see classify_provider_error) with the next step in the
     message.
+
+    Bounded stall: `budget` (seconds, default PROVIDER_CALL_BUDGET) is an
+    overall deadline across every attempt and backoff of this call. Each
+    attempt's socket timeout is clipped to the time left, and no retry is
+    started or slept for once the deadline has passed, so a black-holed
+    endpoint fails within about `budget` seconds instead of
+    (retries + 1) x timeout plus backoff.
     """
+    if budget is None:
+        budget = PROVIDER_CALL_BUDGET
+    deadline = time.monotonic() + budget
     last_err = None
     debug_log("provider request", "POST %s headers=%s"
               % (url, ",".join(sorted(headers))))
     for attempt in range(retries + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and last_err is not None:
+            break
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json",
@@ -4390,7 +4404,8 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
         retry_after = None
         reason = "network error"
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=max(0.001, min(timeout, remaining))) as resp:
                 try:
                     data = json.loads(resp.read().decode("utf-8"))
                 except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -4422,6 +4437,10 @@ def _http_json(url, payload, headers, timeout=300, retries=3):
                 "network", "provider unreachable: %s" % e.reason)
         if attempt < retries:
             delay = _retry_delay(attempt, retry_after)
+            if time.monotonic() + delay >= deadline:
+                _retry_log("no retry: call budget of %.0fs exhausted (%s)"
+                           % (budget, reason))
+                break
             _retry_log("retry %d/%d after %.2fs (%s)"
                        % (attempt + 1, retries, delay, reason))
             time.sleep(delay)

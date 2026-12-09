@@ -87,6 +87,18 @@ Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
 130 interrupted) and `--json` output are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
+Shell completions cover subcommands, flags, provider names and saved
+session names (for `--resume` and `sessions export`):
+
+```bash
+eval "$(nexvora completions bash)"   # bash: add to ~/.bashrc to keep it
+eval "$(nexvora completions zsh)"    # zsh: add to ~/.zshrc, after compinit
+```
+
+The scripts complete both `hukix` and `nexvora`. For zsh you can also
+save the output as `_nexvora` in a directory on `$fpath` and run
+`compinit`.
+
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (provider/model diagnostics), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
@@ -256,7 +268,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 371 tests, no network or API key —
+python3 -m unittest tests.selftest   # 378 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

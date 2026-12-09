@@ -22,6 +22,15 @@
   changes. 11 new selftests run each recipe as a real subprocess
   (361 total).
 
+- Shell completions for bash and zsh (fixes #45). `nexvora completions
+  bash|zsh` prints an installable script completing subcommands, flags,
+  provider names and saved session names (`--resume`, `sessions
+  export`); the flag lists are derived from the live argument parsers,
+  so a flag added in code shows up in the scripts without a second
+  edit. Both scripts complete `hukix` and `nexvora`. 7 new selftests
+  drive the generated bash script in a clean shell and syntax-check the
+  zsh script (378 total).
+
 - Automations keep their last 50 runs with timing, outcome, steps, token
   usage, and a summary. Use `list_automations` to see the last outcome or
   pass `history_for` to view a job's recorded runs (fixes #99).

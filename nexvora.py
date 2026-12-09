@@ -26,6 +26,7 @@ Usage:
   nexvora                             # interactive session
   nexvora "add a login form"          # one-shot task
   nexvora --yes "..."                 # auto-approve shell commands
+  nexvora --no-network "..."          # block outbound network for shell/web tools
   nexvora --system-prompt "You are terse." "..."      # replace the base prompt
   nexvora --append-system-prompt-file extra.md "..."  # extend it (after memory)
   nexvora --automate "check PRs every 15m"   # design + save an automation
@@ -283,7 +284,7 @@ TOOL_SPECS = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop.",
+        "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop. Secret-looking environment variables (API keys, tokens, passwords) are scrubbed from the command's environment unless the user allowlisted them by name; in --no-network mode the command runs with outbound network blocked where the platform supports it, and is refused where it cannot be blocked.",
         "properties": {
             "command": {"type": "string", "description": "The shell command to run"},
             "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a task id immediately (default false)"},
@@ -514,12 +515,180 @@ TOOL_SPECS = [
 ]
 
 
+# --------------------------------------------------------------------------
+# run_shell hardening (issue #14): environment scrubbing + --no-network
+#
+# Shell commands used to inherit the agent's full process environment,
+# so every provider API key in it was one `env` away from the model.
+# Child processes now get a scrubbed copy: variables whose names look
+# secret (a KEY / TOKEN / SECRET / PASSWORD / ... word in the name, or
+# a known credential-bearing name like DATABASE_URL) are removed unless
+# the user allowlisted that exact name — "shell_env_allowlist" in
+# .nexvora.json, or --allow-shell-env NAME (repeatable) on the CLI.
+# Non-secret variables (PATH, HOME, ...) pass through unchanged, and
+# project confinement is untouched. The scrub applies to every child
+# process the agent spawns — foreground and background shell, hooks,
+# the scanner, git, media tools and stdio MCP servers (whose explicit
+# per-server "env" entries are still applied on top, since the user
+# wrote those for that server).
+#
+# --no-network (or "no_network": true in .nexvora.json) additionally
+# blocks outbound network access for shell commands and hooks where
+# the platform supports it: a fresh network namespace via unshare(1)
+# on Linux, a sandbox-exec profile denying network operations on
+# macOS. Where neither mechanism works (Windows, a Linux host without
+# unshare or with user namespaces disabled, ...) the command is
+# REFUSED with an explanation instead of running with network access
+# while claiming otherwise. The web tools (read_url, web_search,
+# site_info), make_audio and remote MCP servers are refused/skipped
+# outright in this mode. What --no-network does NOT block: the model
+# provider call itself (that is how the agent runs — pair it with a
+# local provider such as Ollama for a fully offline run) and anything
+# the agent process itself does outside these paths.
+# --------------------------------------------------------------------------
+
+# A name is secret-looking when one of its underscore/dash separated
+# words is in this set: ANTHROPIC_API_KEY, GITHUB_TOKEN,
+# AWS_SECRET_ACCESS_KEY, SSH_AUTH_SOCK and DB_PASSWORD all match,
+# while MONKEY, KEYBOARD_LAYOUT and AUTHOR do not.
+_SECRET_ENV_WORDS = {"KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+                     "CREDENTIAL", "CREDENTIALS", "AUTH", "PRIVATE",
+                     "SESSION", "COOKIE", "BEARER"}
+# Credential-bearing names whose words do not give them away (a
+# database/queue URL commonly embeds a password).
+_KNOWN_SECRET_ENV = {"DATABASE_URL", "REDIS_URL", "MONGODB_URI",
+                     "MONGO_URL", "AMQP_URL", "CELERY_BROKER_URL",
+                     "SENTRY_DSN"}
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _is_secret_env_name(name):
+    """True when an environment variable name looks like a secret."""
+    upper = str(name).upper()
+    if upper in _KNOWN_SECRET_ENV:
+        return True
+    return bool(set(re.split(r"[^A-Z0-9]+", upper)) & _SECRET_ENV_WORDS)
+
+
+def scrubbed_env(allowlist=None, environ=None):
+    """Copy of the environment with secret-looking variables removed.
+
+    Names in `allowlist` (exact names, matched case-insensitively so
+    the same config works on Windows) are kept even when they look
+    secret — that is the user's explicit override. Everything else
+    passes through unchanged.
+    """
+    allowed = {str(name).upper() for name in (allowlist or [])}
+    source = os.environ if environ is None else environ
+    return {name: value for name, value in source.items()
+            if name.upper() in allowed or not _is_secret_env_name(name)}
+
+
+def _child_env(ctx):
+    """Scrubbed environment for a child process spawned for `ctx`."""
+    return scrubbed_env(getattr(ctx, "shell_env_allowlist", None))
+
+
+def _ctx_no_network(ctx):
+    return bool(getattr(ctx, "no_network", False))
+
+
+def _require_network(ctx, tool):
+    """Refuse an outbound-network tool in --no-network mode."""
+    if _ctx_no_network(ctx):
+        raise ToolError(
+            "%s is disabled in --no-network mode: outbound network "
+            "access is blocked for this run" % tool)
+
+
+# Probed once per process: the argv prefix that runs a command with
+# outbound network blocked, or None when this platform cannot. The
+# sentinel distinguishes "not probed yet" from a probed None.
+_NO_NETWORK_PREFIX_UNSET = object()
+_no_network_prefix_cache = _NO_NETWORK_PREFIX_UNSET
+
+
+def _probe_no_network_prefix():
+    if sys.platform.startswith("linux"):
+        unshare = shutil.which("unshare")
+        if not unshare:
+            return None
+        # -n alone needs privilege or a permissive sysctl; -rn adds a
+        # user namespace (the command then sees uid 0 inside it, mapped
+        # to the real user outside) and works unprivileged where user
+        # namespaces are allowed. Prefer -n, fall back to -rn, and
+        # verify by actually running `true` under each — an unshare
+        # binary that exists but is blocked by policy must not be
+        # reported as enforcement.
+        for flags in ("-n", "-rn"):
+            try:
+                proc = subprocess.run([unshare, flags, "true"],
+                                      capture_output=True, timeout=10,
+                                      env=scrubbed_env())
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                return [unshare, flags]
+        return None
+    if sys.platform == "darwin":
+        sandbox = shutil.which("sandbox-exec")
+        if not sandbox:
+            return None
+        profile = "(version 1) (allow default) (deny network*)"
+        try:
+            proc = subprocess.run([sandbox, "-p", profile, "/usr/bin/true"],
+                                  capture_output=True, timeout=10,
+                                  env=scrubbed_env())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode == 0:
+            return [sandbox, "-p", profile]
+        return None
+    return None
+
+
+def _no_network_prefix():
+    """Argv prefix enforcing --no-network, or None when unsupported."""
+    global _no_network_prefix_cache
+    if _no_network_prefix_cache is _NO_NETWORK_PREFIX_UNSET:
+        _no_network_prefix_cache = _probe_no_network_prefix()
+    return _no_network_prefix_cache
+
+
+def _shell_invocation(ctx, command):
+    """(argv_or_command, shell) for running `command` under `ctx`.
+
+    Normally the command string with shell=True, exactly as before.
+    In --no-network mode an argv list wrapping /bin/sh -c in the
+    platform's network block; when the platform cannot block, raise
+    ToolError so the command is refused rather than run online.
+    """
+    if not _ctx_no_network(ctx):
+        return command, True
+    prefix = _no_network_prefix()
+    if not prefix:
+        raise ToolError(
+            "refusing to run this command: --no-network is on, but "
+            "outbound network access cannot be blocked on this "
+            "platform (%s) — no working unshare network namespace "
+            "(Linux) or sandbox-exec (macOS). The command was NOT "
+            "run. Re-run without --no-network to allow it."
+            % sys.platform)
+    shell = "/bin/sh" if os.path.exists("/bin/sh") else shutil.which("sh")
+    if not shell:
+        raise ToolError(
+            "refusing to run this command: --no-network is on and no "
+            "POSIX shell was found to wrap. The command was NOT run.")
+    return prefix + [shell, "-c", command], False
+
+
 class Context:
     def __init__(self, root, auto_yes=False, scanner=None, input_fn=None, print_fn=None,
                  shell_timeout=300, plan_mode=False, allow_shell=None, hooks=None,
                  depth=0, provider=None, system_prompt=None,
                  append_system_prompt=None, require_prior_read=True,
-                 max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS):
+                 max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+                 shell_env_allowlist=None, no_network=False):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -528,6 +697,11 @@ class Context:
         self.shell_timeout = shell_timeout
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
+        # run_shell hardening (issue #14): exact env names the user
+        # allowlisted past the secret scrub, and the --no-network
+        # run mode. Sub-agents inherit both (see _run_child_agent).
+        self.shell_env_allowlist = list(shell_env_allowlist or [])
+        self.no_network = bool(no_network)
         self.hooks = dict(hooks or {})
         # Permission rules (issue #6): cached by _permission_rules with
         # the file's mtime, so edits to .nexvora/permissions.json take
@@ -1750,6 +1924,7 @@ def fetch_url_text(url, max_chars=12000):
 
 
 def tool_read_url(ctx, url):
+    _require_network(ctx, "read_url")
     title, text, links, final_url = fetch_url_text(url)
     head = "URL: %s" % final_url
     if title:
@@ -1765,6 +1940,7 @@ def tool_web_search(ctx, query, limit=8):
     Key sources, in order: the YEP_API_KEY environment variable, or —
     inside the Muse environment — the user's connected Yep account.
     """
+    _require_network(ctx, "web_search")
     query = (query or "").strip()
     if not query:
         raise ToolError("web_search needs a non-empty query")
@@ -1868,6 +2044,7 @@ def _site_pages(base_url):
 
 def tool_site_info(ctx, url):
     """Full profile of a website from its homepage + sitemap + robots."""
+    _require_network(ctx, "site_info")
     raw, ctype, headers, final_url = _fetch_raw(url)
     if ctype not in ("text/html", "application/xhtml+xml"):
         raise ToolError("%s did not return an HTML page (got %s)" % (url, ctype))
@@ -2266,8 +2443,10 @@ def tool_run_shell(ctx, command, run_in_background=False):
         ctx.print_fn("[shell · allowlisted] %s" % command)
     if run_in_background:
         return _bg_start(ctx, command)
+    argv, use_shell = _shell_invocation(ctx, command)
     try:
-        proc = subprocess.run(command, shell=True, cwd=str(ctx.root),
+        proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
+                              env=_child_env(ctx),
                               capture_output=True, text=True, timeout=ctx.shell_timeout)
     except subprocess.TimeoutExpired:
         raise ToolError("command timed out after %ds" % ctx.shell_timeout)
@@ -2330,14 +2509,16 @@ def _bg_start(ctx, command):
     fd, outfile = tempfile.mkstemp(prefix="nexvora-bg-", suffix=".log")
     fh = os.fdopen(fd, "wb")
     try:
-        kwargs = {"shell": True, "cwd": str(ctx.root),
+        argv, use_shell = _shell_invocation(ctx, command)
+        kwargs = {"shell": use_shell, "cwd": str(ctx.root),
+                  "env": _child_env(ctx),
                   "stdout": fh, "stderr": subprocess.STDOUT}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             kwargs["start_new_session"] = True
-        proc = subprocess.Popen(command, **kwargs)
+        proc = subprocess.Popen(argv, **kwargs)
     except Exception:
         fh.close()
         try:
@@ -2481,7 +2662,8 @@ def tool_loophalt_scan(ctx, path="."):
             cmd = [sys.executable, scanner, "scan", str(target), "--json", tmp]
         else:
             cmd = [scanner, "scan", str(target), "--json", tmp]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(ctx.root))
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                              cwd=str(ctx.root), env=_child_env(ctx))
         if not Path(tmp).is_file() or Path(tmp).stat().st_size == 0:
             raise ToolError("scanner produced no report (exit %d): %s"
                             % (proc.returncode, (proc.stderr or proc.stdout or "")[:500]))
@@ -2543,7 +2725,9 @@ def _run_child_agent(ctx, task, steps, index=None):
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
                     depth=ctx.depth + 1, provider=provider,
-                    require_prior_read=ctx.require_prior_read)
+                    require_prior_read=ctx.require_prior_read,
+                    shell_env_allowlist=list(ctx.shell_env_allowlist),
+                    no_network=ctx.no_network)
     system = (SYSTEM_PROMPT + "\n\nYou are a SUB-AGENT handling one delegated "
               "sub-task. Work only on that sub-task, use tools as needed, and "
               "finish with a concise summary of what you found or did — that "
@@ -2632,6 +2816,7 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20):
 
 
 def tool_make_audio(ctx, text, out, voice=None):
+    _require_network(ctx, "make_audio")  # edge-tts is a cloud service
     engine = shutil.which("edge-tts")
     if not engine:
         return ("error: no TTS engine available — looked for `edge-tts` on PATH. "
@@ -2642,6 +2827,7 @@ def tool_make_audio(ctx, text, out, voice=None):
     if voice:
         cmd += ["--voice", voice]
     proc = subprocess.run(cmd, capture_output=True, text=True,
+                          env=_child_env(ctx),
                           timeout=max(ctx.shell_timeout, 120))
     if proc.returncode != 0 or not target.is_file():
         return "error: TTS failed: %s" % (proc.stderr.strip()[:400] or "no output file")
@@ -2673,7 +2859,8 @@ def tool_make_video(ctx, script_file, out):
         return "error: script file not found: %s" % script_file
     target = _resolve(ctx, out)
     cmd = cmd_prefix + ["build", "--script", str(script), "--out", str(target)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                          env=_child_env(ctx))
     tail = (proc.stdout.strip().splitlines() or [""])[-3:]
     if proc.returncode != 0 or not target.is_file():
         return "error: video build failed: %s" % (
@@ -3002,7 +3189,9 @@ def _run_hook(ctx, hook_name):
     if not cmd:
         return ""
     try:
-        proc = subprocess.run(cmd, shell=True, cwd=str(ctx.root),
+        argv, use_shell = _shell_invocation(ctx, cmd)
+        proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
+                              env=_child_env(ctx),
                               capture_output=True, text=True, timeout=60)
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         return "\n[hook %s exit %d] %s" % (hook_name, proc.returncode, out[:800]) if out \
@@ -3086,8 +3275,9 @@ def run_lifecycle_hook(ctx, event, payload):
     event_payload = dict(payload)
     event_payload.setdefault("hook_event_name", event)
     try:
+        argv, use_shell = _shell_invocation(ctx, cmd)
         proc = subprocess.run(
-            cmd, shell=True, cwd=str(ctx.root),
+            argv, shell=use_shell, cwd=str(ctx.root), env=_child_env(ctx),
             input=json.dumps(event_payload),
             capture_output=True, text=True, timeout=HOOK_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -3231,10 +3421,13 @@ class McpServer:
       down note includes.
     """
 
-    def __init__(self, name, command, env=None, timeout=None, print_fn=None):
+    def __init__(self, name, command, env=None, timeout=None, print_fn=None,
+                 env_allowlist=None, no_network=False):
         self.name = name
         self.command = command
         self.env = env
+        self.env_allowlist = list(env_allowlist or [])
+        self.no_network = bool(no_network)
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
         self.tools = []
@@ -3246,14 +3439,26 @@ class McpServer:
         self._start()
 
     def _start(self):
-        full_env = dict(os.environ)
+        # Scrubbed base environment (issue #14); the server's own
+        # configured "env" entries are applied on top, since the user
+        # wrote those for this server specifically.
+        full_env = scrubbed_env(self.env_allowlist)
         full_env.update(self.env or {})
+        command = list(self.command)
+        if self.no_network:
+            prefix = _no_network_prefix()
+            if not prefix:
+                raise ToolError(
+                    "--no-network is on, but outbound network access "
+                    "cannot be blocked on this platform (%s); MCP "
+                    "server %r was NOT started" % (sys.platform, self.name))
+            command = prefix + command
         self._stderr = open(self._stderr_path, "ab")
         try:
             # Own process group: shutdown can signal the server and any
             # children it spawned, without touching the agent itself.
             self.proc = subprocess.Popen(
-                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self._stderr, text=True, bufsize=1, env=full_env,
                 start_new_session=True)
         except Exception:
@@ -3815,7 +4020,8 @@ class McpHttpServer:
         return "closed"
 
 
-def connect_mcp_servers(config, print_fn=print):
+def connect_mcp_servers(config, print_fn=print, no_network=False,
+                        shell_env_allowlist=None):
     """Spawn every configured MCP server and register its tools.
 
     Returns the list of live McpServer/McpHttpServer objects. A server
@@ -3829,6 +4035,10 @@ def connect_mcp_servers(config, print_fn=print):
         cfg = cfg or {}
         server = None
         try:
+            if cfg.get("url") and no_network:
+                print_fn("MCP '%s': remote server skipped — "
+                         "--no-network is on" % name)
+                continue
             if cfg.get("url"):
                 server = McpHttpServer(
                     name, cfg["url"],
@@ -3838,7 +4048,9 @@ def connect_mcp_servers(config, print_fn=print):
             elif cfg.get("command"):
                 server = McpServer(name, cfg["command"], cfg.get("env"),
                                    timeout=cfg.get("timeout"),
-                                   print_fn=print_fn)
+                                   print_fn=print_fn,
+                                   env_allowlist=shell_env_allowlist,
+                                   no_network=no_network)
             else:
                 print_fn("MCP '%s': no command or url configured — skipped"
                          % name)
@@ -5035,7 +5247,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None):
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
-               "max_tool_output_chars"}
+               "max_tool_output_chars", "shell_env_allowlist", "no_network"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -5529,7 +5741,8 @@ Be specific and brief. Do not invent issues to fill the list: an honest "no find
 
 def _git(root, args):
     proc = subprocess.run(["git", "-C", str(root)] + args,
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, timeout=60,
+                          env=scrubbed_env())
     if proc.returncode != 0:
         raise ToolError("git %s failed: %s" % (args[0], proc.stderr.strip()[:300]))
     return proc.stdout
@@ -5563,7 +5776,8 @@ def run_review(provider, ctx, base=""):
             try:
                 out = subprocess.run(
                     [sys.executable, scanner, str(ctx.root / f)],
-                    capture_output=True, text=True, timeout=120)
+                    capture_output=True, text=True, timeout=120,
+                    env=_child_env(ctx))
                 if out.stdout.strip():
                     scan_notes.append("== %s ==\n%s" % (f, out.stdout.strip()[:1500]))
             except Exception:
@@ -5652,6 +5866,15 @@ def validate_config_data(data, path=".nexvora.json"):
         if not isinstance(value, list) or any(
                 not isinstance(item, str) or not item.strip() for item in value):
             error("allow_shell", "an array of non-empty strings", value)
+    if "shell_env_allowlist" in data:
+        value = data["shell_env_allowlist"]
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) or not _ENV_NAME_RE.match(item)
+                for item in value):
+            error("shell_env_allowlist",
+                  "an array of environment variable names", value)
+    if "no_network" in data and not isinstance(data["no_network"], bool):
+        error("no_network", "a boolean", data["no_network"])
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -6165,6 +6388,10 @@ def main(argv=None):
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")
+    ap.add_argument("--no-network", action="store_true",
+                    help="block outbound network access for shell commands, hooks and web tools where the platform supports it (Linux unshare / macOS sandbox-exec); shell commands are refused where it cannot be blocked. The model provider call itself is not blocked. Same effect as no_network: true in .nexvora.json")
+    ap.add_argument("--allow-shell-env", action="append", default=[], metavar="NAME",
+                    help="let shell commands see the named environment variable even though it looks secret (repeatable; adds to shell_env_allowlist in .nexvora.json). Secret-looking variables are scrubbed from child processes by default")
     ap.add_argument("--plan", action="store_true", help="start in plan mode (read-only until you approve a plan)")
     resume_group = ap.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", default=None, help="resume a saved session by name (default name: last)")
@@ -6203,6 +6430,12 @@ def main(argv=None):
               file=sys.stderr)
         return 2
 
+    bad_env_names = [name for name in ns.allow_shell_env
+                     if not _ENV_NAME_RE.match(name)]
+    if bad_env_names:
+        print("error: --allow-shell-env needs environment variable "
+              "names, got: %s" % ", ".join(bad_env_names), file=sys.stderr)
+        return 2
     try:
         cfg = load_config(ns.cwd)
     except ToolError as e:
@@ -6233,7 +6466,11 @@ def main(argv=None):
                   require_prior_read=cfg.get("require_prior_read", True),
                   max_tool_output_chars=int(
                       cfg.get("max_tool_output_chars")
-                      or DEFAULT_MAX_TOOL_OUTPUT_CHARS))
+                      or DEFAULT_MAX_TOOL_OUTPUT_CHARS),
+                  shell_env_allowlist=list(
+                      cfg.get("shell_env_allowlist") or [])
+                  + list(ns.allow_shell_env),
+                  no_network=bool(ns.no_network or cfg.get("no_network")))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
@@ -6264,15 +6501,18 @@ def main(argv=None):
     system = build_system_prompt(ctx)
     _debug_system_prompt(system)
 
-    mcp_servers = connect_mcp_servers(cfg)
+    mcp_servers = connect_mcp_servers(
+        cfg, no_network=ctx.no_network,
+        shell_env_allowlist=ctx.shell_env_allowlist)
     if mcp_servers:
         import atexit
         atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)
 
-    print("Nexvora %s — provider %s, model %s, project %s%s%s"
+    print("Nexvora %s — provider %s, model %s, project %s%s%s%s"
           % (VERSION, provider.name, provider.model, ctx.root,
              ", memory: " + mem_name if mem_name else "",
-             ", PLAN MODE" if ctx.plan_mode else ""),
+             ", PLAN MODE" if ctx.plan_mode else "",
+             ", NO-NETWORK" if ctx.no_network else ""),
           file=sys.stderr if json_mode else sys.stdout)
     # Lifecycle hook (issue #71): the session has started. A failing
     # hook warns once and never blocks startup.

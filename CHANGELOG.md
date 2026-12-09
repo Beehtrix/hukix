@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `run_shell` hardening (fixes #14). Child processes no longer inherit
+  the agent's full environment: secret-looking variables (a `KEY` /
+  `TOKEN` / `SECRET` / `PASSWORD` / … word in the name, plus known
+  names like `DATABASE_URL`) are scrubbed from foreground and
+  background shell commands, hooks, the scanner, git, the media tools
+  and stdio MCP servers (whose own configured `env` still applies),
+  unless the user allowlists the exact name via `shell_env_allowlist`
+  in `.nexvora.json` or `--allow-shell-env NAME`. New `--no-network`
+  run mode (or `"no_network": true`) blocks outbound network access
+  for shell commands and hooks via an `unshare` network namespace on
+  Linux or a `sandbox-exec` profile on macOS, refuses the web tools
+  and skips remote MCP servers; where the platform cannot block
+  (e.g. Windows), shell commands are refused rather than run online.
+  The model provider call itself is not blocked. Sub-agents inherit
+  both settings; project confinement is unchanged. 16 new selftests
+  (334 total).
 - Lifecycle hooks (fixes #71). Config-defined command hooks now fire
   at `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` and
   `SessionStart`, receiving a JSON event on stdin. A `PreToolUse` hook

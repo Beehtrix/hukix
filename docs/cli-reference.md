@@ -6,6 +6,7 @@
 nexvora                                       # interactive session
 nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
 nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+nexvora --no-network "fix the failing tests"  # shell/web tools cannot reach the network
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 nexvora --json "add a login form"             # one-shot with JSON output (below)
@@ -35,6 +36,8 @@ interactive session.
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
 | `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.nexvora.json`. |
+| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local provider (Ollama) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
+| `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.nexvora.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
 | `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
@@ -97,6 +100,8 @@ file with `nexvora config validate`.
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
 | `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
 | `allow_shell` | array of non-empty strings | `[]` | Shell command prefixes that are pre-approved without asking. |
+| `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
+| `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
 | `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number) | `{}` | MCP servers to connect to at startup. |
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
@@ -154,6 +159,36 @@ Sessions saved before provider/model/usage were recorded export with
 `unknown` / `not recorded` header fields. Token totals are reported
 as recorded; no dollar cost is shown, because the repo has no price
 table to compute one from.
+
+## Shell hardening: environment scrubbing and `--no-network`
+
+Child processes do not inherit the agent's full environment.
+Variables whose names look secret — a `KEY`, `TOKEN`, `SECRET`,
+`PASSWORD`, `PASSWD`, `CREDENTIAL(S)`, `AUTH`, `PRIVATE`, `SESSION`,
+`COOKIE` or `BEARER` word in the name (so `ANTHROPIC_API_KEY`,
+`GITHUB_TOKEN` and `SSH_AUTH_SOCK` match, but `MONKEY` and `AUTHOR`
+do not), plus known credential-bearing names such as `DATABASE_URL`
+— are removed before spawning foreground and background shell
+commands, hooks, the scanner, git, the media tools and stdio MCP
+servers. A stdio MCP server's own configured `env` entries are still
+applied, since you wrote those for that server. To let a command see
+one specific secret anyway (for example a test suite that needs
+`DATABASE_URL`), name it in `shell_env_allowlist` or pass
+`--allow-shell-env DATABASE_URL`. This is name-based scrubbing: a
+secret stored under an innocuous name is not detected.
+
+`--no-network` (or `no_network: true`) goes further: shell commands
+and hooks run with outbound network blocked — a fresh network
+namespace via `unshare -n` (falling back to `unshare -rn`, where the
+command sees uid 0 inside its user namespace) on Linux, or a
+`sandbox-exec` profile denying network operations on macOS. The web
+tools are refused and remote MCP servers are skipped; stdio MCP
+servers get the same network block as shell commands. Where the
+platform cannot block (Windows, or a Linux host without a working
+unshare), shell commands are refused with an explanation instead of
+running with network access. The model provider call itself is not
+blocked — that is how the agent runs — so use a local provider such
+as Ollama for a fully offline run.
 
 ## Conversation checkpoints
 

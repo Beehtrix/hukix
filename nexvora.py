@@ -403,6 +403,28 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "ask_user",
+        "description": ("Ask the user one structured clarifying question mid-turn, "
+                        "with 2-4 options to choose from (they may also type a "
+                        "free-text answer instead). Use it only when a decision "
+                        "is genuinely the user's and guessing could waste work. "
+                        "In one-shot/headless mode there is no user to answer: "
+                        "the tool returns at once saying so and picks no option, "
+                        "so proceed with your best judgement and state your "
+                        "assumption."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string",
+                             "description": "The clarifying question to present"},
+                "options": {"type": "array", "items": {"type": "string"},
+                            "minItems": 2, "maxItems": 4,
+                            "description": "2-4 answer options for the user to choose from"},
+            },
+            "required": ["question", "options"],
+        },
+    },
+    {
         "name": "loophalt_scan",
         "description": "Run the Loophalt security scanner on a file or directory inside the project and return its findings (rule ID, severity, file, line). Run this after writing or changing code, and fix critical/high findings before finishing.",
         "properties": {
@@ -694,12 +716,19 @@ class Context:
                  depth=0, provider=None, system_prompt=None,
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-                 shell_env_allowlist=None, no_network=False):
+                 shell_env_allowlist=None, no_network=False,
+                 interactive=False):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
         self.input_fn = input_fn or input
         self.print_fn = print_fn or print
+        # True only for the interactive REPL, where a user is present to
+        # answer ask_user (issue #21). One-shot/headless runs, reviews,
+        # automations and sub-agents stay False (the default), so
+        # ask_user degrades gracefully instead of blocking on input
+        # nobody will type. main() wires this from the run mode.
+        self.interactive = bool(interactive)
         self.shell_timeout = shell_timeout
         self.plan_mode = plan_mode
         self.allow_shell = list(allow_shell or [])
@@ -2792,6 +2821,73 @@ def tool_todo_write(ctx, items):
     return "\n".join(lines)
 
 
+def tool_ask_user(ctx, question, options):
+    """Ask the user one structured clarifying question (issue #21).
+
+    In the REPL the question and its 2-4 options are presented and the
+    user answers by number or with free text; an empty or out-of-range
+    numeric answer re-prompts, and EOF (closed stdin) ends the question
+    without an answer rather than hanging. In one-shot/headless mode
+    (ctx.interactive is False) no input is read at all: the result says
+    no user is available and no option was chosen. Either way the
+    result text carries the question, the options and the answer (or
+    its absence), so all three land in the session transcript as the
+    tool result.
+    """
+    if not isinstance(question, str) or not question.strip():
+        raise ToolError("ask_user needs a non-empty question")
+    if not isinstance(options, list) or not 2 <= len(options) <= 4:
+        raise ToolError("ask_user needs 2-4 options")
+    cleaned = []
+    for option in options:
+        if not isinstance(option, str) or not option.strip():
+            raise ToolError("ask_user options must be non-empty strings")
+        cleaned.append(option.strip())
+    question = question.strip()
+    lines = ["Question: %s" % question, "Options:"]
+    lines += ["  %d. %s" % (i, option)
+              for i, option in enumerate(cleaned, 1)]
+    if not getattr(ctx, "interactive", False):
+        lines.append("Answer: (none — no user available in "
+                     "one-shot/headless mode; no option was chosen. "
+                     "Proceed with your best judgement and state your "
+                     "assumption.)")
+        return "\n".join(lines)
+    ctx.print_fn("")
+    ctx.print_fn(question)
+    for i, option in enumerate(cleaned, 1):
+        ctx.print_fn("  %d. %s" % (i, option))
+    ctx.print_fn("  Or type your own answer.")
+    while True:
+        try:
+            answer = str(ctx.input_fn(
+                "Choose 1-%d or type your answer: " % len(cleaned))).strip()
+        except EOFError:
+            lines.append("Answer: (none — input closed before the user "
+                         "answered; no option was chosen.)")
+            return "\n".join(lines)
+        if not answer:
+            ctx.print_fn("Please enter a number (1-%d) or type your "
+                         "answer." % len(cleaned))
+            continue
+        numeric = re.fullmatch(r"(\d+)[.)]?", answer)
+        if numeric:
+            choice = int(numeric.group(1))
+            if not 1 <= choice <= len(cleaned):
+                ctx.print_fn("Please choose a number between 1 and %d, "
+                             "or type your answer." % len(cleaned))
+                continue
+            lines.append("Answer: %s (option %d)"
+                         % (cleaned[choice - 1], choice))
+            return "\n".join(lines)
+        for i, option in enumerate(cleaned, 1):
+            if answer.casefold() == option.casefold():
+                lines.append("Answer: %s (option %d)" % (option, i))
+                return "\n".join(lines)
+        lines.append("Answer: %s (free text)" % answer)
+        return "\n".join(lines)
+
+
 def _run_child_agent(ctx, task, steps, index=None):
     """Run one sub-agent turn in a fresh context (own messages, todos and
     checkpoint stack; same project, same provider). Returns its final
@@ -2810,7 +2906,11 @@ def _run_child_agent(ctx, task, steps, index=None):
                     depth=ctx.depth + 1, provider=provider,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
-                    no_network=ctx.no_network)
+                    no_network=ctx.no_network,
+                    # Sub-agents never prompt the user directly (issue
+                    # #21): ask_user in a child — possibly one of several
+                    # running concurrently — reports no user available.
+                    interactive=False)
     # Issue #137: children inherit the parent's --system-prompt /
     # --append-system-prompt overrides. Without overrides the child keeps
     # the built-in prompt, so default behaviour is unchanged.
@@ -3292,6 +3392,7 @@ TOOL_FUNCS = {
     "site_info": tool_site_info,
     "site_check": tool_site_check,
     "todo_write": tool_todo_write,
+    "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,
     "spawn_agent": tool_spawn_agent,
     "spawn_agents": tool_spawn_agents,
@@ -7060,7 +7161,15 @@ def main(argv=None):
                   shell_env_allowlist=list(
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
-                  no_network=bool(ns.no_network or cfg.get("no_network")))
+                  no_network=bool(ns.no_network or cfg.get("no_network")),
+                  # ask_user (issue #21) may prompt only in the REPL:
+                  # a one-shot prompt, --review, --automate,
+                  # --run-automations and --rewind are headless, so
+                  # they get the no-user-available fallback.
+                  interactive=(not ns.prompt and ns.review is None
+                               and ns.automate is None
+                               and not ns.run_automations
+                               and ns.rewind is None))
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)

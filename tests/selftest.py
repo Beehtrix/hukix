@@ -5843,5 +5843,164 @@ class TestShellCompletions(unittest.TestCase):
         self.assertIn("`nexvora completions", reference)
 
 
+class TestAskUser(unittest.TestCase):
+    """ask_user (issue #21): structured clarifying questions mid-turn.
+
+    The REPL presents the question with 2-4 options plus free text and
+    returns the chosen answer as the tool result (so question and
+    answer land in the session transcript); one-shot/headless mode
+    picks no option, reports no user available and never reads input.
+    """
+
+    QUESTION = "Which database should the app use?"
+    OPTIONS = ["SQLite", "Postgres", "MySQL"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.prompts = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ctx(self, answers, interactive=True):
+        scripted = iter(answers)
+
+        def input_fn(prompt=""):
+            self.prompts.append(prompt)
+            return next(scripted)
+
+        return la.Context(self.root, input_fn=input_fn,
+                          print_fn=self.printed.append,
+                          interactive=interactive)
+
+    def test_repl_answer_by_number(self):
+        ctx = self._ctx(["2"])
+        result = la.run_tool(ctx, "ask_user",
+                             {"question": self.QUESTION,
+                              "options": self.OPTIONS})
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("1. SQLite", result)
+        self.assertIn("Answer: Postgres (option 2)", result)
+        # The user saw the question, the options and the free-text path.
+        shown = "\n".join(self.printed)
+        self.assertIn(self.QUESTION, shown)
+        self.assertIn("3. MySQL", shown)
+        self.assertIn("type your own answer", shown)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_repl_free_text_answer(self):
+        ctx = self._ctx(["DuckDB, it is embedded"])
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Answer: DuckDB, it is embedded (free text)",
+                      result)
+        self.assertIn("Question: %s" % self.QUESTION, result)
+
+    def test_repl_invalid_answers_reprompt(self):
+        ctx = self._ctx(["9", "", "1"])
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Answer: SQLite (option 1)", result)
+        self.assertEqual(len(self.prompts), 3)
+        shown = "\n".join(self.printed)
+        self.assertIn("between 1 and 3", shown)
+
+    def test_repl_eof_never_hangs_and_picks_nothing(self):
+        def input_fn(prompt=""):
+            raise EOFError
+
+        ctx = la.Context(self.root, input_fn=input_fn,
+                         print_fn=self.printed.append, interactive=True)
+        result = la.tool_ask_user(ctx, self.QUESTION, self.OPTIONS)
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("Answer: (none", result)
+        self.assertIn("no option was chosen", result)
+
+    def test_headless_fallback_reads_no_input(self):
+        def input_fn(prompt=""):
+            raise AssertionError("headless ask_user must not read input")
+
+        # interactive defaults to False: one-shot/headless contexts.
+        ctx = la.Context(self.root, input_fn=input_fn,
+                         print_fn=self.printed.append)
+        self.assertFalse(ctx.interactive)
+        result = la.run_tool(ctx, "ask_user",
+                             {"question": self.QUESTION,
+                              "options": self.OPTIONS})
+        self.assertIn("Question: %s" % self.QUESTION, result)
+        self.assertIn("2. Postgres", result)
+        self.assertIn("no user available", result)
+        self.assertIn("no option was chosen", result)
+        self.assertNotIn("Answer: Postgres", result)
+
+    def test_question_and_answer_land_in_transcript(self):
+        ctx = self._ctx(["2"])
+        provider = ScriptedProvider([
+            {"text": "Need a decision first.", "tool_calls": [
+                call("1", "ask_user", {"question": self.QUESTION,
+                                       "options": self.OPTIONS})]},
+            {"text": "Using Postgres.", "tool_calls": []},
+        ])
+        messages = []
+        final = la.agent_turn(provider, ctx, messages, "build the app")
+        self.assertEqual(final, "Using Postgres.")
+        tool_results = [m["content"] for m in messages
+                        if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertIn(self.QUESTION, tool_results[0])
+        self.assertIn("Answer: Postgres (option 2)", tool_results[0])
+
+    def test_validation_rejects_bad_shapes(self):
+        ctx = self._ctx(["1"])
+        for question, options in (
+                ("", self.OPTIONS), ("   ", self.OPTIONS),
+                (self.QUESTION, ["only one"]),
+                (self.QUESTION, ["a", "b", "c", "d", "e"]),
+                (self.QUESTION, "SQLite or Postgres"),
+                (self.QUESTION, ["SQLite", "  "]),
+                (self.QUESTION, ["SQLite", 42])):
+            with self.assertRaises(la.ToolError, msg=(question, options)):
+                la.tool_ask_user(ctx, question, options)
+        self.assertEqual(self.prompts, [])  # never prompted
+
+    def test_subagent_context_is_not_interactive(self):
+        ctx = self._ctx(["1"])
+        ctx.provider = object()
+        seen = {}
+
+        def fake_turn(provider, child, messages, task, **kwargs):
+            seen["interactive"] = child.interactive
+            return "child done"
+
+        with patch.object(la, "agent_turn", fake_turn):
+            self.assertEqual(la._run_child_agent(ctx, "task", 5),
+                             "child done")
+        self.assertFalse(seen["interactive"])
+
+    def test_main_wires_interactive_only_for_repl(self):
+        real_context = la.Context
+        for argv, expected in ((["do it"], False),
+                               (["--run-automations"], False),
+                               ([], True)):
+            seen = []
+
+            def factory(*args, **kwargs):
+                ctx = real_context(*args, **kwargs)
+                seen.append(ctx)
+                return ctx
+
+            with patch.object(la, "make_provider",
+                              return_value=_CompletingProvider()), \
+                    patch.object(la, "Context", factory), \
+                    patch("builtins.input", side_effect=EOFError):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = la.main(["--cwd", str(self.root)] + argv)
+            self.assertEqual(rc, 0, argv)
+            self.assertEqual(len(seen), 1, argv)
+            self.assertEqual(seen[0].interactive, expected, argv)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

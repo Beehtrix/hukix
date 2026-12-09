@@ -156,7 +156,7 @@ Authorization headers are redacted from the log.
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
 | `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
-| `list_automations` | List automations with schedule, last run and next due |
+| `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
 | `use_skill` | Load a project skill's full instructions by name — skills live in `.nexvora/skills/` and are listed in the system prompt with a one-line description each |
 | `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
@@ -204,6 +204,11 @@ failure, so a broken job cannot hot-loop):
 ```bash
 */15 * * * *  cd /path/to/project && nexvora --run-automations
 ```
+
+Each automation spec keeps its 50 most recent runs, including start and
+finish times, outcome, stop reason, steps, token usage, and a short summary.
+Use `list_automations` for the latest outcome or pass `history_for` with
+a job name to see its recorded runs.
 
 Disabled jobs never run. With no model provider configured,
 `--automate` and `--run-automations` fail with a clear error and save

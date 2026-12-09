@@ -75,8 +75,9 @@ per-provider setup guides — where to get a key, which env vars each
 provider reads, default models, tool-calling/vision support, known
 limitations, and auth / rate-limit / model-not-found troubleshooting —
 are in [docs/providers.md](docs/providers.md). Inside a session,
-`/doctor` shows the provider and model in use and links back to that
-guide.
+`/doctor` runs the setup checkup (config, credential, endpoint, MCP
+servers, scanner) and links back to that guide; `nexvora doctor` runs
+the same checkup without starting a session.
 
 ## Use it
 
@@ -111,7 +112,7 @@ save the output as `_nexvora` in a directory on `$fpath` and run
 `compinit`.
 
 Inside a session: `/help` lists every command with a one-line
-description — `/doctor` (provider/model diagnostics), `/plan`,
+description — `/doctor` (setup checkup), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
@@ -302,7 +303,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 451 tests, no network or API key —
+python3 -m unittest tests.selftest   # 465 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

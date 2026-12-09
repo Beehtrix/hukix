@@ -113,7 +113,8 @@ save the output as `_nexvora` in a directory on `$fpath` and run
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (provider/model diagnostics), `/plan`,
 `/scan`, `/undo` (checkpoint rollback),
-`/save` / `/resume`, `/compact`, `/skills`, `/exit`. `/model` shows
+`/save` / `/resume`, `/sessions search <query>` (full-text search over
+saved sessions), `/compact`, `/skills`, `/exit`. `/model` shows
 the current model (with a local preset it also lists the models the
 runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
@@ -238,7 +239,10 @@ Disabled jobs never run. With no model provider configured,
 `--automate` and `--run-automations` fail with a clear error and save
 nothing — an automation is never fabricated.
 
-Sessions auto-save (`last`) and can be named; writes/edits snapshot to
+Sessions auto-save (`last`) and can be named; `nexvora sessions search <query>` (or `/sessions search <query>` in
+the REPL) searches message text across saved sessions and prints
+matching names with context snippets and the `--resume` command that
+reopens each one; writes/edits snapshot to
 a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
 model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks

@@ -102,6 +102,12 @@ TURN_MALFORMED_CALL = "malformed_call"
 # Issue #41: the run stopped because estimated spend reached the
 # --max-budget-usd cap. Reported like step_cap (exit code 3).
 TURN_BUDGET_CAP = "budget_cap"
+# Issue #56: the run stopped because cumulative session tokens reached
+# the --session-token-budget cap. Reported like budget_cap (exit 3).
+TURN_TOKEN_LIMIT = "token_limit"
+# Default fraction of the session token budget at which the user is
+# warned (issue #56); override with token_budget_warn_threshold.
+DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
 
 # Requeries: how many times a turn re-asks the model after a tool call
 # whose arguments were not valid JSON. The model gets a targeted correction
@@ -838,6 +844,12 @@ class Context:
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
         self.session_cost_usd = 0.0
+        # Session token budget (issue #56): set by agent_turn from its
+        # session_token_budget / token_budget_warn_threshold arguments
+        # so sub-agents can share the remaining budget. None = no cap.
+        self.session_token_budget = None
+        self.token_budget_warn_threshold = (
+            DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)
 
     @staticmethod
     def _registry_key(path):
@@ -3334,13 +3346,32 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None):
     parent_cap = getattr(ctx, "max_budget_usd", None)
     if parent_cap is not None:
         child_budget = max(0.0, parent_cap - ctx.session_cost_usd)
+    # Issue #56: same sharing for the session token budget — the child
+    # gets the tokens that are left, and its usage counts against the
+    # parent session afterwards (folded back below, like its spend).
+    child_token_budget = None
+    parent_token_budget = getattr(ctx, "session_token_budget", None)
+    if parent_token_budget is not None:
+        child_token_budget = max(
+            0, parent_token_budget
+            - (getattr(ctx, "usage_input", 0)
+               + getattr(ctx, "usage_output", 0)))
     try:
-        return agent_turn(provider, child, child_messages, task,
-                          max_steps=steps, system=system,
-                          max_budget_usd=child_budget)
+        return agent_turn(
+            provider, child, child_messages, task,
+            max_steps=steps, system=system,
+            max_budget_usd=child_budget,
+            session_token_budget=child_token_budget,
+            token_budget_warn_threshold=getattr(
+                ctx, "token_budget_warn_threshold",
+                DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD))
     finally:
         ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                 + getattr(child, "session_cost_usd", 0.0))
+        ctx.usage_input = (getattr(ctx, "usage_input", 0)
+                           + getattr(child, "usage_input", 0))
+        ctx.usage_output = (getattr(ctx, "usage_output", 0)
+                            + getattr(child, "usage_output", 0))
         # A child's background tasks die with the child, not with the
         # parent session (issue #17).
         finish_background_tasks(child)
@@ -3709,7 +3740,9 @@ def tool_remove_automation(ctx, name):
 
 
 def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
-                        max_budget_usd=None):
+                        max_budget_usd=None, session_token_budget=None,
+                        token_budget_warn_threshold=(
+                            DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)):
     """Execute every due automation once through the normal agent loop.
 
     Appends one line per run to .nexvora/automations/logs/<name>.log and
@@ -3728,9 +3761,12 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
         stats = {"steps": 0, "usage": {"input": 0, "output": 0},
                  "cost_usd": 0.0, "stop_reason": "error"}
         try:
-            final = agent_turn(provider, ctx, [], spec["task"],
-                               max_steps=max_steps, system=system, stats=stats,
-                               max_budget_usd=max_budget_usd)
+            final = agent_turn(
+                provider, ctx, [], spec["task"],
+                max_steps=max_steps, system=system, stats=stats,
+                max_budget_usd=max_budget_usd,
+                session_token_budget=session_token_budget,
+                token_budget_warn_threshold=token_budget_warn_threshold)
             status, summary = "ok", (final or "").strip()
             stats["stop_reason"] = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if stats["stop_reason"] != TURN_COMPLETED:
@@ -6459,7 +6495,9 @@ def _malformed_call_message(tc):
 
 
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
-               stats=None, max_budget_usd=None):
+               stats=None, max_budget_usd=None, session_token_budget=None,
+               token_budget_warn_threshold=(
+                   DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)):
     """Run one user turn (possibly many model/tool steps). Returns final text.
 
     Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
@@ -6478,9 +6516,20 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     distinct outcome "budget_cap" and the work done so far — messages
     and files — is preserved like any other stop. The cap is stored on
     the context so sub-agents can share the remaining budget.
+
+    ``session_token_budget`` (issue #56) is the same idea in tokens:
+    when the cumulative input+output usage on ``ctx.usage_input`` /
+    ``ctx.usage_output`` (restored on resume) reaches it, the turn
+    stops cleanly with the distinct outcome "token_limit". The user
+    is warned once per turn when usage crosses
+    ``token_budget_warn_threshold`` (a fraction of the budget,
+    default 0.8). Both are stored on the context so sub-agents can
+    share the remaining tokens.
     """
     ctx.provider = provider
     ctx.max_budget_usd = max_budget_usd
+    ctx.session_token_budget = session_token_budget
+    ctx.token_budget_warn_threshold = token_budget_warn_threshold
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
     # Lifecycle hook (issue #71): the prompt is submitted to the model
@@ -6503,6 +6552,29 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     usage_in = usage_out = 0
     turn_cost_usd = 0.0
     warned_80 = False
+    warned_token_budget = False
+
+    def _cumulative_tokens():
+        return (getattr(ctx, "usage_input", 0)
+                + getattr(ctx, "usage_output", 0))
+
+    def _maybe_warn_token_budget():
+        # Issue #56: warn once per turn when cumulative usage is at or
+        # past the warning threshold but still under the budget.
+        nonlocal warned_token_budget
+        if (session_token_budget is None or warned_token_budget
+                or not (0 < token_budget_warn_threshold < 1)):
+            return
+        used = _cumulative_tokens()
+        if (used >= token_budget_warn_threshold * session_token_budget
+                and used < session_token_budget):
+            warned_token_budget = True
+            ctx.print_fn(
+                "(token budget warning: %d of %d session tokens used "
+                "(%.0f%%) — warning threshold %g%% of the token budget)"
+                % (used, session_token_budget,
+                   100.0 * used / session_token_budget,
+                   100.0 * token_budget_warn_threshold))
     budget = _context_budget(provider)
     overflow_retried = False
     if os.environ.get("NEXVORA_DEBUG"):
@@ -6519,6 +6591,18 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                          "estimated spend $%.2f)"
                          % (max_budget_usd, ctx.session_cost_usd))
             break
+        # Issue #56: same pre-call stop for the session token budget
+        # (e.g. a resumed session already at the cap) — no call made.
+        # A session resumed past the warning threshold is warned here,
+        # before the call that might cross the budget itself.
+        if (session_token_budget is not None
+                and _cumulative_tokens() >= session_token_budget):
+            ctx.last_turn_outcome = TURN_TOKEN_LIMIT
+            ctx.print_fn("(stopped: session token budget of %d tokens "
+                         "reached — %d tokens used)"
+                         % (session_token_budget, _cumulative_tokens()))
+            break
+        _maybe_warn_token_budget()
         _guard_context(messages, budget)
         if _estimate_tokens(messages) > budget:
             _compact_context(provider, system or SYSTEM_PROMPT, messages,
@@ -6587,6 +6671,10 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             ctx.print_fn("(budget warning: estimated spend $%.2f is "
                          "80%% of the $%.2f cap)"
                          % (ctx.session_cost_usd, max_budget_usd))
+        # Issue #56: the token-budget warning fires here too; the stop
+        # itself happens at the end of the step (below), mirroring the
+        # spending cap.
+        _maybe_warn_token_budget()
         msg = {"role": "assistant", "content": resp["text"]}
         if resp["tool_calls"]:
             msg["tool_calls"] = resp["tool_calls"]
@@ -6639,11 +6727,30 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                          "estimated spend $%.2f)"
                          % (max_budget_usd, ctx.session_cost_usd))
             break
+        # Issue #56: the token budget stops the turn at the end of
+        # the step that crossed it — after that step's tool calls
+        # ran — instead of another provider call; it likewise wins
+        # over a malformed-call requery.
+        if (session_token_budget is not None
+                and _cumulative_tokens() >= session_token_budget):
+            ctx.last_turn_outcome = TURN_TOKEN_LIMIT
+            ctx.print_fn("(stopped: session token budget of %d tokens "
+                         "reached — %d tokens used)"
+                         % (session_token_budget, _cumulative_tokens()))
+            break
     else:
         ctx.last_turn_outcome = TURN_STEP_CAP
         ctx.print_fn("(stopped after %d steps)" % max_steps)
-    if usage_in or usage_out:
-        ctx.print_fn("[tokens: %d in / %d out]" % (usage_in, usage_out))
+    if usage_in or usage_out or session_token_budget is not None:
+        line = "[tokens: %d in / %d out" % (usage_in, usage_out)
+        if session_token_budget is not None:
+            # Issue #56: surface budget pressure in the per-turn line.
+            used = _cumulative_tokens()
+            line += (" — session %d/%d tokens (%.0f%% of token budget)"
+                     % (used, session_token_budget,
+                        100.0 * used / session_token_budget
+                        if session_token_budget else 100.0))
+        ctx.print_fn(line + "]")
     if max_budget_usd is not None:
         ctx.print_fn("[estimated spend: $%.4f this turn / $%.4f this "
                      "session — cap $%.2f]"
@@ -6659,7 +6766,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
-               "max_budget_usd"}
+               "max_budget_usd", "session_token_budget",
+               "token_budget_warn_threshold"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -8286,6 +8394,17 @@ def validate_config_data(data, path=".nexvora.json"):
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or value <= 0):
             error("max_budget_usd", "a positive number", value)
+    if "session_token_budget" in data:
+        value = data["session_token_budget"]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            error("session_token_budget", "a positive integer", value)
+    if "token_budget_warn_threshold" in data:
+        value = data["token_budget_warn_threshold"]
+        if (isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value < 1):
+            error("token_budget_warn_threshold",
+                  "a number greater than 0 and less than 1", value)
     if "auto_yes" in data and not isinstance(data["auto_yes"], bool):
         error("auto_yes", "a boolean", data["auto_yes"])
     if ("require_prior_read" in data
@@ -8836,7 +8955,9 @@ class ReplSession:
     """Mutable state for one interactive REPL session."""
 
     def __init__(self, provider, ctx, messages, system, commands, max_steps,
-                 max_budget_usd=None):
+                 max_budget_usd=None, session_token_budget=None,
+                 token_budget_warn_threshold=(
+                     DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)):
         self.provider = provider
         self.ctx = ctx
         self.messages = messages
@@ -8844,6 +8965,8 @@ class ReplSession:
         self.commands = commands
         self.max_steps = max_steps
         self.max_budget_usd = max_budget_usd
+        self.session_token_budget = session_token_budget
+        self.token_budget_warn_threshold = token_budget_warn_threshold
 
 
 def handle_repl_command(line, session, input_fn=None):
@@ -9333,7 +9456,7 @@ def _build_main_parser():
         prog="nexvora",
         description="Nexvora — terminal coding agent with the Loophalt security scanner built in.",
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
-                "2 usage or config error, 3 step/budget cap reached, "
+                "2 usage or config error, 3 step/budget/token cap reached, "
                 "130 interrupted (Ctrl-C). "
                 "With --json the same outcome is printed as a JSON object. "
                 "Full table: docs/cli-reference.md."))
@@ -9362,6 +9485,10 @@ def _build_main_parser():
     ap.add_argument("--max-steps", type=int, default=None, help="max model/tool steps per turn (default 40)")
     ap.add_argument("--max-budget-usd", type=float, default=None, metavar="USD",
                     help="hard spending cap in USD for the session: the run stops cleanly with outcome budget_cap (exit 3) when estimated spend reaches it; same effect as max_budget_usd in .nexvora.json")
+    ap.add_argument("--session-token-budget", type=int, default=None, metavar="N",
+                    help="hard cap on cumulative session input+output tokens: the run stops cleanly with outcome token_limit (exit 3) when usage reaches it, warning first at the warn threshold; same effect as session_token_budget in .nexvora.json")
+    ap.add_argument("--token-budget-warn-threshold", type=float, default=None, metavar="F",
+                    help="fraction of the session token budget (greater than 0, less than 1; default 0.8) at which to warn; same effect as token_budget_warn_threshold in .nexvora.json")
     ap.add_argument("--shell-timeout", type=int, default=None, help="shell command timeout in seconds (default 300)")
     ap.add_argument("--scanner", default=None, help="path to loophalt.py (or set LOOPHALT_SCANNER)")
     sp_group = ap.add_mutually_exclusive_group()
@@ -10248,6 +10375,35 @@ def main(argv=None):
             print("error: --max-budget-usd / max_budget_usd must be a "
                   "positive number", file=sys.stderr)
             return 2
+    # Issue #56: --session-token-budget beats the session_token_budget
+    # config key (a positive integer); --token-budget-warn-threshold
+    # beats token_budget_warn_threshold (a fraction in (0, 1), default
+    # 0.8). Invalid values are usage errors, like --max-budget-usd.
+    session_token_budget = (ns.session_token_budget
+                            if ns.session_token_budget is not None
+                            else cfg.get("session_token_budget"))
+    if session_token_budget is not None:
+        if (isinstance(session_token_budget, bool)
+                or not isinstance(session_token_budget, (int, float))
+                or int(session_token_budget) != session_token_budget
+                or session_token_budget <= 0):
+            print("error: --session-token-budget / session_token_budget "
+                  "must be a positive integer", file=sys.stderr)
+            return 2
+        session_token_budget = int(session_token_budget)
+    token_budget_warn_threshold = (
+        ns.token_budget_warn_threshold
+        if ns.token_budget_warn_threshold is not None
+        else cfg.get("token_budget_warn_threshold",
+                     DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD))
+    if (isinstance(token_budget_warn_threshold, bool)
+            or not isinstance(token_budget_warn_threshold, (int, float))
+            or not 0 < token_budget_warn_threshold < 1):
+        print("error: --token-budget-warn-threshold / "
+              "token_budget_warn_threshold must be a number greater "
+              "than 0 and less than 1", file=sys.stderr)
+        return 2
+    token_budget_warn_threshold = float(token_budget_warn_threshold)
     if ns.rewind is not None:
         # No provider needed: rewinding is a local restore + fork.
         if ns.prompt:
@@ -10319,8 +10475,11 @@ def main(argv=None):
         print(json.dumps(spec, indent=2))
         return 0
     if ns.run_automations:
-        ran = run_due_automations(provider, ctx, system=system, max_steps=max_steps,
-                                  max_budget_usd=max_budget_usd)
+        ran = run_due_automations(
+            provider, ctx, system=system, max_steps=max_steps,
+            max_budget_usd=max_budget_usd,
+            session_token_budget=session_token_budget,
+            token_budget_warn_threshold=token_budget_warn_threshold)
         if not ran:
             print("No automations due.")
         for r in ran:
@@ -10351,9 +10510,12 @@ def main(argv=None):
         exit_code = EXIT_OK
         final_text = ""
         try:
-            final_text = agent_turn(provider, ctx, messages, " ".join(ns.prompt),
-                                    max_steps=max_steps, system=system,
-                                    max_budget_usd=max_budget_usd)
+            final_text = agent_turn(
+                provider, ctx, messages, " ".join(ns.prompt),
+                max_steps=max_steps, system=system,
+                max_budget_usd=max_budget_usd,
+                session_token_budget=session_token_budget,
+                token_budget_warn_threshold=token_budget_warn_threshold)
             outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
             if outcome == TURN_STEP_CAP:
                 exit_code = EXIT_STEP_CAP
@@ -10361,6 +10523,10 @@ def main(argv=None):
                 # Issue #41: the budget cap shares the step cap's exit
                 # code (3) — the CLI contract already calls it the
                 # "step/budget cap" — and is a distinct outcome.
+                exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_TOKEN_LIMIT:
+                # Issue #56: the token limit likewise shares exit 3
+                # with its own distinct outcome.
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
@@ -10393,6 +10559,12 @@ def main(argv=None):
             print("error: stopped after reaching the $%.2f budget cap "
                   "(estimated spend $%.2f)"
                   % (max_budget_usd, ctx.session_cost_usd), file=sys.stderr)
+        elif outcome == TURN_TOKEN_LIMIT:
+            print("error: stopped after reaching the session token "
+                  "budget of %d tokens (%d tokens used)"
+                  % (session_token_budget,
+                     getattr(ctx, "usage_input", 0)
+                     + getattr(ctx, "usage_output", 0)), file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing"
                   % max_steps, file=sys.stderr)
@@ -10401,8 +10573,11 @@ def main(argv=None):
                   % MAX_REQUERIES, file=sys.stderr)
         return exit_code
 
-    session = ReplSession(provider, ctx, messages, system, commands, max_steps,
-                          max_budget_usd=max_budget_usd)
+    session = ReplSession(
+        provider, ctx, messages, system, commands, max_steps,
+        max_budget_usd=max_budget_usd,
+        session_token_budget=session_token_budget,
+        token_budget_warn_threshold=token_budget_warn_threshold)
     print("Interactive session. /help for commands.")
     while True:
         try:
@@ -10429,9 +10604,13 @@ def main(argv=None):
             continue
         ctx.agent = forced_agent
         try:
-            agent_turn(session.provider, ctx, session.messages, line,
-                       max_steps=session.max_steps, system=session.system,
-                       max_budget_usd=session.max_budget_usd)
+            agent_turn(
+                session.provider, ctx, session.messages, line,
+                max_steps=session.max_steps, system=session.system,
+                max_budget_usd=session.max_budget_usd,
+                session_token_budget=session.session_token_budget,
+                token_budget_warn_threshold=(
+                    session.token_budget_warn_threshold))
             save_session("last", session.messages, root=ctx.root,
                          checkpoints=ctx.conversation_checkpoints,
                          file_checkpoints=ctx.checkpoints,

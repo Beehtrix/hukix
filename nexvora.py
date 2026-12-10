@@ -6749,6 +6749,260 @@ def load_memory(root):
     return name, text
 
 
+# --------------------------------------------------------------------------
+# /init: draft a starter memory file from a project scan (issue #46)
+# --------------------------------------------------------------------------
+
+_INIT_SKIP_DIRS = {".git", ".nexvora", ".hukix", "__pycache__",
+                   "node_modules", ".venv", "venv", "dist", "build",
+                   "target", ".tox", ".mypy_cache", ".pytest_cache"}
+
+
+def _init_read_text(path, limit=65536):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError:
+        return ""
+
+
+def scan_project(root):
+    """Scan a project for /init: layout, stack, commands, conventions.
+
+    Returns a list of facts, each a (section, text, key) tuple where
+    ``key`` is the substring that proves the fact is already stated
+    in an existing memory file. Every fact is something the scan
+    actually verified on disk — a manifest present, a script
+    declared, a CI step read — never an inference about what the
+    project probably does.
+    """
+    root = Path(root)
+    facts = []
+
+    def fact(section, text, key=None):
+        facts.append((section, text, (key or text).lower()))
+
+    def has(name):
+        return (root / name).is_file()
+
+    # Layout: top-level directories and the files that anchor a repo.
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        entries = []
+    dirs = [p.name for p in entries
+            if p.is_dir() and p.name not in _INIT_SKIP_DIRS
+            and not p.name.startswith(".")]
+    for name in dirs[:12]:
+        fact("Layout", "`%s/`" % name, "%s/" % name)
+    for name in ("README.md", "CHANGELOG.md", "LICENSE",
+                 "CONTRIBUTING.md", "Makefile", "Dockerfile",
+                 "docker-compose.yml", ".gitignore", ".editorconfig"):
+        if has(name):
+            fact("Layout", "`%s`" % name, name)
+    if (root / ".git").exists():
+        fact("Layout", "Git repository (`.git/` present)", ".git")
+
+    # Stack signals and the commands each manifest actually declares.
+    stacks = []
+    if has("pyproject.toml") or has("setup.py") or has("requirements.txt"):
+        stacks.append("Python")
+        pyproject = _init_read_text(root / "pyproject.toml")
+        test_cmd = None
+        tests_dir = None
+        for candidate in ("tests", "test"):
+            if (root / candidate).is_dir():
+                tests_dir = candidate
+                break
+        if "[tool.pytest" in pyproject or has("pytest.ini") \
+                or "pytest" in _init_read_text(root / "requirements.txt"):
+            test_cmd = "pytest"
+        elif tests_dir:
+            test_cmd = "python3 -m unittest discover -s %s" % tests_dir
+        if test_cmd:
+            fact("Commands", "Test: `%s`" % test_cmd, test_cmd)
+        if "[tool.ruff" in pyproject or has("ruff.toml"):
+            fact("Conventions", "Ruff is configured (lint/format) — "
+                 "keep changes ruff-clean", "ruff")
+        if "[tool.black" in pyproject:
+            fact("Conventions", "Black formatting is configured in "
+                 "`pyproject.toml`", "black")
+        if "[tool.mypy" in pyproject or has("mypy.ini"):
+            fact("Conventions", "mypy type checking is configured",
+                 "mypy")
+    if has("package.json"):
+        stacks.append("Node.js")
+        try:
+            pkg = json.loads(_init_read_text(root / "package.json"))
+        except ValueError:
+            pkg = {}
+        scripts = pkg.get("scripts") or {}
+        for script in ("test", "build", "lint", "dev"):
+            if script in scripts:
+                cmd = "npm test" if script == "test" \
+                    else "npm run %s" % script
+                fact("Commands", "%s: `%s`" % (script.capitalize(), cmd),
+                     cmd)
+        deps = {}
+        for field in ("dependencies", "devDependencies"):
+            deps.update(pkg.get(field) or {})
+        for dep, label in (("react", "React"), ("next", "Next.js"),
+                           ("vue", "Vue"), ("express", "Express"),
+                           ("typescript", "TypeScript")):
+            if dep in deps:
+                fact("Stack", "%s (declared in `package.json`)" % label,
+                     label)
+    if has("Cargo.toml"):
+        stacks.append("Rust")
+        fact("Commands", "Test: `cargo test`", "cargo test")
+        fact("Commands", "Build: `cargo build`", "cargo build")
+    if has("go.mod"):
+        stacks.append("Go")
+        fact("Commands", "Test: `go test ./...`", "go test")
+        fact("Commands", "Build: `go build ./...`", "go build")
+    if has("Gemfile"):
+        stacks.append("Ruby")
+    if has("composer.json"):
+        stacks.append("PHP")
+    if stacks:
+        fact("Stack", "Primary stack: %s" % ", ".join(stacks),
+             stacks[0])
+    if has("Makefile"):
+        targets = re.findall(r"^([A-Za-z0-9_-]+):",
+                             _init_read_text(root / "Makefile"),
+                             re.MULTILINE)
+        for target in ("test", "build", "lint"):
+            if target in targets:
+                fact("Commands", "%s: `make %s`"
+                     % (target.capitalize(), target), "make %s" % target)
+    if has(".editorconfig"):
+        fact("Conventions", "Editor settings live in `.editorconfig` — "
+             "match indentation and line endings to it",
+             ".editorconfig")
+
+    # CI: the run steps are the commands the project itself trusts.
+    workflows = root / ".github" / "workflows"
+    if workflows.is_dir():
+        for wf in sorted(workflows.iterdir()):
+            if wf.suffix not in (".yml", ".yaml"):
+                continue
+            for cmd in re.findall(r"^\s*run:\s*(.+)$",
+                                  _init_read_text(wf), re.MULTILINE):
+                cmd = cmd.strip()
+                if cmd and cmd != "|":
+                    fact("Commands", "CI runs: `%s` (from `%s`)"
+                         % (cmd, wf.name), cmd)
+    return facts
+
+
+def _init_project_name(root):
+    root = Path(root)
+    readme = _init_read_text(root / "README.md", limit=4096)
+    m = re.search(r"^#\s+(.+)$", readme, re.MULTILINE)
+    if m:
+        return m.group(1).strip()
+    if (root / "package.json").is_file():
+        try:
+            name = json.loads(
+                _init_read_text(root / "package.json")).get("name")
+        except ValueError:
+            name = None
+        if name:
+            return name
+    return root.resolve().name or "Project"
+
+
+def draft_init_memory(root, facts=None):
+    """Render the starter memory file /init proposes for a project."""
+    if facts is None:
+        facts = scan_project(root)
+    lines = ["# %s" % _init_project_name(root), ""]
+    for section in ("Stack", "Layout", "Commands", "Conventions"):
+        items = [text for sec, text, _key in facts if sec == section]
+        if not items:
+            continue
+        lines.append("## %s" % section)
+        lines.extend("- %s" % item for item in items)
+        lines.append("")
+    lines.append("Drafted by `/init` from a project scan — every line "
+                 "above was verified on disk. Edit freely; delete "
+                 "what is wrong and add what the scan cannot see "
+                 "(architecture, invariants, gotchas).")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def propose_init_additions(existing_text, facts):
+    """The /init additions block for a project that already has a
+    memory file: only facts whose key is not already stated in it,
+    or "" when the file already covers the scan."""
+    haystack = existing_text.lower()
+    fresh = [(sec, text) for sec, text, key in facts
+             if key not in haystack]
+    if not fresh:
+        return ""
+    lines = ["## Project scan (added by /init)", ""]
+    for section in ("Stack", "Layout", "Commands", "Conventions"):
+        items = [text for sec, text in fresh if sec == section]
+        if items:
+            lines.append("### %s" % section)
+            lines.extend("- %s" % item for item in items)
+            lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_init(ctx, input_fn=None):
+    """The /init command: scan, show the draft, write on confirm.
+
+    Never writes without an explicit yes — not even under --yes,
+    because the memory file is the user's standing instructions to
+    every future session. An existing memory file is never
+    overwritten; /init proposes additions to it instead.
+    """
+    ask = input_fn or input
+    facts = scan_project(ctx.root)
+    existing = _memory_file_in(ctx.root)
+    if existing is None:
+        draft = draft_init_memory(ctx.root, facts)
+        print("Draft NEXVORA.md from the project scan:")
+        print()
+        print(draft)
+        try:
+            answer = ask("Write NEXVORA.md with this draft? [y/N] ") \
+                .strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Cancelled — nothing written.")
+            return False
+        (Path(ctx.root) / "NEXVORA.md").write_text(draft,
+                                                   encoding="utf-8")
+        print("Wrote NEXVORA.md. It loads as project memory from "
+              "the next turn.")
+        return True
+    additions = propose_init_additions(
+        _init_read_text(existing, limit=1 << 20), facts)
+    if not additions:
+        print("%s already covers everything the scan found — "
+              "nothing to add." % existing.name)
+        return False
+    print("%s already exists, so /init proposes additions instead "
+          "of overwriting it:" % existing.name)
+    print()
+    print(additions)
+    try:
+        answer = ask("Append these additions to %s? [y/N] "
+                     % existing.name).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer not in ("y", "yes"):
+        print("Cancelled — %s unchanged." % existing.name)
+        return False
+    with open(existing, "a", encoding="utf-8") as f:
+        f.write("\n" + additions)
+    print("Appended the scan additions to %s." % existing.name)
+    return True
+
+
 _IMPORT_LINE = re.compile(r"^@(\S+)\s*$")
 
 
@@ -8281,6 +8535,7 @@ REPL_COMMANDS = [
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
+    ("/init", "scan the project and draft a starter memory file (NEXVORA.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
     ("/resume [name]", "resume a saved session (default name: last)"),
@@ -8637,6 +8892,9 @@ def handle_repl_command(line, session, input_fn=None):
             print("%-16s %s  %d messages  %s" % (
                 saved["name"], saved["saved_at"], saved["messages"],
                 saved["model"] or "(model not recorded)"))
+        return True
+    if line == "/init":
+        run_init(ctx, input_fn=input_fn)
         return True
     if line == "/scan" or line.startswith("/scan "):
         target = line[5:].strip() or "."

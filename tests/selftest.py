@@ -2127,6 +2127,135 @@ class TestSystemPromptFlags(unittest.TestCase):
                         session.system.index("Keep me after clear."))
 
 
+class TestInitCommand(unittest.TestCase):
+    # Issue #46: /init scans the project and drafts a starter
+    # memory file, proposing additions instead of overwriting when
+    # one exists, and never writes without confirmation.
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self.ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        self.session = la.ReplSession(provider, self.ctx, [],
+                                      la.build_system_prompt(self.ctx),
+                                      {}, max_steps=40)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def _init(self, answer):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(
+                "/init", self.session,
+                input_fn=lambda prompt="": answer)
+        return result, out.getvalue()
+
+    def _python_fixture(self):
+        self._write("README.md", "# Widget Factory\n\nBuilds widgets.\n")
+        self._write("pyproject.toml",
+                    "[project]\nname = \"widget-factory\"\n\n"
+                    "[tool.ruff]\nline-length = 100\n")
+        self._write("tests/test_widget.py",
+                    "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n        pass\n")
+        self._write("src/widget.py", "def make():\n    return 1\n")
+
+    def _node_fixture(self):
+        self._write("package.json", json.dumps({
+            "name": "shop-front",
+            "scripts": {"test": "node --test", "build": "vite build"},
+            "dependencies": {"react": "^18.0.0"}}))
+        self._write("src/app.js", "export const x = 1;\n")
+
+    def test_python_project_draft_and_confirm_writes(self):
+        self._python_fixture()
+        result, out = self._init("y")
+        self.assertTrue(result)
+        draft = (self.root / "NEXVORA.md").read_text(encoding="utf-8")
+        self.assertIn("# Widget Factory", draft)
+        self.assertIn("Python", draft)
+        self.assertIn("python3 -m unittest discover -s tests", draft)
+        self.assertIn("Ruff", draft)
+        self.assertIn("`src/`", draft)
+        self.assertIn("Wrote NEXVORA.md", out)
+
+    def test_node_project_draft(self):
+        self._node_fixture()
+        facts = la.scan_project(self.root)
+        draft = la.draft_init_memory(self.root, facts)
+        self.assertIn("Node.js", draft)
+        self.assertIn("npm test", draft)
+        self.assertIn("npm run build", draft)
+        self.assertIn("React", draft)
+
+    def test_decline_writes_nothing(self):
+        self._python_fixture()
+        _result, out = self._init("n")
+        self.assertFalse((self.root / "NEXVORA.md").exists())
+        self.assertIn("nothing written", out)
+
+    def test_eof_writes_nothing(self):
+        self._python_fixture()
+
+        def eof(prompt=""):
+            raise EOFError
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            la.handle_repl_command("/init", self.session, input_fn=eof)
+        self.assertFalse((self.root / "NEXVORA.md").exists())
+
+    def test_existing_file_gets_additions_not_overwrite(self):
+        self._node_fixture()
+        original = "# Shop front\n\nRun `npm test` before pushing.\n"
+        self._write("AGENTS.md", original)
+        result, out = self._init("y")
+        self.assertTrue(result)
+        text = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(original))
+        self.assertIn("## Project scan (added by /init)", text)
+        # npm test is already stated, so it is not proposed again;
+        # the build command is new and is proposed.
+        additions = text[len(original):]
+        self.assertNotIn("npm test", additions)
+        self.assertIn("npm run build", additions)
+        self.assertIn("Appended", out)
+
+    def test_existing_file_decline_unchanged(self):
+        self._node_fixture()
+        original = "# Shop front\n"
+        self._write("AGENTS.md", original)
+        self._init("n")
+        self.assertEqual(
+            (self.root / "AGENTS.md").read_text(encoding="utf-8"),
+            original)
+
+    def test_second_init_finds_nothing_to_add(self):
+        self._python_fixture()
+        self._init("y")
+        _result, out = self._init("y")
+        self.assertIn("already covers everything", out)
+
+    def test_draft_only_states_verified_facts(self):
+        # An empty directory: no stack, no commands invented.
+        facts = la.scan_project(self.root)
+        draft = la.draft_init_memory(self.root, facts)
+        self.assertNotIn("npm", draft)
+        self.assertNotIn("pytest", draft)
+        self.assertNotIn("cargo", draft)
+
+
 class TestSessionExport(unittest.TestCase):
     # Issue #55: saved sessions render to clean Markdown — header,
     # turns, tool calls/results, truncation notes, secrets redacted.

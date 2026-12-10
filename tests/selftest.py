@@ -11,6 +11,7 @@ Run: python3 -m unittest tests.selftest   (from the repo root)
   or: python3 tests/selftest.py
 """
 
+import base64
 import contextlib
 import hashlib
 import http.server
@@ -20,6 +21,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import zlib
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from email.utils import format_datetime
@@ -1078,6 +1081,225 @@ class TestReadManyFiles(unittest.TestCase):
         ]})
         self.assertLessEqual(len(out), la.MAX_TOOL_RESULT + 64)
         self.assertIn("... [truncated", out)
+
+
+def _tiny_png_bytes(width, height):
+    """A valid PNG of solid red pixels, built with stdlib only (issue
+    #19 fixture) — no Pillow needed, no binary blob in the repo."""
+    def chunk(tag, data):
+        body = tag + data
+        return (struct.pack(">I", len(data)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width
+                   for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+class TestViewImage(unittest.TestCase):
+    """Issue #19: view_image loads a local image for the model."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        (self.root / "shot.png").write_bytes(_tiny_png_bytes(4, 3))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _image_message(self):
+        la.tool_view_image(self.ctx, "shot.png")
+        return {"role": "tool", "tool_call_id": "t1", "name": "view_image",
+                "content": "Viewed image shot.png (image/png, 4x3, 73 bytes).",
+                "image": self.ctx._pending_image}
+
+    def test_registered_in_specs_and_funcs(self):
+        spec = next(t for t in la.TOOL_SPECS if t["name"] == "view_image")
+        props, required = la._spec_schema(spec)
+        self.assertEqual(sorted(props), ["path"])
+        self.assertEqual(required, ["path"])
+        self.assertIs(la.TOOL_FUNCS["view_image"], la.tool_view_image)
+        self.assertIn("view_image", [t["name"] for t in la.all_tool_specs()])
+
+    def test_view_png_loads_and_stashes_image(self):
+        result = la.run_tool(self.ctx, "view_image", {"path": "shot.png"})
+        self.assertIn("Viewed image shot.png", result)
+        self.assertIn("image/png", result)
+        self.assertIn("4x3", result)
+        image = self.ctx._pending_image
+        self.assertEqual(image["media_type"], "image/png")
+        self.assertEqual((image["width"], image["height"]), (4, 3))
+        self.assertEqual(base64.b64decode(image["data"]),
+                         _tiny_png_bytes(4, 3))
+
+    def test_agent_turn_attaches_image_to_tool_message(self):
+        script = [
+            {"text": "Looking.", "tool_calls": [
+                call("1", "view_image", {"path": "shot.png"})]},
+            {"text": "I see a red square.", "tool_calls": []},
+        ]
+        provider = ScriptedProvider(script)
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "look at shot.png")
+        self.assertEqual(final, "I see a red square.")
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0]["image"]["media_type"], "image/png")
+        self.assertEqual((tool_msgs[0]["image"]["width"],
+                          tool_msgs[0]["image"]["height"]), (4, 3))
+        self.assertIsNone(self.ctx._pending_image)
+
+    def test_missing_file_is_error(self):
+        result = la.run_tool(self.ctx, "view_image", {"path": "nope.png"})
+        self.assertTrue(result.startswith("error: no such file"))
+
+    def test_non_image_extension_rejected(self):
+        (self.root / "notes.txt").write_text("hello", encoding="utf-8")
+        result = la.run_tool(self.ctx, "view_image", {"path": "notes.txt"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("png, jpg, gif, webp", result)
+
+    def test_path_escape_is_error(self):
+        outside = Path(self.tmp.name).parent / "outside.png"
+        result = la.run_tool(self.ctx, "view_image",
+                             {"path": str(outside)})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("escapes the project root", result)
+
+    def test_oversized_file_rejected_with_limit(self):
+        (self.root / "huge.png").write_bytes(
+            b"\x00" * (la.MAX_IMAGE_BYTES + 1))
+        result = la.run_tool(self.ctx, "view_image", {"path": "huge.png"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn(str(la.MAX_IMAGE_BYTES), result)
+
+    def test_invalid_image_bytes_rejected(self):
+        (self.root / "bad.png").write_bytes(b"not a png at all")
+        result = la.run_tool(self.ctx, "view_image", {"path": "bad.png"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("not a valid PNG image", result)
+
+    def test_no_vision_provider_returns_clear_error_not_a_failed_turn(self):
+        # FakeProvider cannot see images: the tool reports it as a
+        # model-readable error and the turn carries on.
+        provider = la.FakeProvider([
+            {"text": "Looking.", "tool_calls": [
+                call("1", "view_image", {"path": "shot.png"})]},
+            {"text": "I cannot see it, but the file exists.", "tool_calls": []},
+        ])
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=self.printed.append)
+        messages = []
+        final = la.agent_turn(provider, ctx, messages, "look at shot.png")
+        self.assertEqual(final, "I cannot see it, but the file exists.")
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("does not support images", tool_msgs[0]["content"])
+        self.assertNotIn("image", tool_msgs[0])
+        provider.assert_exhausted()
+
+    def test_dimensions_parsed_for_each_format(self):
+        png = _tiny_png_bytes(4, 3)
+        self.assertEqual(la._image_dimensions(png, ".png"), (4, 3))
+        gif = b"GIF89a" + struct.pack("<HH", 7, 5) + b"\x00" * 10
+        self.assertEqual(la._image_dimensions(gif, ".gif"), (7, 5))
+        jpeg = (b"\xff\xd8\xff\xc0" + struct.pack(">H", 11) + b"\x08"
+                + struct.pack(">HH", 5, 7))
+        self.assertEqual(la._image_dimensions(jpeg, ".jpg"), (7, 5))
+        webp = (b"RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00"
+                + bytes([6, 0, 0, 4, 0, 0]))
+        self.assertEqual(la._image_dimensions(webp, ".webp"), (7, 5))
+
+    def test_oversized_dimensions_downscaled(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        img = Image.new("RGB", (2000, 1000), "blue")
+        img.save(self.root / "big.png")
+        result = la.run_tool(self.ctx, "view_image", {"path": "big.png"})
+        self.assertIn("downscaled", result)
+        self.assertEqual((self.ctx._pending_image["width"],
+                          self.ctx._pending_image["height"]),
+                         (la.MAX_IMAGE_DIMENSION, 784))
+
+    def test_read_file_points_images_at_view_image(self):
+        result = la.tool_read_file(self.ctx, "shot.png")
+        self.assertIn("Use view_image to look at it", result)
+
+    def test_anthropic_conversion_carries_native_image_block(self):
+        out = la.AnthropicProvider("k", "m")._convert(
+            [self._image_message()])
+        block = out[0]["content"][0]
+        self.assertEqual(block["type"], "tool_result")
+        kinds = [b["type"] for b in block["content"]]
+        self.assertEqual(kinds, ["text", "image"])
+        source = block["content"][1]["source"]
+        self.assertEqual(source["type"], "base64")
+        self.assertEqual(source["media_type"], "image/png")
+        self.assertEqual(base64.b64decode(source["data"]),
+                         _tiny_png_bytes(4, 3))
+
+    def test_openai_conversion_carries_image_url_part(self):
+        out = la.OpenAIProvider("k", "m")._convert(
+            "sys", [self._image_message()])
+        self.assertEqual(out[1]["role"], "tool")
+        self.assertEqual(out[1]["content"],
+                         "Viewed image shot.png (image/png, 4x3, 73 bytes).")
+        self.assertEqual(out[2]["role"], "user")
+        kinds = [p["type"] for p in out[2]["content"]]
+        self.assertEqual(kinds, ["text", "image_url"])
+        url = out[2]["content"][1]["image_url"]["url"]
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+        self.assertEqual(base64.b64decode(url.split(",", 1)[1]),
+                         _tiny_png_bytes(4, 3))
+
+    def test_gemini_conversion_carries_inline_data(self):
+        out = la.GeminiProvider("k", "m")._convert([self._image_message()])
+        parts = out[0]["parts"]
+        self.assertEqual(list(parts[0]), ["functionResponse"])
+        self.assertEqual(parts[0]["functionResponse"]["name"], "view_image")
+        self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(parts[1]["inlineData"]["data"]),
+                         _tiny_png_bytes(4, 3))
+
+    def test_supports_vision_flags(self):
+        self.assertTrue(la.AnthropicProvider("k", "m").supports_vision)
+        self.assertTrue(la.OpenAIProvider("k", "m").supports_vision)
+        self.assertTrue(la.GeminiProvider("k", "m").supports_vision)
+        self.assertFalse(la.FakeProvider([]).supports_vision)
+        self.assertFalse(la.make_provider("ollama").supports_vision)
+
+    def test_guard_context_drops_image(self):
+        msgs = [{"role": "user", "content": "look"},
+                {"role": "assistant", "content": "ok",
+                 "tool_calls": [{"id": "t1", "name": "view_image",
+                                 "args": {"path": "shot.png"}}]},
+                self._image_message()]
+        la._guard_context(msgs, budget=1)
+        self.assertNotIn("image", msgs[2])
+        self.assertIn("Viewed image shot.png", msgs[2]["content"])
+        self.assertIn("re-run view_image", msgs[2]["content"])
+
+    def test_save_session_strips_image(self):
+        msgs = [{"role": "user", "content": "look"}, self._image_message()]
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        try:
+            path = la.save_session("view-test", msgs)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+        self.assertNotIn("image", saved["messages"][1])
+        self.assertIn("Viewed image shot.png",
+                      saved["messages"][1]["content"])
 
 
 class TestReplCommands(unittest.TestCase):

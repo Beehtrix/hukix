@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `view_image` tool: let the model inspect screenshots and image files (fixes #19). `view_image` loads a local image (png, jpg, gif, webp) inside the project root and sends it to the model in the provider's native image format — an Anthropic image block, an OpenAI `image_url` part, or Gemini `inlineData`. Providers without vision support (the scripted fake provider, and local presets whose default models are text-only) get a clear model-readable error instead of a failed turn. Images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the stated limit; `read_file` on an image now points at `view_image`. 18 new selftests (591 total).
 - Worktree-isolated sub-agents for safe parallel edits (fixes #62).
   `spawn_agent` and `spawn_agents` accept `isolation: "worktree"`,
   which runs each child in a temporary git worktree on a scratch

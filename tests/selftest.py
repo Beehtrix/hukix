@@ -5354,6 +5354,176 @@ class TestSubAgents(unittest.TestCase):
         self.assertIn("depth cap", out)
 
 
+class TestWorktreeIsolation(unittest.TestCase):
+    # Issue #62: spawn_agent/spawn_agents with isolation "worktree"
+    # run each child in a temporary git worktree on a scratch branch.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.env = env
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
+                       timeout=60, env=env)
+        (self.root / "shared.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "shared.txt"],
+                       check=True, timeout=60, env=env)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm",
+                        "init"], check=True, timeout=60, env=env)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _worktrees(self):
+        out = subprocess.run(
+            ["git", "-C", str(self.root), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        return [line.split(" ", 1)[1] for line in out.stdout.splitlines()
+                if line.startswith("worktree ")]
+
+    def _scratch_branches(self):
+        out = subprocess.run(
+            ["git", "-C", str(self.root), "branch", "--list",
+             "nexvora/sub-agent-*"],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        return [line.strip() for line in out.stdout.splitlines()
+                if line.strip()]
+
+    def _edit_shared_script(self, content, summary):
+        # the child reads first (prior-read enforcement), then writes
+        return [
+            {"text": "", "tool_calls": [call(
+                "c1", "read_file", {"path": "shared.txt"})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "write_file", {"path": "shared.txt",
+                                     "content": content})]},
+            {"text": summary, "tool_calls": []},
+        ]
+
+    def test_spawn_agent_worktree_isolates_edits(self):
+        # the child edits shared.txt in its worktree: the parent's copy
+        # is untouched, the result carries the diff stat and the patch,
+        # and the worktree and its scratch branch are gone afterwards
+        self.ctx.provider = ScriptedProvider(
+            self._edit_shared_script("child-a\n", "edited shared.txt"))
+        out = la.run_tool(self.ctx, "spawn_agent",
+                          {"task": "edit shared.txt",
+                           "isolation": "worktree"})
+        self.assertIn("[sub-agent result]", out)
+        self.assertIn("edited shared.txt", out)
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        self.assertIn("[worktree-isolated sub-agent]", out)
+        self.assertIn("1 file changed, +1 -1", out)
+        self.assertIn("+child-a", out)
+        self.assertIn("-v1", out)
+        self.assertIn("worktree removed.", out)
+        match = re.search(r"worktree: (\S+) \(branch (\S+)\)", out)
+        self.assertIsNotNone(match, out)
+        self.assertFalse(Path(match.group(1)).exists())
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._scratch_branches(), [])
+
+    def test_spawn_agents_worktree_two_children_same_file(self):
+        # the headline case for issue #62: two children edit the same
+        # file at once and neither sees the other's edit
+        provider = TaskKeyedProvider({
+            "alpha": self._edit_shared_script("alpha\n", "alpha done."),
+            "beta": self._edit_shared_script("beta\n", "beta done."),
+        })
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task", "beta task"],
+                           "max_concurrent": 2, "isolation": "worktree"})
+        self.assertEqual(provider.calls, 6)  # 3 chat calls per child
+        self.assertIn("alpha done.", out)
+        self.assertIn("beta done.", out)
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        alpha_block = out[out.index("## 1."):out.index("## 2.")]
+        beta_block = out[out.index("## 2."):]
+        self.assertIn("+alpha", alpha_block)
+        self.assertNotIn("beta", alpha_block)
+        self.assertIn("+beta", beta_block)
+        self.assertNotIn("alpha", beta_block)
+        self.assertEqual(out.count("worktree removed."), 2)
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._scratch_branches(), [])
+        for path in Path(tempfile.gettempdir()).glob("nexvora-worktree-*"):
+            self.assertFalse(path.exists(), path)
+
+    def test_spawn_agent_worktree_discard_drops_changes(self):
+        self.ctx.provider = ScriptedProvider(
+            self._edit_shared_script("child-a\n", "edited shared.txt"))
+        out = la.run_tool(self.ctx, "spawn_agent",
+                          {"task": "edit shared.txt",
+                           "isolation": "worktree", "on_complete": "discard"})
+        self.assertIn("1 file changed, +1 -1", out)
+        self.assertIn("discarded", out)
+        self.assertNotIn("+child-a", out)
+        self.assertNotIn("git apply", out)
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._scratch_branches(), [])
+
+    def test_spawn_agent_worktree_no_changes(self):
+        self.ctx.provider = ScriptedProvider(
+            [{"text": "nothing to change.", "tool_calls": []}])
+        out = la.run_tool(self.ctx, "spawn_agent",
+                          {"task": "look only", "isolation": "worktree"})
+        self.assertIn("no changes made.", out)
+        self.assertIn("worktree removed.", out)
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._scratch_branches(), [])
+
+    def test_spawn_agents_worktree_failing_child_still_cleans_up(self):
+        # a child whose turn raises still gets its worktree removed;
+        # the other child's patch still comes back (issue #62)
+        provider = TaskKeyedProvider({
+            "alpha": self._edit_shared_script("alpha\n", "alpha done."),
+        }, fail={"beta"})
+        self.ctx.provider = provider
+        out = la.run_tool(self.ctx, "spawn_agents",
+                          {"tasks": ["alpha task", "beta task"],
+                           "max_concurrent": 2, "isolation": "worktree"})
+        self.assertIn("alpha done.", out)
+        self.assertIn("+alpha", out)
+        self.assertIn("error: sub-agent 2 failed", out)
+        self.assertIn("kaboom for beta", out)
+        self.assertEqual((self.root / "shared.txt").read_text(), "v1\n")
+        self.assertEqual(self._worktrees(), [str(self.root)])
+        self.assertEqual(self._scratch_branches(), [])
+
+    def test_spawn_agent_worktree_needs_a_repo(self):
+        plain = tempfile.TemporaryDirectory()
+        self.addCleanup(plain.cleanup)
+        ctx = la.Context(Path(plain.name), auto_yes=True,
+                         print_fn=lambda s: None)
+        ctx.provider = ScriptedProvider(
+            [{"text": "done.", "tool_calls": []}])
+        out = la.run_tool(ctx, "spawn_agent",
+                          {"task": "anything", "isolation": "worktree"})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("git repository", out)
+
+    def test_spawn_agent_worktree_bad_args(self):
+        self.ctx.provider = ScriptedProvider(
+            [{"text": "done.", "tool_calls": []}])
+        out = la.run_tool(self.ctx, "spawn_agent",
+                          {"task": "anything", "isolation": "sandbox"})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("unknown isolation", out)
+        out = la.run_tool(self.ctx, "spawn_agent",
+                          {"task": "anything", "isolation": "worktree",
+                           "on_complete": "merge"})
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertIn("unknown on_complete", out)
+
+
 class TestSubAgentDefinitions(unittest.TestCase):
     # Issue #58: sub-agent definition files (.hukix/agents/*.md).
     def setUp(self):

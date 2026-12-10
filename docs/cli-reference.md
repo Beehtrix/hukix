@@ -10,6 +10,8 @@ nexvora --no-network "fix the failing tests"  # shell/web tools cannot reach the
 nexvora --resume my-session                   # pick a saved session back up
 nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
 nexvora --json "add a login form"             # one-shot with JSON output (below)
+nexvora --output-format json "add a login form"        # same as --json
+nexvora --output-format stream-json "add a login form" # one-shot, NDJSON events (below)
 nexvora --review [base]                       # review the current diff and exit
 nexvora --review 123 --post                   # review PR #123 and post the review as a comment
 nexvora --automate "check PRs every 15m"      # design + save an automation
@@ -38,7 +40,8 @@ interactive session.
 | Flag | Argument | Default | Effect |
 |------|----------|---------|--------|
 | `--help` | — | — | Print the argparse help text and exit 0. |
-| `--json` | — | off | One-shot only: print a single JSON object `{"outcome", "stop_reason", "exit_code", "text", "steps", "usage", "requeries", "cost_usd"}` instead of streaming output (see JSON output mode). Using it without a prompt is a usage error (exit 2). |
+| `--output-format` | `text`, `json` or `stream-json` | `text` | One-shot output format. `text` is the human-readable output (unchanged). `json` prints a single JSON result object at exit; `stream-json` prints NDJSON events as they happen (see Headless output formats). Non-text formats need a one-shot prompt — without one they are a usage error (exit 2). |
+| `--json` | — | off | Alias for `--output-format json`. Combining it with `--output-format text` or `--output-format stream-json` is a usage error (exit 2); `--json --output-format json` is fine. |
 | `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
 | `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
 | `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
@@ -356,30 +359,61 @@ apply to one-shot runs (a prompt given on the command line). `nexvora
 doctor` exits 1 when any of its checks fails (warnings allowed), so it
 can gate scripts.
 
-## JSON output mode
+## Headless output formats
 
-`--json` (one-shot only) prints exactly one JSON object to stdout and
-nothing else, so it is safe to parse in scripts:
+`--output-format` (one-shot only for the non-text formats) selects how a
+run reports itself, for scripts and CI:
+
+- `text` (the default) — the human-readable output, exactly as without
+  the flag.
+- `json` — exactly one JSON object printed to stdout at exit and
+  nothing else, so it is safe to parse. `--json` is an alias.
+- `stream-json` — newline-delimited JSON (NDJSON): one event object per
+  line on stdout, flushed as each event happens.
+
+Using a non-text format without a prompt, or combining `--json` with
+`--output-format text` / `stream-json`, is a usage error (exit 2). In
+both machine formats the human-readable output (the banner, the agent's
+working notes, error messages) goes to stderr, and the result object is
+emitted on every path — completed, step/budget/token cap, provider error and
+interrupted alike.
+
+The `json` result object (also the final `result` event in
+`stream-json`):
 
 ```json
-{"outcome": "completed", "stop_reason": "completed", "exit_code": 0, "text": "Done — added the login form.", "steps": 3, "usage": {"input": 1200, "output": 340}, "requeries": 0, "cost_usd": 0.0123}
+{"outcome": "completed", "exit_code": 0, "text": "Done — added the login form.", "stop_reason": "completed", "session_id": "last", "usage": {"input": 1200, "output": 340}, "cost_usd": 0.0087, "steps": 3, "requeries": 0}
 ```
 
 Every run ends with exactly one structured stop reason, from the
 enumerated set `completed`, `step_cap`, `provider_error`,
 `interrupted`, `malformed_call`, `budget_cap`, `token_limit`
-(see the exit-code
-table above). The `outcome` and `stop_reason` fields both carry that
-reason verbatim; `exit_code` is the matching numeric code and `text`
-is the agent's final message (empty when the run failed before
-producing one). `steps` is the number of provider calls made this
-turn, `usage` the turn's token totals (`{"input", "output"}`),
-`requeries` how many malformed-call requeries were spent, and
-`cost_usd` the estimated session spend in USD (0.0 when nothing was
-spent). In plain (non-JSON) one-shot mode a non-completed run's
-stderr message also names the reason verbatim, e.g.
-`(stop_reason: step_cap)`. Automation run history and log lines and
-detached run records carry the same verbatim `stop_reason` alongside
-their separate `status` field. Human-readable output (the banner,
-the agent's working notes, error messages) goes to stderr in JSON
-mode.
+(see the exit-code table above). `outcome` carries that reason and
+`stop_reason` repeats it verbatim; `exit_code` is the matching numeric
+code and `text` is the agent's final message (empty when the run failed
+before producing one). `session_id` is the session name for the run
+(`last` unless `--resume NAME` was given). `usage` is the turn's token
+usage (`input` / `output`), `cost_usd` the estimated cost of the turn
+in USD (0.0 when nothing was spent), `steps` the number of provider
+calls made this turn, and `requeries` how many malformed-call
+requeries were spent. In plain (non-JSON) one-shot mode a
+non-completed run's stderr message also names the reason verbatim,
+e.g. `(stop_reason: step_cap)`. Automation run history and log lines
+and detached run records carry the same verbatim `stop_reason`
+alongside their separate `status` field.
+
+`stream-json` events, in order:
+
+```json
+{"type": "turn_start", "session_id": "last", "provider": "anthropic", "model": "claude-sonnet-4-5"}
+{"type": "tool_call", "name": "read_file", "args": {"path": "app.py"}, "id": "toolu_1"}
+{"type": "tool_result", "name": "read_file", "id": "toolu_1", "content": "..."}
+{"type": "result", "outcome": "completed", "exit_code": 0, "text": "Done.", "stop_reason": "completed", "session_id": "last", "usage": {"input": 1200, "output": 340}, "cost_usd": 0.0087, "steps": 2, "requeries": 0}
+```
+
+`turn_start` fires before the first provider call and never carries the
+prompt text. Every tool call — malformed ones included, with an extra
+`args_error` field on the `tool_call` event — is followed by its
+`tool_result` (the same redacted, size-bounded content sent back to the
+model). The stream always ends with exactly one `result` event carrying
+the fields above, including on provider error and interruption.

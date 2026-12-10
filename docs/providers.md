@@ -16,14 +16,14 @@ back to this guide.
 
 | Provider (`--provider`) | API key env var | Default model | Tool calling | Vision |
 |---|---|---|---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Yes (native `tool_use`) | No |
-| `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Yes (function calling) | No |
-| `openai-compatible` | `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`) | `gpt-4.1` | Model-dependent | No |
-| `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `gemini-3-flash-preview` | Yes (function declarations) | No |
-| `moonshot` | `MOONSHOT_API_KEY` | `kimi-k3` | Model-dependent | No |
-| `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Model-dependent | No |
-| `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | No |
-| `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | No |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Yes (native `tool_use`) | Yes |
+| `openai` | `OPENAI_API_KEY` | `gpt-4.1` | Yes (function calling) | Yes |
+| `openai-compatible` | `OPENAI_API_KEY` (+ `OPENAI_BASE_URL`) | `gpt-4.1` | Model-dependent | Model-dependent |
+| `gemini` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `gemini-3-flash-preview` | Yes (function declarations) | Yes |
+| `moonshot` | `MOONSHOT_API_KEY` | `kimi-k3` | Model-dependent | Model-dependent |
+| `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Model-dependent | Model-dependent |
+| `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | Model-dependent |
+| `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | Model-dependent |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -39,9 +39,18 @@ Two columns need a footnote:
   format. Whether calls actually come back depends on the model you
   pick on those providers — choose a model that advertises tool/function
   calling, or the agent can only chat and cannot touch files.
-- **Vision.** Nexvora sends text only — it never attaches images to a
-  request, whatever the model could accept. No provider gets vision
-  input today.
+- **Vision.** `view_image` sends a local image (png, jpg, gif, webp)
+  to the model in the provider's native image format, so the model can
+  look at a screenshot, a mockup, or an image asset — use it to
+  visually verify a site after building it. Anthropic, OpenAI and
+  Gemini receive the image natively; OpenAI-compatible endpoints and
+  Moonshot, Groq, OpenRouter and Mistral depend on the model you pick
+  (choose one that advertises vision). The local presets report no
+  vision: their default models are text-only, so `view_image` refuses
+  with a clear error instead of sending an image the runtime would
+  reject. Images over 5 MB, or with a long edge over 1568 px, are
+  downscaled when Pillow is installed and otherwise refused with the
+  stated limit.
 
 ## Choosing a provider and model
 

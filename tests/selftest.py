@@ -3041,8 +3041,10 @@ class TestFakeProviderE2E(unittest.TestCase):
         provider.assert_request(
             0, tools_include=["write_file", "edit_file", "read_file"],
             roles=["user"])
-        provider.assert_request(1, roles=["user", "assistant", "tool"],
-                                content_contains="eval(input())")
+        provider.assert_request(1, roles=["user", "assistant", "tool"])
+        provider.assert_request(
+            2, roles=["user", "assistant", "tool", "assistant", "tool"],
+            content_contains="eval(input())")
         self.assertEqual(self.ctx.usage_input, 100)
         self.assertEqual(self.ctx.usage_output, 20)
 

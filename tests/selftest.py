@@ -6967,6 +6967,179 @@ class TestStructuredStopReasons(unittest.TestCase):
                 self.assertIn("(%s)" % reason, out.getvalue())
 
 
+class TestHeadlessOutputFormats(unittest.TestCase):
+    """--output-format json / stream-json (fixes #40): one-shot runs
+    with a fake provider; both machine formats parse, --json stays an
+    alias, conflicts and prompt-less use are usage errors, and the
+    default human text output is unchanged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _tool_provider(self):
+        """Scripted provider: one read_file call, then finishes.
+        Reports usage on both calls so totals are checkable."""
+        provider = ScriptedProvider([
+            {"text": "Reading.", "tool_calls": [
+                call("c1", "read_file", {"path": "hello.txt"})],
+             "usage": {"input": 10, "output": 5}},
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 3, "output": 2}},
+        ])
+        provider.model = "mock-1"
+        return provider
+
+    def test_json_format_single_object_with_fields(self):
+        rc, out, _err = self._run_main(
+            self._tool_provider(),
+            ["--output-format", "json", "read hello"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count("\n"), 1)  # exactly one object
+        data = json.loads(out)
+        self.assertEqual(data["text"], "done")
+        self.assertEqual(data["stop_reason"], "completed")
+        self.assertEqual(data["outcome"], "completed")
+        self.assertEqual(data["exit_code"], 0)
+        self.assertEqual(data["session_id"], "last")
+        self.assertEqual(data["usage"], {"input": 13, "output": 7})
+        self.assertGreater(data["cost_usd"], 0)
+        self.assertEqual(data["steps"], 2)
+        self.assertEqual(data["requeries"], 0)
+
+    def test_stream_json_event_sequence(self):
+        rc, out, _err = self._run_main(
+            self._tool_provider(),
+            ["--output-format", "stream-json", "secret prompt words"])
+        self.assertEqual(rc, 0)
+        # stdout is only NDJSON lines, and never carries the prompt.
+        self.assertNotIn("secret prompt words", out)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([e["type"] for e in events],
+                         ["turn_start", "tool_call", "tool_result",
+                          "result"])
+        self.assertEqual(events[0]["session_id"], "last")
+        self.assertEqual(events[0]["model"], "mock-1")
+        self.assertEqual(events[1]["name"], "read_file")
+        self.assertEqual(events[1]["id"], "c1")
+        self.assertEqual(events[1]["args"], {"path": "hello.txt"})
+        self.assertEqual(events[2]["name"], "read_file")
+        self.assertEqual(events[2]["id"], "c1")
+        self.assertIn("hello", events[2]["content"])
+        result = events[3]
+        self.assertEqual(result["text"], "done")
+        self.assertEqual(result["stop_reason"], "completed")
+        self.assertEqual(result["outcome"], "completed")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["session_id"], "last")
+        self.assertEqual(result["usage"], {"input": 13, "output": 7})
+        self.assertGreater(result["cost_usd"], 0)
+        self.assertEqual(result["steps"], 2)
+
+    def test_stream_json_malformed_call_still_pairs(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                {"id": "c1", "name": "read_file", "args": {},
+                 "args_error": "not valid JSON (Expecting ',' delimiter)",
+                 "args_raw": '{"path": "hello.txt"'}]},
+            {"text": "done", "tool_calls": []},
+        ])
+        provider.model = "mock-1"
+        rc, out, _err = self._run_main(
+            provider, ["--output-format", "stream-json", "read hello"])
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([e["type"] for e in events],
+                         ["turn_start", "tool_call", "tool_result",
+                          "result"])
+        self.assertIn("args_error", events[1])
+        self.assertIn("malformed tool call", events[2]["content"])
+        self.assertEqual(events[3]["requeries"], 1)
+
+    def test_stream_json_provider_error_still_emits_result(self):
+        rc, out, err = self._run_main(
+            _FailingProvider(),
+            ["--output-format", "stream-json", "do it"])
+        self.assertEqual(rc, 1)
+        self.assertIn("provider down", err)
+        events = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([e["type"] for e in events],
+                         ["turn_start", "result"])
+        self.assertEqual(events[1]["stop_reason"], "provider_error")
+        self.assertEqual(events[1]["outcome"], "provider_error")
+        self.assertEqual(events[1]["exit_code"], 1)
+        self.assertEqual(events[1]["text"], "")
+        self.assertEqual(events[1]["usage"], {"input": 0, "output": 0})
+        self.assertEqual(events[1]["cost_usd"], 0.0)
+
+    def test_json_error_and_interrupt_still_emit_object(self):
+        for provider, outcome, code in (
+                (_FailingProvider(), "provider_error", 1),
+                (_InterruptingProvider(), "interrupted", 130)):
+            with self.subTest(outcome=outcome):
+                rc, out, _err = self._run_main(
+                    provider, ["--output-format", "json", "do it"])
+                self.assertEqual(rc, code)
+                data = json.loads(out)
+                self.assertEqual(data["stop_reason"], outcome)
+                self.assertEqual(data["exit_code"], code)
+                self.assertEqual(data["session_id"], "last")
+
+    def test_json_flag_is_alias_for_output_format_json(self):
+        for argv in (["--json", "do it"],
+                     ["--json", "--output-format", "json", "do it"]):
+            with self.subTest(argv=argv):
+                rc, out, _err = self._run_main(_CompletingProvider(), argv)
+                self.assertEqual(rc, 0)
+                data = json.loads(out)
+                self.assertEqual(data["outcome"], "completed")
+                self.assertEqual(data["text"], "done")
+                self.assertEqual(data["stop_reason"], "completed")
+
+    def test_json_conflicting_output_format_is_usage_error(self):
+        for fmt in ("text", "stream-json"):
+            with self.subTest(fmt=fmt):
+                rc, out, err = self._run_main(
+                    _CompletingProvider(),
+                    ["--json", "--output-format", fmt, "do it"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertIn("--json conflicts with --output-format",
+                              err)
+
+    def test_non_text_format_without_prompt_is_usage_error(self):
+        for fmt in ("json", "stream-json"):
+            with self.subTest(fmt=fmt):
+                rc, out, err = self._run_main(
+                    _CompletingProvider(), ["--output-format", fmt])
+                self.assertEqual(rc, 2)
+                self.assertEqual(out, "")
+                self.assertIn("--output-format %s" % fmt, err)
+                self.assertIn("one-shot", err)
+
+    def test_default_text_output_unchanged(self):
+        expected = ("Nexvora %s — provider mock, model mock-1, "
+                    "project %s\ndone\n"
+                    % (la.VERSION, self.root.resolve()))
+        for argv in (["do it"], ["--output-format", "text", "do it"]):
+            with self.subTest(argv=argv):
+                rc, out, err = self._run_main(_CompletingProvider(), argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(out, expected)
+                self.assertEqual(err, "")
+
+
 class _ExpensiveProvider:
     """Scripted provider whose first call is expensive (usage priced by
     the fallback rates) and whose second call finishes the turn."""

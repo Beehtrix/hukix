@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Worktree-isolated sub-agents for safe parallel edits (fixes #62).
+  `spawn_agent` and `spawn_agents` accept `isolation: "worktree"`,
+  which runs each child in a temporary git worktree on a scratch
+  branch instead of the shared working tree, so parallel children
+  editing the same file cannot corrupt each other. On completion the
+  child's changes are summarised (diff stat) and returned as a patch
+  for the parent to apply (`on_complete: "patch"`, the default) or
+  reported and discarded (`on_complete: "discard"`); the worktree and
+  its scratch branch are removed on success, failure and
+  interruption, so nothing is ever silently left behind. The child
+  starts from the committed HEAD. 7 new selftests, including two
+  children editing the same file in isolation with no
+  cross-contamination (573 total).
 - `/diff` command: show everything the session has changed (fixes
   #39). After a long session `/diff` prints a unified diff per
   changed file with added/removed line counts, using `git diff` in a

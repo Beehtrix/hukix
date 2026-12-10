@@ -88,3 +88,23 @@ disallowed tool — it just cannot *run* it.
   explicit.
 - A definition with no `description` still loads, but the main agent
   has nothing to match a task against, so it will rarely be picked.
+
+## Worktree isolation
+
+Parallel sub-agents editing one working tree will corrupt each
+other's work. Pass `isolation: "worktree"` to `spawn_agent` or
+`spawn_agents` and each child runs in its own temporary git worktree
+on a scratch branch (`nexvora/sub-agent-*`, under the system temp
+directory) instead of the shared project root. The child starts from
+the committed HEAD, not the parent's uncommitted changes.
+
+On completion the child's changes are summarised (diff stat) and
+returned as a patch in its result, ready for the parent to apply
+with `git apply` in the project root; pass `on_complete: "discard"`
+to report only the stat and throw the changes away instead. The
+worktree and its scratch branch are removed on success, failure and
+interruption, so a child's changes are never silently left behind —
+a failing child still reports its disposition in its result slot.
+Worktree isolation needs a git repository; outside one it is a clean
+error, and the default (no `isolation`) keeps the old shared-tree
+behaviour.

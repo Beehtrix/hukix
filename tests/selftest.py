@@ -816,6 +816,114 @@ class ProviderConvertTest(unittest.TestCase):
                     os.environ[k] = v
 
 
+class TestProviderGolden(unittest.TestCase):
+    # Issue #73: the provider layer converts one internal message
+    # format into three dialects and parses three streaming dialects
+    # back. Recorded fixtures (tests/golden/) are run through the
+    # live converters/parsers and compared against committed golden
+    # payloads, so a dialect regression fails here instead of
+    # reaching a provider as an HTTP 400. Regenerate intentionally
+    # with: python3 tests/golden/regen.py (see tests/golden/README.md).
+
+    @classmethod
+    def setUpClass(cls):
+        import copy
+        import importlib.util
+        cls.copy = copy
+        spec = importlib.util.spec_from_file_location(
+            "golden_regen", REPO_ROOT / "tests" / "golden" / "regen.py")
+        regen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(regen)
+        cls.live = regen.build_goldens()
+        cls.golden = json.loads(
+            (REPO_ROOT / "tests" / "golden" / "expected.json")
+            .read_text(encoding="utf-8"))
+
+    def _assert_golden(self, section, name, provider=None):
+        live = self.live[section][name]
+        golden = self.golden[section][name]
+        if provider is not None:
+            live, golden = live[provider], golden[provider]
+        self.assertEqual(
+            live, golden,
+            "%s/%s%s drifted from its golden; if the dialect change "
+            "is intentional, run: python3 tests/golden/regen.py"
+            % (section, name, "/" + provider if provider else ""))
+
+    def test_convert_goldens(self):
+        for name in sorted(self.golden["convert"]):
+            for provider in ("anthropic", "openai", "gemini"):
+                with self.subTest(fixture=name, provider=provider):
+                    self._assert_golden("convert", name, provider)
+
+    def test_stream_goldens(self):
+        for name in sorted(self.golden["stream"]):
+            with self.subTest(stream=name):
+                self._assert_golden("stream", name)
+
+    def test_chat_goldens(self):
+        for name in sorted(self.golden["chat"]):
+            with self.subTest(response=name):
+                self._assert_golden("chat", name)
+
+    def test_mutations_are_caught(self):
+        # Deliberate dialect regressions, applied to copies of the
+        # goldens, must no longer match the live conversion. If one
+        # starts comparing equal, the golden has stopped guarding
+        # that seam.
+        copy = self.copy
+
+        # Gemini: thoughtSignature moved inside functionCall (the
+        # API wants it as a sibling of functionCall in the part).
+        gemini = copy.deepcopy(
+            self.golden["convert"]["tool_round_trip"]["gemini"])
+        part = gemini[1]["parts"][2]
+        part["functionCall"]["thoughtSignature"] = \
+            part.pop("thoughtSignature")
+        self.assertNotEqual(
+            gemini,
+            self.live["convert"]["tool_round_trip"]["gemini"])
+
+        # Gemini: thoughtSignature dropped entirely.
+        gemini = copy.deepcopy(
+            self.golden["convert"]["tool_round_trip"]["gemini"])
+        del gemini[1]["parts"][2]["thoughtSignature"]
+        self.assertNotEqual(
+            gemini,
+            self.live["convert"]["tool_round_trip"]["gemini"])
+
+        # Anthropic: consecutive tool results ungrouped into
+        # separate user turns instead of one turn with two blocks.
+        anthropic = copy.deepcopy(
+            self.golden["convert"]["tool_round_trip"]["anthropic"])
+        grouped = anthropic[2]["content"]
+        anthropic[2:3] = [{"role": "user", "content": [grouped[0]]},
+                          {"role": "user", "content": [grouped[1]]}]
+        self.assertNotEqual(
+            anthropic,
+            self.live["convert"]["tool_round_trip"]["anthropic"])
+
+        # OpenAI: tool arguments left as an object instead of the
+        # JSON string the API requires.
+        openai = copy.deepcopy(
+            self.golden["convert"]["tool_round_trip"]["openai"])
+        fn = openai[2]["tool_calls"][0]["function"]
+        fn["arguments"] = json.loads(fn["arguments"])
+        self.assertNotEqual(
+            openai,
+            self.live["convert"]["tool_round_trip"]["openai"])
+
+        # Streaming: a parser that silently dropped the truncated
+        # Anthropic tool call (no content_block_stop) instead of
+        # flushing it with args_error.
+        stream = copy.deepcopy(
+            self.golden["stream"]["anthropic_truncated_tool"])
+        stream["result"]["tool_calls"] = []
+        self.assertNotEqual(
+            stream,
+            self.live["stream"]["anthropic_truncated_tool"])
+
+
 class TestBackgroundShell(unittest.TestCase):
     """run_shell run_in_background + task_output / task_stop (#17)."""
 

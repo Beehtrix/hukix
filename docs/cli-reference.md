@@ -162,7 +162,8 @@ also listed per provider in docs/providers.md.
 | `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
-| `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). |
+| `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
+| `NEXVORA_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |

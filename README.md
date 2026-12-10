@@ -213,7 +213,7 @@ a `.vsix`; settings and the command list are in
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
-| `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY` |
+| `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY`, otherwise falls back to keyless DuckDuckGo Lite |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
 | `todo_write` | The agent's visible plan |
@@ -331,7 +331,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 605 tests, no network or API key —
+python3 -m unittest tests.selftest   # 609 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

@@ -457,7 +457,8 @@ TOOL_SPECS = [
                         "return ranked results with titles, URLs and descriptions. Use it to find "
                         "current information, documentation, examples or references you do not "
                         "already know. Needs a key: the YEP_API_KEY environment variable (free "
-                        "at platform.yep.com) or a connected Yep account."),
+                        "at platform.yep.com) or a connected Yep account; with no key it falls "
+                        "back to keyless DuckDuckGo Lite and says so in the results."),
         "input_schema": {
             "type": "object",
             "properties": {
@@ -2663,20 +2664,121 @@ def tool_read_url(ctx, url):
     return "%s\n\n%s" % (head, text)
 
 
-def tool_web_search(ctx, query, limit=8):
-    """Search the web via the Yep Search API (Ahrefs index).
+def _ddg_lite_url():
+    """DuckDuckGo Lite endpoint; NEXVORA_DDG_LITE_URL overrides it for
+    tests, so the fallback can be exercised against a local fake HTTP
+    endpoint with no network (issue #217)."""
+    return os.environ.get("NEXVORA_DDG_LITE_URL", "").strip() \
+        or "https://lite.duckduckgo.com/lite/"
+
+
+def _parse_ddg_lite_results(html_text):
+    """Parse DuckDuckGo Lite HTML into a list of (title, url, snippet).
+
+    Lite marks each result with an <a class="result-link"> and a
+    <td class="result-snippet">; links sometimes route through
+    /l/?uddg=<url-encoded target>, which is unwrapped here.
+    """
+    from html.parser import HTMLParser
+    from urllib.parse import unquote, urlparse, parse_qs
+
+    class LiteParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.results = []
+            self.current = None
+            self.in_link = False
+            self.in_snippet = False
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            classes = (attrs.get("class") or "").split()
+            if tag == "a" and "result-link" in classes:
+                href = attrs.get("href") or ""
+                target = parse_qs(urlparse(href).query).get("uddg")
+                if target:
+                    href = unquote(target[0])
+                self.current = {"title": "", "url": href, "snippet": ""}
+                self.results.append(self.current)
+                self.in_link = True
+            elif tag == "td" and "result-snippet" in classes:
+                self.in_snippet = True
+
+        def handle_endtag(self, tag):
+            if tag == "a":
+                self.in_link = False
+            elif tag == "td":
+                self.in_snippet = False
+
+        def handle_data(self, data):
+            if self.current is None:
+                return
+            if self.in_link:
+                self.current["title"] += data
+            elif self.in_snippet:
+                self.current["snippet"] += data
+
+    parser = LiteParser()
+    parser.feed(html_text)
+    parser.close()
+    out = []
+    for r in parser.results:
+        title = " ".join(r["title"].split())
+        url = r["url"].strip()
+        snippet = " ".join(r["snippet"].split())
+        if title and url:
+            out.append((title, url, snippet))
+    return out
+
+
+def _web_search_ddg_lite(query, limit):
+    """Keyless web_search fallback: DuckDuckGo Lite (issue #217).
+
+    Same 30s timeout as the Yep path; --no-network is enforced by the
+    caller before this runs. The header names the backend that served
+    the results, so the model knows which index it is reading.
+    """
+    url = _ddg_lite_url() + "?q=" + urllib.parse.quote_plus(query)
+    req = urllib.request.Request(
+        url, headers={
+            # Lite serves plain HTML to any client; a browser UA keeps
+            # the response identical to what a browser would see.
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            html_text = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        raise ToolError("DuckDuckGo Lite search failed: HTTP %d" % e.code)
+    except urllib.error.URLError as e:
+        raise ToolError("DuckDuckGo Lite search failed: %s" % e.reason)
+    results = _parse_ddg_lite_results(html_text)
+    if not results:
+        return "No results for %r." % query
+    lines = ["Web search results for %r "
+             "(via DuckDuckGo Lite \u2014 no Yep key configured):" % query]
+    for i, (title, url, snippet) in enumerate(results[:limit], 1):
+        lines.append("%d. %s\n   %s\n   %s" % (
+            i, title, url, snippet[:300]))
+    return "\n".join(lines)
+
+
+def _attach_yep_surrogate(req):
+    """Attach the connected Yep account credential (Muse environment)."""
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import add_surrogate_to_request
+    add_surrogate_to_request(req, "custom.yep",
+                             allowed_hosts=["platform.yep.com"])
+
+
+def _yep_search_request(query):
+    """Build the Yep API request, or None when no key is configured.
 
     Key sources, in order: the YEP_API_KEY environment variable, or —
     inside the Muse environment — the user's connected Yep account.
+    None means the caller should use the keyless fallback (issue #217).
     """
-    _require_network(ctx, "web_search")
-    query = (query or "").strip()
-    if not query:
-        raise ToolError("web_search needs a non-empty query")
-    try:
-        limit = max(1, min(int(limit), 20))
-    except (TypeError, ValueError):
-        limit = 8
     payload = json.dumps({"query": query}).encode("utf-8")
     req = urllib.request.Request(
         "https://platform.yep.com/api/search", data=payload, method="POST",
@@ -2691,15 +2793,33 @@ def tool_web_search(ctx, query, limit=8):
     key = os.environ.get("YEP_API_KEY")
     if key:
         req.add_header("Authorization", "Bearer %s" % key)
-    else:
-        try:
-            sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-            from dynamic_credentials import add_surrogate_to_request
-            add_surrogate_to_request(req, "custom.yep",
-                                     allowed_hosts=["platform.yep.com"])
-        except Exception:
-            raise ToolError("web_search is not configured: set the YEP_API_KEY "
-                            "environment variable (free key: platform.yep.com)")
+        return req
+    try:
+        _attach_yep_surrogate(req)
+    except Exception:
+        return None
+    return req
+
+
+def tool_web_search(ctx, query, limit=8):
+    """Search the web: Yep Search API when a key is configured, else a
+    keyless DuckDuckGo Lite fallback (issue #217).
+
+    Yep stays the primary backend whenever a key is configured; with no
+    key the tool falls back to DuckDuckGo Lite instead of erroring, and
+    says which backend served the results.
+    """
+    _require_network(ctx, "web_search")
+    query = (query or "").strip()
+    if not query:
+        raise ToolError("web_search needs a non-empty query")
+    try:
+        limit = max(1, min(int(limit), 20))
+    except (TypeError, ValueError):
+        limit = 8
+    req = _yep_search_request(query)
+    if req is None:
+        return _web_search_ddg_lite(query, limit)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))

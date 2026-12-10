@@ -7124,6 +7124,108 @@ class TestWebSearch(unittest.TestCase):
         self.assertIn("2. Two", out)
         self.assertNotIn("Three", out)
 
+    # Issue #217: DuckDuckGo Lite fixture — one plain link, one routed
+    # through /l/?uddg=<url-encoded target>.
+    _DDG_LITE_HTML = (
+        "<html><body><table>"
+        "<tr><td><a class=\"result-link\" "
+        "href=\"https://a.example\">One</a></td></tr>"
+        "<tr><td class=\"result-snippet\">first result</td></tr>"
+        "<tr><td><a class=\"result-link\" "
+        "href=\"https://duckduckgo.com/l/?uddg=https%3A%2F%2Fb.example\">"
+        "Two</a></td></tr>"
+        "<tr><td class=\"result-snippet\">second result</td></tr>"
+        "</table></body></html>"
+    )
+
+    def test_ddg_lite_parser(self):
+        results = la._parse_ddg_lite_results(self._DDG_LITE_HTML)
+        self.assertEqual(results, [
+            ("One", "https://a.example", "first result"),
+            ("Two", "https://b.example", "second result"),
+        ])
+
+    def test_ddg_lite_parser_ignores_empty(self):
+        self.assertEqual(la._parse_ddg_lite_results("<html></html>"), [])
+
+    def test_no_key_falls_back_to_ddg_lite(self):
+        # Issue #217: with no YEP_API_KEY and no connected Yep account,
+        # web_search falls back to DuckDuckGo Lite instead of erroring,
+        # and says which backend served the results.
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self._HTML.encode()
+
+            _HTML = self._DDG_LITE_HTML
+
+        seen = {}
+        orig_open = la.urllib.request.urlopen
+
+        def fake_open(req, timeout=0):
+            seen["url"] = req.full_url
+            return FakeResp()
+
+        orig_key = os.environ.pop("YEP_API_KEY", None)
+        orig_attach = la._attach_yep_surrogate
+        la._attach_yep_surrogate = lambda req: (_ for _ in ()).throw(
+            ImportError("no surrogate"))
+        la.urllib.request.urlopen = fake_open
+        try:
+            out = la.tool_web_search(None, "anything", limit=1)
+        finally:
+            la.urllib.request.urlopen = orig_open
+            la._attach_yep_surrogate = orig_attach
+            if orig_key is None:
+                os.environ.pop("YEP_API_KEY", None)
+            else:
+                os.environ["YEP_API_KEY"] = orig_key
+        self.assertTrue(seen["url"].startswith(
+            "https://lite.duckduckgo.com/lite/?q="), seen["url"])
+        self.assertIn("DuckDuckGo Lite", out)
+        self.assertIn("1. One", out)
+        self.assertNotIn("Two", out)
+
+    def test_ddg_lite_against_local_endpoint(self):
+        # Issue #217: the fallback serves results from a local fake HTTP
+        # endpoint (NEXVORA_DDG_LITE_URL), with no network or real key.
+        html = self._DDG_LITE_HTML.encode()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(html)
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            with patch.dict(os.environ, {
+                    "NEXVORA_DDG_LITE_URL":
+                        "http://127.0.0.1:%d/lite/" % port}):
+                os.environ.pop("YEP_API_KEY", None)
+                with patch.object(la, "_attach_yep_surrogate",
+                                  side_effect=ImportError("no surrogate")):
+                    out = la.tool_web_search(None, "anything", limit=2)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIn("DuckDuckGo Lite", out)
+        self.assertIn("1. One", out)
+        self.assertIn("2. Two", out)
+        self.assertIn("https://b.example", out)
+
 
 class TestUntrustedContent(unittest.TestCase):
     """Issue #91: fetched web / MCP content is labelled untrusted."""

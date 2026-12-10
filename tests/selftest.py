@@ -6828,6 +6828,245 @@ class TestMaxBudgetUsd(unittest.TestCase):
         self.assertTrue((self.root / "app.py").is_file())
 
 
+class TestSessionTokenBudget(unittest.TestCase):
+    """--session-token-budget (fixes #56): configurable session token
+    budget with a warning threshold (default 80%) and a clean stop
+    with outcome token_limit at 100%."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, provider, argv):
+        if not hasattr(provider, "model"):
+            provider.model = "mock-1"
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_warns_at_80_percent_then_stops_at_budget(self):
+        provider = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             # 850 of 1000 tokens: past the 80% warning threshold.
+             "usage": {"input": 600, "output": 250}},
+            {"text": "Writing more.", "tool_calls": [
+                call("2", "write_file", {"path": "b.py",
+                                         "content": "y = 2\n"})],
+             # 1050 cumulative: past the budget itself.
+             "usage": {"input": 100, "output": 100}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go",
+                      session_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        # Both paid-for steps ran their tool calls; no third call.
+        self.assertEqual(provider.calls, 2)
+        self.assertTrue((self.root / "a.py").is_file())
+        self.assertTrue((self.root / "b.py").is_file())
+        self.assertEqual((self.ctx.usage_input, self.ctx.usage_output),
+                         (700, 350))
+        printed = "\n".join(self.printed)
+        self.assertIn("token budget warning", printed)
+        self.assertIn("850 of 1000", printed)
+        self.assertIn("stopped: session token budget of 1000", printed)
+        # Budget pressure is surfaced in the per-turn tokens line.
+        self.assertIn("session 1050/1000 tokens", printed)
+
+    def test_warning_fires_once_per_turn(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 500, "output": 350}},   # 850: warns
+            {"text": "", "tool_calls": [
+                call("2", "write_file", {"path": "b.py",
+                                         "content": "y = 2\n"})],
+             "usage": {"input": 50, "output": 50}},     # 950: no re-warn
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 10, "output": 10}},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "go",
+                              session_token_budget=1000)
+        self.assertEqual(final, "done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        warnings = [line for line in self.printed
+                    if "token budget warning" in line]
+        self.assertEqual(len(warnings), 1)
+
+    def test_custom_warn_threshold(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             # 600 of 1000: below the default 80%, above a 50% threshold.
+             "usage": {"input": 400, "output": 200}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go",
+                      session_token_budget=1000,
+                      token_budget_warn_threshold=0.5)
+        printed = "\n".join(self.printed)
+        self.assertIn("token budget warning", printed)
+        self.assertIn("warning threshold 50%", printed)
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_budget_already_reached_makes_no_call(self):
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        self.ctx.usage_input, self.ctx.usage_output = 700, 300
+        la.agent_turn(provider, self.ctx, [], "go",
+                      session_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        self.assertEqual(provider.calls, 0)
+        self.assertIn("session token budget", "\n".join(self.printed))
+
+    def test_no_tool_call_response_completes_even_over_budget(self):
+        provider = ScriptedProvider([
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 1500, "output": 500}},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "go",
+                              session_token_budget=1000)
+        self.assertEqual(final, "done")
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+
+    def test_no_budget_keeps_output_unchanged(self):
+        provider = ScriptedProvider([
+            {"text": "done", "tool_calls": [],
+             "usage": {"input": 10, "output": 5}},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go")
+        self.assertIn("[tokens: 10 in / 5 out]", self.printed)
+        self.assertNotIn("token budget", "\n".join(self.printed))
+
+    def test_token_limit_exit_code_3_and_json(self):
+        def scripted():
+            return ScriptedProvider([
+                {"text": "Writing.", "tool_calls": [
+                    call("1", "write_file", {"path": "app.py",
+                                             "content": "x = 1\n"})],
+                 "usage": {"input": 60, "output": 50}},
+                {"text": "done", "tool_calls": []},
+            ])
+        rc, _out, err = self._run_main(
+            scripted(), ["--session-token-budget", "100", "do it"])
+        self.assertEqual(rc, 3)
+        self.assertIn("session token budget", err)
+        rc, out, _err = self._run_main(
+            scripted(),
+            ["--json", "--session-token-budget", "100", "do it"])
+        self.assertEqual(rc, 3)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "token_limit")
+        self.assertEqual(data["exit_code"], 3)
+
+    def test_flags_reject_bad_values(self):
+        for argv in (["--session-token-budget", "0", "do it"],
+                     ["--session-token-budget", "-5", "do it"],
+                     ["--token-budget-warn-threshold", "0", "do it"],
+                     ["--token-budget-warn-threshold", "1", "do it"],
+                     ["--token-budget-warn-threshold", "1.5", "do it"]):
+            with self.subTest(argv=argv):
+                rc, _out, err = self._run_main(
+                    _CompletingProvider(), argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("token", err)
+
+    def test_config_keys_and_flag_beats_config(self):
+        (self.root / ".nexvora.json").write_text(json.dumps(
+            {"session_token_budget": 10,
+             "token_budget_warn_threshold": 0.5}), encoding="utf-8")
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 30, "output": 20}},
+            {"text": "done", "tool_calls": []},
+        ])
+        # The config budget (10) stops the run after the first step.
+        rc, _out, err = self._run_main(provider, ["do it"])
+        self.assertEqual(rc, 3)
+        self.assertIn("session token budget", err)
+        # The flag beats the config key, so the same run completes.
+        provider2 = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "write_file", {"path": "a.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 30, "output": 20}},
+            {"text": "done", "tool_calls": []},
+        ])
+        rc, _out, _err = self._run_main(
+            provider2, ["--session-token-budget", "100000", "do it"])
+        self.assertEqual(rc, 0)
+
+    def test_config_validation(self):
+        self.assertIn("session_token_budget", la.CONFIG_KEYS)
+        self.assertIn("token_budget_warn_threshold", la.CONFIG_KEYS)
+        _warnings, errors = la.validate_config_data(
+            {"session_token_budget": 1000,
+             "token_budget_warn_threshold": 0.8}, "x")
+        self.assertEqual(errors, [])
+        for bad in (0, -1, 1.5, "x", True):
+            _warnings, errors = la.validate_config_data(
+                {"session_token_budget": bad}, "x")
+            self.assertTrue(errors, bad)
+        for bad in (0, 1, 1.5, -0.5, "x", True):
+            _warnings, errors = la.validate_config_data(
+                {"token_budget_warn_threshold": bad}, "x")
+            self.assertTrue(errors, bad)
+
+    def test_usage_restored_on_resume_stops_before_call(self):
+        # Cumulative usage is saved with the session and restored on
+        # resume, so a resumed session at the budget stops cleanly
+        # (resumable state) without another provider call.
+        self.ctx.usage_input, self.ctx.usage_output = 700, 350
+        la.save_session("token-budget",
+                        [{"role": "user", "content": "hi"}],
+                        root=str(self.root),
+                        **la._session_save_kwargs(self.ctx))
+        data = la.load_session_data("token-budget")
+        self.assertEqual(data["usage"], {"input": 700, "output": 350})
+        ctx = la.Context(self.root, auto_yes=True,
+                         print_fn=lambda s: None)
+        la.restore_session_checkpoints(ctx, data)
+        self.assertEqual((ctx.usage_input, ctx.usage_output), (700, 350))
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        la.agent_turn(provider, ctx, [], "go", session_token_budget=1000)
+        self.assertEqual(ctx.last_turn_outcome, "token_limit")
+        self.assertEqual(provider.calls, 0)
+
+    def test_child_agent_shares_remaining_token_budget(self):
+        # The parent spends nothing itself; the child crosses the
+        # remaining 1000-token budget on its first call and its usage
+        # counts against the parent session afterwards.
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [
+                call("1", "spawn_agent",
+                     {"task": "write app.py", "max_steps": 5})]},
+            {"text": "Writing.", "tool_calls": [
+                call("2", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 600, "output": 500}},
+            {"text": "done", "tool_calls": []},
+        ])
+        la.agent_turn(provider, self.ctx, [], "go",
+                      session_token_budget=1000)
+        self.assertEqual(self.ctx.last_turn_outcome, "token_limit")
+        self.assertEqual((self.ctx.usage_input, self.ctx.usage_output),
+                         (600, 500))
+        self.assertTrue((self.root / "app.py").is_file())
+        self.assertEqual(provider.calls, 2)
+
+
 class _GarbageThenValidProvider:
     """Scripted provider: each step is a list of tool calls. Records the
     messages it was sent so tests can check the correction it received."""

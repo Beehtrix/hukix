@@ -51,6 +51,8 @@ interactive session.
 | `--rewind` | optional checkpoint `ID` | — | List conversation checkpoints in the saved session (`--resume NAME` picks another, default `last`); with an `ID`, restore messages and files to that checkpoint, save the result as a new fork session, and exit. |
 | `--max-steps` | integer | `40` | Max model/tool steps per turn. Overrides the `max_steps` config key. |
 | `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
+| `--session-token-budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens: the user is warned at the warn threshold (default 80%, shown in the per-turn tokens line) and the run stops cleanly with outcome `token_limit` (exit 3) when usage reaches the budget; the saved session stays resumable. Overrides the `session_token_budget` config key. |
+| `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -124,6 +126,8 @@ file with `nexvora config validate`.
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
+| `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
+| `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
 | `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
@@ -341,6 +345,7 @@ to tell success from failure without parsing output.
 | 2 | — | Usage or config error (bad flag, invalid `.nexvora.json`, missing API key). |
 | 3 | `step_cap` | The turn stopped after `--max-steps` without finishing. Raise `--max-steps` or split the task and retry. |
 | 3 | `budget_cap` | The turn stopped because estimated spend reached `--max-budget-usd` / `max_budget_usd`. The work done so far is preserved; raise the cap or split the task and retry. |
+| 3 | `token_limit` | The turn stopped because cumulative session tokens reached `--session-token-budget` / `session_token_budget` (warned first at the warn threshold, default 80%). The work done so far is preserved and the session stays resumable; raise the budget or split the task and retry. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
@@ -358,7 +363,7 @@ nothing else, so it is safe to parse in scripts:
 ```
 
 The `outcome` field carries the same value as the exit-code table above
-(`completed`, `provider_error`, `step_cap`, `budget_cap`, `interrupted`); `exit_code`
+(`completed`, `provider_error`, `step_cap`, `budget_cap`, `token_limit`, `interrupted`); `exit_code`
 is the matching numeric code and `text` is the agent's final message
 (empty when the run failed before producing one). `cost_usd` is the
 estimated session spend in USD (0.0 when nothing was spent). Human-readable output

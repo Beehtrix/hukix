@@ -93,10 +93,11 @@ nexvora --automate "check PRs every 15m"      # design + save an automation (see
 nexvora --run-automations                     # run every due automation once (for cron)
 nexvora --system-prompt "You are terse." "..."       # replace the built-in system prompt
 nexvora --append-system-prompt-file extra.md "..."   # append after the memory file
+nexvora --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
 ```
 
-Exit codes for one-shot runs (0 completed, 1 provider error, 3 step cap,
-130 interrupted) and `--json` output are documented in
+Exit codes for one-shot runs (0 completed, 1 provider error, 3 step/budget/
+token cap, 130 interrupted) and `--json` output are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
 Shell completions cover subcommands, flags, provider names and saved
@@ -318,7 +319,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 528 tests, no network or API key —
+python3 -m unittest tests.selftest   # 540 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

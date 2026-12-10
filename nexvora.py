@@ -67,6 +67,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,20 @@ MAX_READ_LINES = 1500
 MAX_READ_FILE_BYTES = 1_048_576
 MAX_READ_MANY_FILES = 20  # files per read_many_files call
 READ_FILE_CHUNK_SIZE = 8192
+# view_image (issue #19): images the model can look at. 5 MB is the
+# strictest per-image limit across providers (Anthropic); the long edge
+# is capped at 1568 px (Anthropic's recommended maximum) — larger
+# images are downscaled when Pillow is installed, refused otherwise.
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+IMAGE_MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_DIMENSION = 1568
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
 
@@ -289,6 +304,14 @@ TOOL_SPECS = [
             "files": {"type": "array", "description": "List of files to read; each has path (relative to the project root) and optional start_line/end_line (1-based)"},
         },
         "required": ["files"],
+    },
+    {
+        "name": "view_image",
+        "description": ("Look at a local image file (png, jpg, gif, webp) — a screenshot of the site you just built, a mockup the user provided, or an image asset in the repo — so you can see it instead of guessing from bytes. Use it to visually verify a site after building it. The image is sent to the model in the provider's native image format; images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the limit. Providers without vision support report a clear error instead of receiving the image."),
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+        },
+        "required": ["path"],
     },
     {
         "name": "write_file",
@@ -865,6 +888,12 @@ class Context:
         self.session_name = None
         self.depth = depth      # 0 = main agent; sub-agents run at depth+1
         self.provider = provider  # set by agent_turn; spawn_agent needs it
+        # Image payload for the next tool message (issue #19):
+        # tool_view_image stashes the loaded image here and agent_turn
+        # attaches it to the tool message it appends, then clears it.
+        # The image never travels in a result string, so the tool-output
+        # spill bound and the token estimate never see base64.
+        self._pending_image = None
         # Named sub-agent definition this context runs as (issue #58), or
         # None for an ad-hoc agent. When set, run_tool refuses every tool
         # outside the definition's allowed tools — enforcement lives in
@@ -1293,6 +1322,10 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     )
     if is_binary:
         mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        if mime_type.startswith("image/"):
+            return ("%s is an image file (%s, %d bytes) — read_file cannot show it as text. "
+                    "Use view_image to look at it."
+                    % (path, mime_type, actual_size))
         return ("%s looks like a binary file (%s, %d bytes) — not read as text. "
                 "Use run_shell (e.g. `file`, `xxd | head`) if you really need to inspect it."
                 % (path, mime_type, actual_size))
@@ -1350,6 +1383,182 @@ def tool_read_many_files(ctx, files):
             text = "error: %s" % e
         sections.append("=== %s ===\n%s" % (path, text))
     return _truncate("\n\n".join(sections))
+
+
+def _image_dimensions(data, ext):
+    """Pixel dimensions of an image from its header bytes (issue #19).
+
+    Stdlib only, so the size check works even where Pillow is not
+    installed. Returns (width, height), or None when the header does
+    not parse — the caller then treats the file as invalid. Raises
+    ToolError when the bytes do not match the extension's format at
+    all, so a renamed text file is refused instead of sent to the
+    provider as an image.
+    """
+    if ext == ".png":
+        if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ToolError("not a valid PNG image")
+        if data[12:16] != b"IHDR":
+            return None
+        width, height = struct.unpack(">II", data[16:24])
+        return width, height
+    if ext == ".gif":
+        if len(data) < 10 or data[:6] not in (b"GIF87a", b"GIF89a"):
+            raise ToolError("not a valid GIF image")
+        width, height = struct.unpack("<HH", data[6:10])
+        return width, height
+    if ext in (".jpg", ".jpeg"):
+        if len(data) < 2 or data[:2] != b"\xff\xd8":
+            raise ToolError("not a valid JPEG image")
+        pos = 2
+        while pos + 9 <= len(data):
+            if data[pos] != 0xFF:
+                return None
+            marker = data[pos + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                # SOF segment: length (2), precision (1), height (2),
+                # width (2).
+                height, width = struct.unpack(
+                    ">HH", data[pos + 5:pos + 9])
+                return width, height
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            seg_len = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+            if seg_len < 2:
+                return None
+            pos += 2 + seg_len
+        return None
+    if ext == ".webp":
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            raise ToolError("not a valid WebP image")
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+            return width, height
+        if chunk == b"VP8L" and len(data) >= 25:
+            bits = int.from_bytes(data[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        if chunk == b"VP8 " and len(data) >= 30:
+            if data[23:26] != b"\x9d\x01\x2a":
+                return None
+            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return width, height
+        return None
+    return None
+
+
+def _downscale_image(data, media_type, max_dimension):
+    """Downscale an image to `max_dimension` px on the long edge.
+
+    Returns (data, (width, height)) as bytes of the same format, or
+    None when Pillow is not installed — the caller then refuses the
+    image with the stated limit instead of sending an oversized one.
+    Pillow is an optional dependency: the tool works without it for
+    images already inside the limits. Animated GIFs are reduced to
+    their first frame.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.load()
+            width, height = img.size
+            if max(width, height) <= max_dimension:
+                return data, (width, height)
+            img.thumbnail((max_dimension, max_dimension),
+                          Image.LANCZOS)
+            out = io.BytesIO()
+            fmt = {"image/png": "PNG", "image/jpeg": "JPEG",
+                   "image/gif": "GIF", "image/webp": "WEBP"}[media_type]
+            save_kwargs = {"quality": 85} if fmt == "JPEG" else {}
+            img.save(out, fmt, **save_kwargs)
+            return out.getvalue(), img.size
+    except Exception:
+        return None
+
+
+def tool_view_image(ctx, path):
+    """Load a local image file for the model to look at (issue #19).
+
+    The image bytes travel to the provider on the tool message (see
+    agent_turn, which attaches ``ctx._pending_image``), never in the
+    result string — base64 in the transcript would hit the tool-output
+    spill bound and the token estimate. The result string is only the
+    short human-readable summary. Providers that cannot see images
+    are refused here with a model-readable error, so the turn
+    continues instead of dying on a provider 400.
+    """
+    provider = getattr(ctx, "provider", None)
+    if provider is not None \
+            and not getattr(provider, "supports_vision", True):
+        raise ToolError(
+            "view_image is not supported by the current provider "
+            "(%s does not support images). Describe the image in "
+            "words, or switch to a vision-capable provider "
+            "(anthropic, openai or gemini)."
+            % getattr(provider, "name", "this provider"))
+    p = _resolve(ctx, path)
+    if not p.is_file():
+        if not p.exists():
+            ctx.forget_read(p)  # the agent has now seen that it is gone
+        raise ToolError("no such file: %s" % path)
+    ext = p.suffix.lower()
+    if ext not in IMAGE_EXTENSIONS:
+        raise ToolError(
+            "view_image needs an image file (png, jpg, gif, webp); "
+            "%s is not one" % path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    if size > MAX_IMAGE_BYTES:
+        raise ToolError(
+            "%s is too large to view (%d bytes; limit %d bytes). "
+            "Downscale it or crop it first."
+            % (path, size, MAX_IMAGE_BYTES))
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    media_type = IMAGE_MEDIA_TYPES[ext]
+    dims = _image_dimensions(data, ext)
+    if dims is None:
+        raise ToolError(
+            "%s could not be read as a %s image (header unreadable)"
+            % (path, ext.lstrip(".")))
+    downscaled = False
+    if max(dims) > MAX_IMAGE_DIMENSION:
+        scaled = _downscale_image(data, media_type, MAX_IMAGE_DIMENSION)
+        if scaled is None:
+            raise ToolError(
+                "%s is %dx%d px; the long edge must be at most %d px "
+                "and this install cannot downscale it (Pillow is not "
+                "installed). Resize it first."
+                % (path, dims[0], dims[1], MAX_IMAGE_DIMENSION))
+        data, dims = scaled
+        downscaled = True
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ToolError(
+                "%s is still too large after downscaling (%d bytes; "
+                "limit %d bytes). Crop it first."
+                % (path, len(data), MAX_IMAGE_BYTES))
+    ctx._pending_image = {
+        "media_type": media_type,
+        "data": base64.b64encode(data).decode("ascii"),
+        "width": dims[0],
+        "height": dims[1],
+    }
+    return ("Viewed image %s (%s, %dx%d, %d bytes%s). Describe what "
+            "you see in it — layout, text, colours, anything broken "
+            "or off — and use that, not a guess, for what you do next."
+            % (path, media_type, dims[0], dims[1], len(data),
+               " (downscaled to fit the %d px limit)"
+               % MAX_IMAGE_DIMENSION if downscaled else ""))
 
 
 def _atomic_write_text(p, content):
@@ -4138,6 +4347,7 @@ def design_automation(provider, ctx, instruction):
 TOOL_FUNCS = {
     "read_file": tool_read_file,
     "read_many_files": tool_read_many_files,
+    "view_image": tool_view_image,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
@@ -6019,6 +6229,7 @@ def parse_tool_names(text, flag):
 
 class AnthropicProvider:
     name = "anthropic"
+    supports_vision = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -6038,8 +6249,23 @@ class AnthropicProvider:
                                    "name": tc["name"], "input": tc["args"]})
                 out.append({"role": "assistant", "content": blocks})
             elif m["role"] == "tool":
+                # Issue #19: a tool result carrying an image (from
+                # view_image) becomes a tool_result whose content is a
+                # block list — text plus a native image block. Plain
+                # results keep the string form the goldens pin down.
+                content = m["content"]
+                image = m.get("image")
+                if image:
+                    blocks = []
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                    blocks.append({"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": image["media_type"],
+                        "data": image["data"]}})
+                    content = blocks
                 block = {"type": "tool_result", "tool_use_id": m["tool_call_id"],
-                         "content": m["content"]}
+                         "content": content}
                 if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
                     out[-1]["content"].append(block)
                 else:
@@ -6154,6 +6380,7 @@ class AnthropicProvider:
 
 class OpenAIProvider:
     name = "openai"
+    supports_vision = True
 
     def __init__(self, api_key, model, base_url="https://api.openai.com/v1"):
         self.api_key = api_key
@@ -6177,6 +6404,19 @@ class OpenAIProvider:
             elif m["role"] == "tool":
                 out.append({"role": "tool", "tool_call_id": m["tool_call_id"],
                             "content": m["content"]})
+                # Issue #19: chat completions takes image parts only on
+                # user messages, so the picture follows its tool result
+                # as one — the tool result itself stays linked to the
+                # call by id, and the model still sees the image in
+                # the same turn.
+                image = m.get("image")
+                if image:
+                    out.append({"role": "user", "content": [
+                        {"type": "text",
+                         "text": "Image from view_image:"},
+                        {"type": "image_url", "image_url": {
+                            "url": "data:%s;base64,%s"
+                                   % (image["media_type"], image["data"])}}]})
         return out
 
     def chat(self, system, messages):
@@ -6277,6 +6517,7 @@ class GeminiProvider:
     same-role contents are merged — the API expects alternating turns.
     """
     name = "gemini"
+    supports_vision = True
 
     def __init__(self, api_key, model):
         self.api_key = api_key
@@ -6308,6 +6549,15 @@ class GeminiProvider:
                 parts = [{"functionResponse": {
                     "name": m["name"],
                     "response": {"result": m["content"]}}}]
+                # Issue #19: a functionResponse carries text only, so
+                # the picture rides along as an inlineData part of the
+                # same user turn — the model sees image and result
+                # together, and the response still matches by name.
+                image = m.get("image")
+                if image:
+                    parts.append({"inlineData": {
+                        "mimeType": image["media_type"],
+                        "data": image["data"]}})
             else:
                 continue
             if contents and contents[-1]["role"] == role:
@@ -6495,6 +6745,7 @@ class FakeProvider:
     """
 
     name = "fake"
+    supports_vision = False  # issue #19: scripted replies cannot see images
 
     def __init__(self, script, model="fake-model", context_budget=None):
         self.script = list(script)
@@ -6711,6 +6962,10 @@ def make_provider(provider_name=None, model=None):
                               base_url)
         prov.name = provider_name
         prov.context_budget = LOCAL_CONTEXT_BUDGET
+        # Issue #19: the local presets' default models are text-only
+        # coders, so view_image refuses with a clear error instead of
+        # sending an image the runtime would reject with a 400.
+        prov.supports_vision = False
         return prov
     if provider_name:
         raise ToolError(
@@ -6731,7 +6986,7 @@ def make_provider(provider_name=None, model=None):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file"):
+    if name in ("read_file", "write_file", "edit_file", "view_image"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")
@@ -6788,6 +7043,19 @@ def _estimate_tokens(messages):
         total += len(m.get("content") or "")
         for tc in m.get("tool_calls", []):
             total += len(json.dumps(tc.get("args") or {}))
+        # Issue #19: an attached image costs tokens too (its bytes are
+        # not in the text). Anthropic's scale is roughly one token per
+        # 750 pixels, so a 1568 px image is ~3k tokens; a picture whose
+        # size is unknown is charged a flat 1000.
+        image = m.get("image") or {}
+        if image:
+            width = image.get("width") or 0
+            height = image.get("height") or 0
+            if width and height:
+                image_tokens = max(85, (width * height) // 750)
+            else:
+                image_tokens = 1000
+            total += image_tokens * 4  # counted in chars, like the text
     return total // 4
 
 
@@ -6828,10 +7096,18 @@ def _guard_context(messages, budget=DEFAULT_CONTEXT_BUDGET):
     for m in messages:
         if _estimate_tokens(messages) <= budget:
             break
-        if m["role"] == "tool" and len(m.get("content") or "") > 400:
-            m["content"] = ("[older tool result trimmed to save context — "
-                            "original was %d chars; re-run the tool if you need it again]"
-                            % len(m["content"]))
+        if m["role"] == "tool" and (len(m.get("content") or "") > 400
+                                    or "image" in m):
+            if len(m.get("content") or "") > 400:
+                m["content"] = ("[older tool result trimmed to save context — "
+                                "original was %d chars; re-run the tool if you need it again]"
+                                % len(m["content"]))
+            # Issue #19: an attached image is the bulk of the message
+            # even when its summary text is short; drop the picture
+            # (the summary stays, and view_image re-loads it).
+            if m.pop("image", None) is not None:
+                m["content"] += ("\n[image dropped to save context — "
+                                 "re-run view_image if you need to see it again]")
 
 
 def _message_digest(messages, per_msg=500):
@@ -7217,8 +7493,17 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     result = _bound_tool_output(ctx, tc["name"], result)
                 _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
                                   "id": tc["id"], "content": result})
-                messages.append({"role": "tool", "tool_call_id": tc["id"],
-                                 "name": tc["name"], "content": result})
+                tool_msg = {"role": "tool", "tool_call_id": tc["id"],
+                            "name": tc["name"], "content": result}
+                # Issue #19: view_image stashes the loaded image on the
+                # context; attach it to this tool message (as the
+                # "image" key the providers convert) and clear it, so
+                # a later call never inherits a stale picture.
+                image = getattr(ctx, "_pending_image", None)
+                ctx._pending_image = None
+                if image is not None and tc["name"] == "view_image":
+                    tool_msg["image"] = image
+                messages.append(tool_msg)
             if malformed:
                 if ctx.last_turn_requeries >= MAX_REQUERIES:
                     ctx.last_turn_outcome = TURN_MALFORMED_CALL
@@ -7725,6 +8010,22 @@ def _deserialize_file_checkpoints(entries):
     return out
 
 
+def _strip_message_images(messages):
+    """Copy of `messages` without attached image payloads (issue #19).
+
+    Saved sessions keep the view_image summary text, not the base64
+    bytes: a resumed session stays small, and the model re-runs
+    view_image if it needs to see the picture again. In-memory
+    messages are untouched.
+    """
+    stripped = []
+    for m in messages or []:
+        if isinstance(m, dict) and "image" in m:
+            m = {k: v for k, v in m.items() if k != "image"}
+        stripped.append(m)
+    return stripped
+
+
 def save_session(name, messages, root=None, checkpoints=None,
                  file_checkpoints=None, todos=None, provider=None,
                  model=None, usage=None, cost_usd=None):
@@ -7737,7 +8038,16 @@ def save_session(name, messages, root=None, checkpoints=None,
     # Issue #89: the saved transcript carries no secret. Tool
     # results are already redacted on entry; this pass catches anything
     # else (a pasted key, an assistant echo) before it lands on disk.
-    payload = {"version": VERSION, "messages": _redact_value(messages),
+    # Issue #19: conversation checkpoints snapshot the messages too,
+    # so their images are stripped the same way as the live transcript.
+    saved_checkpoints = []
+    for cp in (checkpoints or []):
+        if isinstance(cp, dict) and isinstance(cp.get("messages"), list):
+            cp = dict(cp)
+            cp["messages"] = _strip_message_images(cp["messages"])
+        saved_checkpoints.append(cp)
+    payload = {"version": VERSION,
+               "messages": _redact_value(_strip_message_images(messages)),
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
                "provider": provider or None,
@@ -7750,7 +8060,7 @@ def save_session(name, messages, root=None, checkpoints=None,
                "cost_usd": (round(float(cost_usd), 4)
                             if isinstance(cost_usd, (int, float))
                             else None),
-               "checkpoints": _redact_value(checkpoints or []),
+               "checkpoints": _redact_value(saved_checkpoints),
                "file_checkpoints": _serialize_file_checkpoints(
                    file_checkpoints),
                "todos": copy.deepcopy(todos or [])}

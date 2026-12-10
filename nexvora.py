@@ -34,7 +34,8 @@ Usage:
   nexvora --automate "check PRs every 15m"   # design + save an automation
   nexvora --run-automations                  # run due automations (for cron)
   nexvora --json "add a login form"          # one-shot; prints one JSON object
-                                             # {"outcome", "exit_code", "text"} (see docs/cli-reference.md)
+                                             # {"outcome", "stop_reason", "exit_code", "text", "steps",
+                                             #  "usage", ...} (see docs/cli-reference.md)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -92,8 +93,11 @@ EXIT_DOCTOR_FAILED = 1    # `nexvora doctor` found a failing check (same code as
 # endpoint must fail fast instead of hanging the checkup.
 DOCTOR_ENDPOINT_TIMEOUT = 5.0
 
-# One-shot turn outcomes, reported by agent_turn on ctx.last_turn_outcome
-# and by --json as the "outcome" field.
+# Structured stop reasons (issue #57): every agent_turn exit path ends
+# with exactly one of these. Reported by agent_turn on
+# ctx.last_turn_outcome / ctx.last_turn_result, by --json as both the
+# "outcome" and "stop_reason" fields, and verbatim as "stop_reason" in
+# automation run history/logs and detached run records.
 TURN_COMPLETED = "completed"
 TURN_STEP_CAP = "step_cap"
 TURN_PROVIDER_ERROR = "provider_error"
@@ -108,6 +112,46 @@ TURN_TOKEN_LIMIT = "token_limit"
 # Default fraction of the session token budget at which the user is
 # warned (issue #56); override with token_budget_warn_threshold.
 DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
+STOP_REASONS = frozenset({
+    TURN_COMPLETED, TURN_STEP_CAP, TURN_PROVIDER_ERROR,
+    TURN_INTERRUPTED, TURN_MALFORMED_CALL, TURN_BUDGET_CAP,
+    TURN_TOKEN_LIMIT,
+})
+
+
+class TurnResult(str):
+    """Structured result of one agent turn (issue #57).
+
+    Behaves as the turn's final-text string — equality, concatenation,
+    .strip() and JSON serialisation all see plain text, so existing
+    callers that treat agent_turn's return as a string keep working —
+    and additionally carries why the turn stopped: ``stop_reason``
+    (one of STOP_REASONS), ``steps`` (provider calls made this turn),
+    ``usage`` ({"input", "output", "total"} token totals) and
+    ``cost_usd`` (estimated spend this turn). ``text`` is the final
+    text as a plain str.
+    """
+
+    def __new__(cls, text="", stop_reason=TURN_COMPLETED, steps=0,
+                usage=None, cost_usd=0.0):
+        if stop_reason not in STOP_REASONS:
+            raise ValueError("unknown stop reason %r (expected one of %s)"
+                             % (stop_reason, ", ".join(sorted(STOP_REASONS))))
+        obj = super().__new__(cls, text or "")
+        obj.text = str(text or "")
+        obj.stop_reason = stop_reason
+        obj.steps = int(steps)
+        usage = usage or {}
+        obj.usage = {"input": int(usage.get("input", 0) or 0),
+                     "output": int(usage.get("output", 0) or 0)}
+        obj.usage["total"] = obj.usage["input"] + obj.usage["output"]
+        obj.cost_usd = float(cost_usd)
+        return obj
+
+    @property
+    def outcome(self):
+        """Alias for stop_reason, matching the --json "outcome" field."""
+        return self.stop_reason
 
 # Requeries: how many times a turn re-asks the model after a tool call
 # whose arguments were not valid JSON. The model gets a targeted correction
@@ -850,6 +894,10 @@ class Context:
         self.session_token_budget = None
         self.token_budget_warn_threshold = (
             DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)
+        # Structured result of the most recent agent_turn (issue #57):
+        # a TurnResult, or None before the first turn. agent_turn sets
+        # it on every exit path, raising ones included.
+        self.last_turn_result = None
 
     @staticmethod
     def _registry_key(path):
@@ -3748,9 +3796,12 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
     Appends one line per run to .nexvora/automations/logs/<name>.log and
     stores the last 50 runs and stamps last_run in the spec — also on failure, so a broken job does
     not hot-loop on every scheduler tick. A job that fails — with a
-    ToolError or any unexpected exception — is recorded as an error and
-    the remaining due jobs still run. Returns a list of
-    {"name", "status", "summary"} dicts, one per job that ran.
+    ToolError or any unexpected exception — is recorded with status
+    "error" and the verbatim structured stop_reason (issue #57, e.g.
+    "provider_error", never a generic "error") and the remaining due
+    jobs still run. Returns a list of
+    {"name", "status", "stop_reason", "summary"} dicts, one per job
+    that ran.
     """
     now = now or datetime.now()
     results = []
@@ -3759,7 +3810,7 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
             continue
         started_at = datetime.now()
         stats = {"steps": 0, "usage": {"input": 0, "output": 0},
-                 "cost_usd": 0.0, "stop_reason": "error"}
+                 "cost_usd": 0.0, "stop_reason": TURN_COMPLETED}
         try:
             final = agent_turn(
                 provider, ctx, [], spec["task"],
@@ -3768,15 +3819,26 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
                 session_token_budget=session_token_budget,
                 token_budget_warn_threshold=token_budget_warn_threshold)
             status, summary = "ok", (final or "").strip()
-            stats["stop_reason"] = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+            # agent_turn filled stats["stop_reason"] verbatim; the
+            # TurnResult carries the same value.
+            stats["stop_reason"] = getattr(
+                final, "stop_reason", stats.get("stop_reason"))
+            if stats["stop_reason"] not in STOP_REASONS:
+                stats["stop_reason"] = TURN_COMPLETED
             if stats["stop_reason"] != TURN_COMPLETED:
                 status = "stopped"
         except ToolError as e:
             status, summary = "error", str(e)
+            if stats.get("stop_reason") in (None, TURN_COMPLETED) \
+                    or stats.get("stop_reason") not in STOP_REASONS:
+                stats["stop_reason"] = TURN_PROVIDER_ERROR
         except Exception as e:
             # One job's unexpected failure must not abort the run:
             # record it like any other per-job error and keep going.
             status, summary = "error", "unexpected error: %s" % e
+            if stats.get("stop_reason") in (None, TURN_COMPLETED) \
+                    or stats.get("stop_reason") not in STOP_REASONS:
+                stats["stop_reason"] = TURN_PROVIDER_ERROR
         finally:
             # A job's background tasks die with the job (issue #17).
             finish_background_tasks(ctx)
@@ -3795,10 +3857,12 @@ def run_due_automations(provider, ctx, system=None, max_steps=40, now=None,
         log_path = _resolve(ctx, ".nexvora/automations/logs/%s.log" % spec["name"])
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write("%s [%s] schedule=%s status=%s — %s\n"
+            fh.write("%s [%s] schedule=%s status=%s stop_reason=%s — %s\n"
                      % (stamp, spec["name"], spec.get("schedule"), status,
-                        entry["summary"]))
-        results.append({"name": spec["name"], "status": status, "summary": summary})
+                        entry["stop_reason"], entry["summary"]))
+        results.append({"name": spec["name"], "status": status,
+                        "stop_reason": entry["stop_reason"],
+                        "summary": summary})
     return results
 
 
@@ -6498,17 +6562,25 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                stats=None, max_budget_usd=None, session_token_budget=None,
                token_budget_warn_threshold=(
                    DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD)):
-    """Run one user turn (possibly many model/tool steps). Returns final text.
+    """Run one user turn (possibly many model/tool steps).
 
-    Records the turn outcome on ``ctx.last_turn_outcome``: "completed" when
-    the agent finishes its turn normally, "step_cap" when it stops after
-    ``max_steps`` without finishing, "malformed_call" when tool calls stay
-    unparseable after MAX_REQUERIES requeries (``ctx.last_turn_requeries``
-    counts the requeries made this turn). Provider failures raise (ToolError
-    or the provider's own exception) and leave the outcome unset — except
-    a context-overflow (ProviderError kind "context-overflow"), which
+    Returns a TurnResult: the final text as a string, carrying the
+    structured stop reason (issue #57) — one of STOP_REASONS — plus
+    steps used (provider calls made this turn), usage totals and
+    estimated cost. The same result is recorded on
+    ``ctx.last_turn_result`` with ``ctx.last_turn_outcome`` holding
+    the reason verbatim, and mirrored into ``stats`` when given
+    ("stop_reason", "steps", "usage", "cost_usd"). Every exit path is
+    mapped: "completed", "step_cap" (stopped after ``max_steps``),
+    "malformed_call" (tool calls still unparseable after
+    MAX_REQUERIES requeries; ``ctx.last_turn_requeries`` counts them),
+    "budget_cap", "token_limit", "provider_error" and
+    "interrupted". Provider
+    failures and KeyboardInterrupt still raise, but only after the
+    result (empty text, steps/usage so far) is recorded — except a
+    context-overflow (ProviderError kind "context-overflow"), which
     compacts the conversation and retries the call once instead of
-    ending the turn at a dead end.
+    ending the turn at a dead end; that retry is not a stop.
 
     ``max_budget_usd`` (issue #41) is a hard spending cap for the
     session: when the estimated spend accumulated on
@@ -6532,26 +6604,10 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ctx.token_budget_warn_threshold = token_budget_warn_threshold
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
-    # Lifecycle hook (issue #71): the prompt is submitted to the model
-    # only after this fires; a failing hook warns once and never blocks
-    # the turn (only PreToolUse can block, and only a tool call).
-    run_lifecycle_hook(ctx, "UserPromptSubmit", {"prompt": user_text})
-    # Conversation checkpoint for this turn (fixes #10): snapshot the
-    # message state and file-checkpoint seq before the turn starts, so
-    # /rewind can undo the whole turn, files included.
-    snapshot = getattr(ctx, "snapshot_conversation", None)
-    if snapshot is not None:
-        snapshot(messages, user_text)
-    # Issue #89: the model never sees a secret from the prompt or a
-    # tool result -- the configured provider key included, even when it
-    # came from a connector rather than the environment.
-    _provider_key = getattr(provider, "api_key", None)
-    messages.append({"role": "user",
-                     "content": _redact_secrets(user_text, [_provider_key])})
     final_text = ""
     usage_in = usage_out = 0
     turn_cost_usd = 0.0
-    warned_80 = False
+    steps_used = 0
     warned_token_budget = False
 
     def _cumulative_tokens():
@@ -6575,192 +6631,250 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 % (used, session_token_budget,
                    100.0 * used / session_token_budget,
                    100.0 * token_budget_warn_threshold))
-    budget = _context_budget(provider)
-    overflow_retried = False
-    if os.environ.get("NEXVORA_DEBUG"):
-        print("context budget: %d tokens" % budget, file=sys.stderr)
-    for step in range(max_steps):
+
+    def _record(stop_reason, text=""):
+        """Record the structured result (issue #57) on ctx and stats."""
+        result = TurnResult(text, stop_reason=stop_reason,
+                            steps=steps_used,
+                            usage={"input": usage_in, "output": usage_out},
+                            cost_usd=round(turn_cost_usd, 4))
+        ctx.last_turn_outcome = stop_reason
+        ctx.last_turn_result = result
         if stats is not None:
-            stats["steps"] = step + 1
-        # Issue #41: stop before another provider call when the cap is
-        # already reached (e.g. a resumed session) — no call is made.
-        if (max_budget_usd is not None
-                and ctx.session_cost_usd >= max_budget_usd):
-            ctx.last_turn_outcome = TURN_BUDGET_CAP
-            ctx.print_fn("(stopped: budget cap of $%.2f reached — "
-                         "estimated spend $%.2f)"
-                         % (max_budget_usd, ctx.session_cost_usd))
-            break
-        # Issue #56: same pre-call stop for the session token budget
-        # (e.g. a resumed session already at the cap) — no call made.
-        # A session resumed past the warning threshold is warned here,
-        # before the call that might cross the budget itself.
-        if (session_token_budget is not None
-                and _cumulative_tokens() >= session_token_budget):
-            ctx.last_turn_outcome = TURN_TOKEN_LIMIT
-            ctx.print_fn("(stopped: session token budget of %d tokens "
-                         "reached — %d tokens used)"
-                         % (session_token_budget, _cumulative_tokens()))
-            break
-        _maybe_warn_token_budget()
-        _guard_context(messages, budget)
-        if _estimate_tokens(messages) > budget:
-            _compact_context(provider, system or SYSTEM_PROMPT, messages,
-                             budget=budget)
-        resp = None
-        streamed = {"shown": False}
-        stream_fn = getattr(ctx, "stream_fn", None)
-        chat_stream = getattr(provider, "chat_stream", None)
-        try:
-            if chat_stream is not None and stream_fn is not None:
-                def _on_text(chunk):
-                    streamed["shown"] = True
-                    stream_fn(chunk)
-                try:
-                    resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
-                    if streamed["shown"]:
-                        stream_fn("\n")
-                except ProviderError:
-                    if streamed["shown"]:
-                        raise  # already shown: keep the classified error
-                    resp = None  # nothing shown yet — fall back to a plain call
-                except Exception as e:
-                    if streamed["shown"]:
-                        raise ToolError("stream interrupted: %s" % e)
-                    resp = None  # nothing shown yet — fall back to a plain call
-            if resp is None:
-                resp = provider.chat(system or SYSTEM_PROMPT, messages)
-        except ProviderError as e:
-            if (e.kind == "context-overflow" and not overflow_retried
-                    and _compact_context(provider, system or SYSTEM_PROMPT,
-                                         messages, budget=budget, force=True)):
-                # The provider's effective limit is stricter than our
-                # estimate, so compact even though the transcript looks
-                # inside budget — then retry the call once.
-                overflow_retried = True
-                ctx.print_fn("(context overflow — compacted the conversation "
-                             "and retrying; /compact shrinks it any time)")
-                continue
-            raise
-        u = resp.get("usage") or {}
-        usage_in += u.get("input", 0)
-        usage_out += u.get("output", 0)
-        ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
-        ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
-        if stats is not None:
+            stats["stop_reason"] = stop_reason
+            stats["steps"] = steps_used
             stats["usage"] = {"input": usage_in, "output": usage_out}
-        # Issue #41: price this call against the spending cap. The
-        # warning fires here; the stop itself happens at the end of
-        # the step (below), so the tool calls in the response that
-        # crossed the cap — already paid for — still run, and the
-        # turn's partial work is preserved. Only the next provider
-        # call, which would add spend, is blocked.
-        call_cost = estimate_cost_usd(
-            u.get("input", 0), u.get("output", 0),
-            getattr(provider, "model", None),
-            getattr(provider, "name", None))
-        turn_cost_usd += call_cost
-        ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
-                                + call_cost)
-        if stats is not None:
             stats["cost_usd"] = round(turn_cost_usd, 4)
-        if (max_budget_usd is not None and not warned_80
-                and ctx.session_cost_usd >= 0.8 * max_budget_usd
-                and ctx.session_cost_usd < max_budget_usd):
-            warned_80 = True
-            ctx.print_fn("(budget warning: estimated spend $%.2f is "
-                         "80%% of the $%.2f cap)"
-                         % (ctx.session_cost_usd, max_budget_usd))
-        # Issue #56: the token-budget warning fires here too; the stop
-        # itself happens at the end of the step (below), mirroring the
-        # spending cap.
-        _maybe_warn_token_budget()
-        msg = {"role": "assistant", "content": resp["text"]}
-        if resp["tool_calls"]:
-            msg["tool_calls"] = resp["tool_calls"]
-        messages.append(msg)
-        if resp["text"]:
-            if not streamed["shown"]:
-                # User-facing display: untrusted-content markers belong
-                # to the model-facing message, not the transcript.
-                ctx.print_fn(strip_untrusted_markers(resp["text"]))
-            final_text = resp["text"]
-        if not resp["tool_calls"]:
-            break
-        malformed = []
-        for tc in resp["tool_calls"]:
-            if tc.get("args_error"):
-                # Unparseable call: not a tool execution error. Do not run
-                # it; tell the model exactly what was wrong and requery.
-                malformed.append(tc)
-                result = _redact_secrets(
-                    _malformed_call_message(tc), [_provider_key])
-                debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
-            else:
-                ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                result = run_tool(ctx, tc["name"], tc["args"])
-                result = _redact_secrets(result, [_provider_key])
-                result = _bound_tool_output(ctx, tc["name"], result)
-            messages.append({"role": "tool", "tool_call_id": tc["id"],
-                             "name": tc["name"], "content": result})
-        if malformed:
-            if ctx.last_turn_requeries >= MAX_REQUERIES:
-                ctx.last_turn_outcome = TURN_MALFORMED_CALL
-                ctx.print_fn("(stopped: %d malformed tool call(s) after %d requeries)"
-                             % (len(malformed), MAX_REQUERIES))
+        return result
+
+    try:
+        # Lifecycle hook (issue #71): the prompt is submitted to the model
+        # only after this fires; a failing hook warns once and never blocks
+        # the turn (only PreToolUse can block, and only a tool call).
+        run_lifecycle_hook(ctx, "UserPromptSubmit", {"prompt": user_text})
+        # Conversation checkpoint for this turn (fixes #10): snapshot the
+        # message state and file-checkpoint seq before the turn starts, so
+        # /rewind can undo the whole turn, files included.
+        snapshot = getattr(ctx, "snapshot_conversation", None)
+        if snapshot is not None:
+            snapshot(messages, user_text)
+        # Issue #89: the model never sees a secret from the prompt or a
+        # tool result -- the configured provider key included, even when it
+        # came from a connector rather than the environment.
+        _provider_key = getattr(provider, "api_key", None)
+        messages.append({"role": "user",
+                         "content": _redact_secrets(user_text, [_provider_key])})
+        warned_80 = False
+        budget = _context_budget(provider)
+        overflow_retried = False
+        if os.environ.get("NEXVORA_DEBUG"):
+            print("context budget: %d tokens" % budget, file=sys.stderr)
+        for step in range(max_steps):
+            # Issue #41: stop before another provider call when the cap is
+            # already reached (e.g. a resumed session) — no call is made.
+            if (max_budget_usd is not None
+                    and ctx.session_cost_usd >= max_budget_usd):
+                ctx.last_turn_outcome = TURN_BUDGET_CAP
+                ctx.print_fn("(stopped: budget cap of $%.2f reached — "
+                             "estimated spend $%.2f)"
+                             % (max_budget_usd, ctx.session_cost_usd))
                 break
-            ctx.last_turn_requeries += 1
-            debug_log("requery", "%d/%d after %s" % (
-                ctx.last_turn_requeries, MAX_REQUERIES,
-                ", ".join(tc["name"] for tc in malformed)))
-            ctx.print_fn("  (requery %d/%d: malformed tool call)"
-                         % (ctx.last_turn_requeries, MAX_REQUERIES))
-        # Issue #41: the spending cap stops the turn at the end of
-        # the step that crossed it — after that step's tool calls
-        # ran — instead of letting the loop make another provider
-        # call. A malformed-call requery is a provider call too, so
-        # the cap wins over requerying.
-        if (max_budget_usd is not None
-                and ctx.session_cost_usd >= max_budget_usd):
-            ctx.last_turn_outcome = TURN_BUDGET_CAP
-            ctx.print_fn("(stopped: budget cap of $%.2f reached — "
-                         "estimated spend $%.2f)"
-                         % (max_budget_usd, ctx.session_cost_usd))
-            break
-        # Issue #56: the token budget stops the turn at the end of
-        # the step that crossed it — after that step's tool calls
-        # ran — instead of another provider call; it likewise wins
-        # over a malformed-call requery.
-        if (session_token_budget is not None
-                and _cumulative_tokens() >= session_token_budget):
-            ctx.last_turn_outcome = TURN_TOKEN_LIMIT
-            ctx.print_fn("(stopped: session token budget of %d tokens "
-                         "reached — %d tokens used)"
-                         % (session_token_budget, _cumulative_tokens()))
-            break
-    else:
-        ctx.last_turn_outcome = TURN_STEP_CAP
-        ctx.print_fn("(stopped after %d steps)" % max_steps)
-    if usage_in or usage_out or session_token_budget is not None:
-        line = "[tokens: %d in / %d out" % (usage_in, usage_out)
-        if session_token_budget is not None:
-            # Issue #56: surface budget pressure in the per-turn line.
-            used = _cumulative_tokens()
-            line += (" — session %d/%d tokens (%.0f%% of token budget)"
-                     % (used, session_token_budget,
-                        100.0 * used / session_token_budget
-                        if session_token_budget else 100.0))
-        ctx.print_fn(line + "]")
-    if max_budget_usd is not None:
-        ctx.print_fn("[estimated spend: $%.4f this turn / $%.4f this "
-                     "session — cap $%.2f]"
-                     % (turn_cost_usd, ctx.session_cost_usd, max_budget_usd))
-    # Lifecycle hook (issue #71): the turn is over — completed, step
-    # cap, or malformed-call stop. Provider errors raise out of here
-    # before this point, so Stop fires only for a finished turn.
-    run_lifecycle_hook(ctx, "Stop",
-                       {"stop_reason": ctx.last_turn_outcome})
-    return final_text
+            # Issue #56: same pre-call stop for the session token
+            # budget (e.g. a resumed session already at the cap) —
+            # no call made. A session resumed past the warning
+            # threshold is warned here, before the call that might
+            # cross the budget itself.
+            if (session_token_budget is not None
+                    and _cumulative_tokens() >= session_token_budget):
+                ctx.last_turn_outcome = TURN_TOKEN_LIMIT
+                ctx.print_fn("(stopped: session token budget of %d "
+                             "tokens reached — %d tokens used)"
+                             % (session_token_budget,
+                                _cumulative_tokens()))
+                break
+            _maybe_warn_token_budget()
+            _guard_context(messages, budget)
+            if _estimate_tokens(messages) > budget:
+                _compact_context(provider, system or SYSTEM_PROMPT, messages,
+                                 budget=budget)
+            resp = None
+            streamed = {"shown": False}
+            stream_fn = getattr(ctx, "stream_fn", None)
+            chat_stream = getattr(provider, "chat_stream", None)
+            try:
+                if chat_stream is not None and stream_fn is not None:
+                    def _on_text(chunk):
+                        streamed["shown"] = True
+                        stream_fn(chunk)
+                    # Steps used = provider calls made this turn
+                    # (issue #57): count each attempt, including a
+                    # stream fallback and an overflow retry below.
+                    # The compaction summariser call is auxiliary and
+                    # is not a turn step.
+                    steps_used += 1
+                    if stats is not None:
+                        stats["steps"] = steps_used
+                    try:
+                        resp = chat_stream(system or SYSTEM_PROMPT, messages, _on_text)
+                        if streamed["shown"]:
+                            stream_fn("\n")
+                    except ProviderError:
+                        if streamed["shown"]:
+                            raise  # already shown: keep the classified error
+                        resp = None  # nothing shown yet — fall back to a plain call
+                    except Exception as e:
+                        if streamed["shown"]:
+                            raise ToolError("stream interrupted: %s" % e)
+                        resp = None  # nothing shown yet — fall back to a plain call
+                if resp is None:
+                    steps_used += 1
+                    if stats is not None:
+                        stats["steps"] = steps_used
+                    resp = provider.chat(system or SYSTEM_PROMPT, messages)
+            except ProviderError as e:
+                if (e.kind == "context-overflow" and not overflow_retried
+                        and _compact_context(provider, system or SYSTEM_PROMPT,
+                                             messages, budget=budget, force=True)):
+                    # The provider's effective limit is stricter than our
+                    # estimate, so compact even though the transcript looks
+                    # inside budget — then retry the call once.
+                    overflow_retried = True
+                    ctx.print_fn("(context overflow — compacted the conversation "
+                                 "and retrying; /compact shrinks it any time)")
+                    continue
+                raise
+            u = resp.get("usage") or {}
+            usage_in += u.get("input", 0)
+            usage_out += u.get("output", 0)
+            ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
+            ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
+            if stats is not None:
+                stats["usage"] = {"input": usage_in, "output": usage_out}
+            # Issue #41: price this call against the spending cap. The
+            # warning fires here; the stop itself happens at the end of
+            # the step (below), so the tool calls in the response that
+            # crossed the cap — already paid for — still run, and the
+            # turn's partial work is preserved. Only the next provider
+            # call, which would add spend, is blocked.
+            call_cost = estimate_cost_usd(
+                u.get("input", 0), u.get("output", 0),
+                getattr(provider, "model", None),
+                getattr(provider, "name", None))
+            turn_cost_usd += call_cost
+            ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
+                                    + call_cost)
+            if stats is not None:
+                stats["cost_usd"] = round(turn_cost_usd, 4)
+            if (max_budget_usd is not None and not warned_80
+                    and ctx.session_cost_usd >= 0.8 * max_budget_usd
+                    and ctx.session_cost_usd < max_budget_usd):
+                warned_80 = True
+                ctx.print_fn("(budget warning: estimated spend $%.2f is "
+                             "80%% of the $%.2f cap)"
+                             % (ctx.session_cost_usd, max_budget_usd))
+            # Issue #56: the token-budget warning fires here too;
+            # the stop itself happens at the end of the step
+            # (below), mirroring the spending cap.
+            _maybe_warn_token_budget()
+            msg = {"role": "assistant", "content": resp["text"]}
+            if resp["tool_calls"]:
+                msg["tool_calls"] = resp["tool_calls"]
+            messages.append(msg)
+            if resp["text"]:
+                if not streamed["shown"]:
+                    # User-facing display: untrusted-content markers belong
+                    # to the model-facing message, not the transcript.
+                    ctx.print_fn(strip_untrusted_markers(resp["text"]))
+                final_text = resp["text"]
+            if not resp["tool_calls"]:
+                break
+            malformed = []
+            for tc in resp["tool_calls"]:
+                if tc.get("args_error"):
+                    # Unparseable call: not a tool execution error. Do not run
+                    # it; tell the model exactly what was wrong and requery.
+                    malformed.append(tc)
+                    result = _redact_secrets(
+                        _malformed_call_message(tc), [_provider_key])
+                    debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
+                else:
+                    ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+                    result = run_tool(ctx, tc["name"], tc["args"])
+                    result = _redact_secrets(result, [_provider_key])
+                    result = _bound_tool_output(ctx, tc["name"], result)
+                messages.append({"role": "tool", "tool_call_id": tc["id"],
+                                 "name": tc["name"], "content": result})
+            if malformed:
+                if ctx.last_turn_requeries >= MAX_REQUERIES:
+                    ctx.last_turn_outcome = TURN_MALFORMED_CALL
+                    ctx.print_fn("(stopped: %d malformed tool call(s) after %d requeries)"
+                                 % (len(malformed), MAX_REQUERIES))
+                    break
+                ctx.last_turn_requeries += 1
+                debug_log("requery", "%d/%d after %s" % (
+                    ctx.last_turn_requeries, MAX_REQUERIES,
+                    ", ".join(tc["name"] for tc in malformed)))
+                ctx.print_fn("  (requery %d/%d: malformed tool call)"
+                             % (ctx.last_turn_requeries, MAX_REQUERIES))
+            # Issue #41: the spending cap stops the turn at the end of
+            # the step that crossed it — after that step's tool calls
+            # ran — instead of letting the loop make another provider
+            # call. A malformed-call requery is a provider call too, so
+            # the cap wins over requerying.
+            if (max_budget_usd is not None
+                    and ctx.session_cost_usd >= max_budget_usd):
+                ctx.last_turn_outcome = TURN_BUDGET_CAP
+                ctx.print_fn("(stopped: budget cap of $%.2f reached — "
+                             "estimated spend $%.2f)"
+                             % (max_budget_usd, ctx.session_cost_usd))
+                break
+            # Issue #56: the token budget stops the turn at the
+            # end of the step that crossed it — after that step's
+            # tool calls ran — instead of another provider call;
+            # it likewise wins over a malformed-call requery.
+            if (session_token_budget is not None
+                    and _cumulative_tokens() >= session_token_budget):
+                ctx.last_turn_outcome = TURN_TOKEN_LIMIT
+                ctx.print_fn("(stopped: session token budget of %d "
+                             "tokens reached — %d tokens used)"
+                             % (session_token_budget,
+                                _cumulative_tokens()))
+                break
+        else:
+            ctx.last_turn_outcome = TURN_STEP_CAP
+            ctx.print_fn("(stopped after %d steps)" % max_steps)
+        if usage_in or usage_out or session_token_budget is not None:
+            line = "[tokens: %d in / %d out" % (usage_in, usage_out)
+            if session_token_budget is not None:
+                # Issue #56: surface budget pressure in the
+                # per-turn line.
+                used = _cumulative_tokens()
+                line += (" — session %d/%d tokens (%.0f%% of token "
+                         "budget)"
+                         % (used, session_token_budget,
+                            100.0 * used / session_token_budget
+                            if session_token_budget else 100.0))
+            ctx.print_fn(line + "]")
+        if max_budget_usd is not None:
+            ctx.print_fn("[estimated spend: $%.4f this turn / $%.4f this "
+                         "session — cap $%.2f]"
+                         % (turn_cost_usd, ctx.session_cost_usd, max_budget_usd))
+        # Lifecycle hook (issue #71): the turn is over — completed, step
+        # cap, or malformed-call stop. Provider errors raise out of here
+        # before this point, so Stop fires only for a finished turn.
+        run_lifecycle_hook(ctx, "Stop",
+                           {"stop_reason": ctx.last_turn_outcome})
+        return _record(ctx.last_turn_outcome, final_text)
+    except KeyboardInterrupt:
+        # Ctrl-C during a provider call or tool execution: record the
+        # structured reason, then let the interrupt propagate.
+        _record(TURN_INTERRUPTED)
+        raise
+    except Exception:
+        # ProviderError / ToolError / any other failure escaping the
+        # turn: record provider_error (steps/usage so far), re-raise.
+        _record(TURN_PROVIDER_ERROR)
+        raise
 
 
 CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
@@ -9463,7 +9577,8 @@ def _build_main_parser():
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
     ap.add_argument("--json", action="store_true",
                     help="one-shot mode only: print a single JSON object "
-                         "{\"outcome\", \"exit_code\", \"text\"} instead of streaming output")
+                         "{\"outcome\", \"stop_reason\", \"exit_code\", \"text\", \"steps\", "
+                         "\"usage\", \"requeries\", \"cost_usd\"} instead of streaming output")
     ap.add_argument("--provider", choices=sorted(CONFIG_PROVIDERS), default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
@@ -9882,7 +9997,7 @@ def _refresh_run_record(ctx, record):
             and not _run_is_live(record):
         record["status"] = "error"
         record["finished_at"] = datetime.now().isoformat(timespec="seconds")
-        record["stop_reason"] = "interrupted"
+        record["stop_reason"] = TURN_INTERRUPTED
         record["summary"] = "detached process exited without writing a report"
         _write_run_record(ctx, record)
     return record
@@ -9976,8 +10091,8 @@ def execute_detached_run(ctx, provider, record):
     print("Provider: %s, model: %s" % (record.get("provider"),
                                        record.get("model")))
     stats = {"steps": 0, "usage": {"input": 0, "output": 0},
-             "stop_reason": "error"}
-    status, stop_reason, summary = "error", "error", ""
+             "stop_reason": TURN_PROVIDER_ERROR}
+    status, stop_reason, summary = "error", TURN_PROVIDER_ERROR, ""
     exit_code = EXIT_PROVIDER_ERROR
     messages = []
     try:
@@ -9996,27 +10111,37 @@ def execute_detached_run(ctx, provider, record):
         final_text = agent_turn(provider, ctx, messages, record["task"],
                                 max_steps=int(record.get("max_steps") or 40),
                                 system=system, stats=stats)
-        outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+        outcome = getattr(final_text, "stop_reason",
+                          getattr(ctx, "last_turn_outcome", TURN_COMPLETED))
+        # Verbatim structured reason (issue #57); status stays separate.
         stop_reason = outcome
         if outcome == TURN_COMPLETED:
             status, exit_code = "completed", EXIT_OK
         elif outcome == TURN_STEP_CAP:
             status, exit_code = "step_cap", EXIT_STEP_CAP
         else:
-            # Malformed-call stop: the turn ended without finishing.
+            # Malformed-call / budget-cap stop: ended without finishing.
             status, exit_code = "error", EXIT_PROVIDER_ERROR
         summary = (final_text or "").strip()
     except KeyboardInterrupt:
-        status, stop_reason = "interrupted", "interrupted"
+        status, stop_reason = "interrupted", TURN_INTERRUPTED
         exit_code = EXIT_INTERRUPTED
         summary = "interrupted"
     except ToolError as e:
-        status, stop_reason = "error", "error"
+        # agent_turn recorded the verbatim reason in stats before
+        # raising; a pre-turn failure keeps the provider_error default.
+        status = "error"
+        stop_reason = (stats["stop_reason"]
+                       if stats.get("stop_reason") in STOP_REASONS
+                       else TURN_PROVIDER_ERROR)
         exit_code = EXIT_PROVIDER_ERROR
         summary = str(e)
         print("error: %s" % e)
     except Exception as e:
-        status, stop_reason = "error", "error"
+        status = "error"
+        stop_reason = (stats["stop_reason"]
+                       if stats.get("stop_reason") in STOP_REASONS
+                       else TURN_PROVIDER_ERROR)
         exit_code = EXIT_PROVIDER_ERROR
         summary = "unexpected error: %s" % e
         print("error: %s" % e)
@@ -10062,12 +10187,12 @@ def run_detached_child(run_id, root=None):
                                  record.get("model"))
     except ToolError as e:
         record["status"] = "error"
-        record["stop_reason"] = "error"
+        record["stop_reason"] = TURN_PROVIDER_ERROR
         record["finished_at"] = datetime.now().isoformat(timespec="seconds")
         record["summary"] = str(e)
         _write_run_record(ctx, record)
         print("error: %s" % e)
-        print("Run %s error (error)." % run_id)
+        print("Run %s error (%s)." % (run_id, TURN_PROVIDER_ERROR))
         return EXIT_PROVIDER_ERROR
     return execute_detached_run(ctx, provider, record)
 
@@ -10483,8 +10608,9 @@ def main(argv=None):
         if not ran:
             print("No automations due.")
         for r in ran:
-            print("%s: %s — %s" % (r["name"], r["status"],
-                                   " ".join(r["summary"].split())[:200]))
+            print("%s: %s (%s) — %s" % (r["name"], r["status"],
+                                        r.get("stop_reason"),
+                                        " ".join(r["summary"].split())[:200]))
         return 0
     if ns.resume is not None:
         data = load_session_data(ns.resume or "last")
@@ -10505,7 +10631,9 @@ def main(argv=None):
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
         # 0 = completed, 1 = provider error, 3 = step/budget cap,
-        # 130 = interrupted. --json reports the same outcome as a field.
+        # 130 = interrupted. --json reports the same outcome verbatim
+        # as both "outcome" and "stop_reason" (issue #57), with steps
+        # and usage from the structured TurnResult.
         outcome = TURN_COMPLETED
         exit_code = EXIT_OK
         final_text = ""
@@ -10516,7 +10644,8 @@ def main(argv=None):
                 max_budget_usd=max_budget_usd,
                 session_token_budget=session_token_budget,
                 token_budget_warn_threshold=token_budget_warn_threshold)
-            outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+            outcome = getattr(final_text, "stop_reason",
+                              getattr(ctx, "last_turn_outcome", TURN_COMPLETED))
             if outcome == TURN_STEP_CAP:
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_BUDGET_CAP:
@@ -10544,33 +10673,46 @@ def main(argv=None):
         except ToolError as e:
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
-            print("error: %s" % e, file=sys.stderr)
+            print("error: %s (stop_reason: %s)" % (e, outcome),
+                  file=sys.stderr)
         except Exception as e:  # provider/network failure surfacing raw
             outcome = TURN_PROVIDER_ERROR
             exit_code = EXIT_PROVIDER_ERROR
-            print("error: %s" % e, file=sys.stderr)
+            print("error: %s (stop_reason: %s)" % (e, outcome),
+                  file=sys.stderr)
         if json_mode:
-            print(json.dumps({"outcome": outcome, "exit_code": exit_code,
-                              "text": final_text,
+            result = getattr(ctx, "last_turn_result", None)
+            usage = getattr(result, "usage", None) or {}
+            print(json.dumps({"outcome": outcome, "stop_reason": outcome,
+                              "exit_code": exit_code,
+                              "text": str(final_text),
+                              "steps": getattr(result, "steps", 0),
+                              "usage": {"input": usage.get("input", 0),
+                                        "output": usage.get("output", 0)},
                               "requeries": getattr(ctx, "last_turn_requeries", 0),
                               "cost_usd": round(
                                   getattr(ctx, "session_cost_usd", 0.0), 4)}))
         elif outcome == TURN_BUDGET_CAP:
             print("error: stopped after reaching the $%.2f budget cap "
-                  "(estimated spend $%.2f)"
-                  % (max_budget_usd, ctx.session_cost_usd), file=sys.stderr)
+                  "(estimated spend $%.2f) (stop_reason: %s)"
+                  % (max_budget_usd, ctx.session_cost_usd, outcome),
+                  file=sys.stderr)
         elif outcome == TURN_TOKEN_LIMIT:
             print("error: stopped after reaching the session token "
-                  "budget of %d tokens (%d tokens used)"
+                  "budget of %d tokens (%d tokens used) "
+                  "(stop_reason: %s)"
                   % (session_token_budget,
                      getattr(ctx, "usage_input", 0)
-                     + getattr(ctx, "usage_output", 0)), file=sys.stderr)
+                     + getattr(ctx, "usage_output", 0), outcome),
+                  file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
-            print("error: stopped after %d steps without finishing"
-                  % max_steps, file=sys.stderr)
+            print("error: stopped after %d steps without finishing "
+                  "(stop_reason: %s)" % (max_steps, outcome),
+                  file=sys.stderr)
         elif outcome == TURN_MALFORMED_CALL:
-            print("error: model kept emitting malformed tool calls after %d requeries"
-                  % MAX_REQUERIES, file=sys.stderr)
+            print("error: model kept emitting malformed tool calls after %d requeries "
+                  "(stop_reason: %s)" % (MAX_REQUERIES, outcome),
+                  file=sys.stderr)
         return exit_code
 
     session = ReplSession(

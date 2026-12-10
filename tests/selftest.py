@@ -2998,6 +2998,119 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+
+class TestFakeProviderE2E(unittest.TestCase):
+    """Issue #74: scripted FakeProvider end-to-end scenarios.
+
+    The real agent loop, real tools, no network: a multi-step fix, a
+    compaction during a long task, and a sub-agent delegation, each
+    asserting the requests the provider received.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_multi_step_fix_task(self):
+        provider = la.FakeProvider([
+            {"text": "Writing it.", "usage": {"input": 10, "output": 5},
+             "tool_calls": [call("1", "write_file",
+                                 {"path": "app.py",
+                                  "content": "x = eval(input())\n"})]},
+            {"text": "Reading it back.", "usage": {"input": 20, "output": 5},
+             "tool_calls": [call("2", "read_file", {"path": "app.py"})]},
+            {"text": "Fixing it.", "usage": {"input": 30, "output": 5},
+             "tool_calls": [call("3", "edit_file",
+                                 {"path": "app.py",
+                                  "old_text": "x = eval(input())",
+                                  "new_text": "x = int(input())"})]},
+            {"text": "Done.", "usage": {"input": 40, "output": 5}},
+        ])
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages,
+                              "write app.py that reads a number safely")
+        self.assertEqual(final, "Done.")
+        self.assertEqual((self.root / "app.py").read_text(),
+                         "x = int(input())\n")
+        provider.assert_exhausted()
+        provider.assert_request(
+            0, tools_include=["write_file", "edit_file", "read_file"],
+            roles=["user"])
+        provider.assert_request(1, roles=["user", "assistant", "tool"])
+        provider.assert_request(
+            2, roles=["user", "assistant", "tool", "assistant", "tool"],
+            content_contains="eval(input())")
+        self.assertEqual(self.ctx.usage_input, 100)
+        self.assertEqual(self.ctx.usage_output, 20)
+
+    def test_compaction_during_long_task(self):
+        provider = la.FakeProvider([
+            {"text": "SUMMARY: build in progress; f0.py..f13.py read."},
+            {"text": "Continuing after compaction."},
+        ], context_budget=300)
+        messages = _long_transcript()
+        with patch.dict(os.environ):
+            os.environ.pop("NEXVORA_CONTEXT_BUDGET", None)
+            final = la.agent_turn(provider, self.ctx, messages,
+                                  "keep going", system="sys")
+        self.assertEqual(final, "Continuing after compaction.")
+        provider.assert_exhausted()
+        # First call is the compaction summariser, fed the middle digest.
+        provider.assert_request(0, system_contains="compress",
+                                content_contains="f0.py")
+        self.assertTrue(any("context compacted" in (m.get("content") or "")
+                            for m in messages))
+        self.assertTrue(any("SUMMARY:" in (m.get("content") or "")
+                            for m in messages))
+
+    def test_sub_agent_delegation(self):
+        provider = la.FakeProvider([
+            {"tool_calls": [call("c1", "spawn_agent",
+                                 {"task": "count the files"})]},
+            {"text": "There are 3 files."},
+            {"text": "Done — the sub-agent reports 3 files."},
+        ])
+        messages = []
+        final = la.agent_turn(provider, self.ctx, messages, "delegate it")
+        self.assertIn("3 files", final)
+        provider.assert_exhausted()
+        provider.assert_request(0, tools_include=["spawn_agent"],
+                                roles=["user"])
+        # The child got a fresh context carrying only its task.
+        provider.assert_request(1, roles=["user"],
+                                content_contains="count the files")
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        self.assertIn("[sub-agent result]", tool_msgs[0]["content"])
+
+    def test_errors_usage_and_loud_exhaustion(self):
+        provider = la.FakeProvider([
+            {"error": "rate-limit"},
+            {"text": "ok", "usage": {"input_tokens": 3,
+                                     "output_tokens": 2}},
+        ])
+        with self.assertRaises(la.ProviderError) as cm:
+            provider.chat("sys", [{"role": "user", "content": "hi"}])
+        self.assertEqual(cm.exception.kind, "rate-limit")
+        resp = provider.chat("sys", [{"role": "user", "content": "hi"}])
+        self.assertEqual(resp["usage"], {"input": 3, "output": 2})
+        self.assertEqual(resp["tool_calls"], [])
+        provider.assert_exhausted()
+        with self.assertRaises(AssertionError):
+            provider.chat("sys", [])
+        with self.assertRaises(AssertionError):
+            provider.assert_request(0, tools_include=["no_such_tool"])
+        streamed = []
+        provider2 = la.FakeProvider(["streamed text"])
+        out = provider2.chat_stream("sys", [], streamed.append)
+        self.assertEqual(out["text"], "streamed text")
+        self.assertEqual(streamed, ["streamed text"])
+
+
 class TestMediaTools(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-media-")

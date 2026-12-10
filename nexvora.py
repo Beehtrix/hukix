@@ -494,6 +494,20 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "serve_site",
+        "description": ("Preview a built web page: start a static server for a directory of built HTML "
+                        "on a free local port, in the background, and return the URL with the port that is "
+                        "actually bound. Use it after a successful web build so the user can see the result "
+                        "at once. The server is tracked like any other background task: task_output reads its "
+                        "log, task_stop stops it, and it is stopped when the session ends. A framework dev "
+                        "server (npm run dev) is started with run_shell instead."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory of built pages, relative to the project root (default: the root); it must hold an index.html"},
+            "port": {"type": "integer", "description": "Preferred port (default 8000); the next free port is used when it is taken"},
+        },
+        "required": [],
+    },
+    {
         "name": "todo_write",
         "description": ("Record your visible plan for the current task: a list of steps with statuses "
                         "(pending / in_progress / done). Use it at the start of any multi-step task and "
@@ -3544,6 +3558,114 @@ def finish_background_tasks(ctx, messages=None):
     return summary if len(lines) > 1 else ""
 
 
+# --------------------------------------------------------------------------
+# Preview server (issue #95)
+#
+# The web pipeline ends at "build passed", and the user then has to find
+# and start a server to see the result — the moment of payoff. serve_site
+# starts a static server for the built directory on a free loopback port
+# through _bg_start, so it is tracked exactly like a background shell task
+# (task_output, task_stop, and finish_background_tasks stops it at session
+# end) and reports the port that is actually bound. A framework dev server
+# is still run_shell + run_in_background: its port is chosen by the
+# framework, so it cannot be reported from here.
+# --------------------------------------------------------------------------
+
+PREVIEW_START_PORT = 8000
+PREVIEW_PORT_TRIES = 20
+PREVIEW_READY_TIMEOUT = 10.0
+
+
+def _preview_port_free(port):
+    """True when 127.0.0.1:port can be bound right now."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+    except OSError:
+        return False
+    finally:
+        sock.close()
+    return True
+
+
+def _preview_pick_port(preferred):
+    """The first free port at or after `preferred`, or None."""
+    for port in range(preferred, min(preferred + PREVIEW_PORT_TRIES, 65536)):
+        if _preview_port_free(port):
+            return port
+    return None
+
+
+def _preview_wait_ready(url, proc, timeout=PREVIEW_READY_TIMEOUT):
+    """Poll the URL until it answers 200, the server exits, or time runs out."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if 200 <= resp.status < 400:
+                    return True
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def tool_serve_site(ctx, path=".", port=None):
+    """Serve a directory of built pages on a free loopback port (#95)."""
+    target = _resolve(ctx, path)
+    if not target.is_dir():
+        raise ToolError("serve_site needs a directory: %s" % path)
+    if not (target / "index.html").is_file():
+        raise ToolError(
+            "serve_site found no index.html in %s: point path at the "
+            "directory that holds the built pages (for example dist/ or "
+            "out/), and build the site first" % path)
+    if _ctx_no_network(ctx):
+        raise ToolError(
+            "serve_site is disabled in --no-network mode: the preview "
+            "would be started inside a network namespace that nothing "
+            "can reach. Re-run without --no-network to preview the site.")
+    try:
+        preferred = PREVIEW_START_PORT if port in (None, "") else int(port)
+    except (TypeError, ValueError):
+        raise ToolError("serve_site port must be an integer")
+    if not 1 <= preferred <= 65535:
+        raise ToolError("serve_site port must be between 1 and 65535")
+    bound = _preview_pick_port(preferred)
+    if bound is None:
+        raise ToolError(
+            "serve_site found no free port in %d..%d; stop a running "
+            "server or pass a different port"
+            % (preferred, preferred + PREVIEW_PORT_TRIES - 1))
+    python = shlex.quote(sys.executable or "python3")
+    command = "%s -m http.server %d --bind 127.0.0.1 --directory %s" % (
+        python, bound, shlex.quote(str(target)))
+    _bg_start(ctx, command)
+    task_id = "bg-%d" % ctx._bg_task_seq
+    task = ctx.background_tasks[task_id]
+    url = "http://127.0.0.1:%d/" % bound
+    if not _preview_wait_ready(url, task["proc"]):
+        _bg_kill(task["proc"])
+        task["status"] = "stopped"
+        task["exit_code"] = task["proc"].returncode
+        tail = _bg_read_output(task)[-800:]
+        raise ToolError(
+            "the preview server for %s did not answer on %s within %ds "
+            "(task %s stopped)\nfinal output:\n%s"
+            % (path, url, int(PREVIEW_READY_TIMEOUT), task_id,
+               tail or "(no output)"))
+    lines = ["Preview of %s: %s (task %s, serving %s)"
+             % (path, url, task_id, target)]
+    if bound != preferred:
+        lines.append("Port %d was taken, so port %d was used."
+                     % (preferred, bound))
+    lines.append("task_output %s reads its log, task_stop %s stops it; "
+                 "it is stopped when the session ends." % (task_id, task_id))
+    return "\n".join(lines)
+
+
 def _find_scanner(ctx):
     if ctx.scanner:
         return ctx.scanner
@@ -4510,6 +4632,7 @@ TOOL_FUNCS = {
     "web_search": tool_web_search,
     "site_info": tool_site_info,
     "site_check": tool_site_check,
+    "serve_site": tool_serve_site,
     "todo_write": tool_todo_write,
     "ask_user": tool_ask_user,
     "loophalt_scan": tool_loophalt_scan,

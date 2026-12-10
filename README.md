@@ -216,6 +216,7 @@ a `.vsix`; settings and the command list are in
 | `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY`, otherwise falls back to keyless DuckDuckGo Lite |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
 | `site_check` | Audit generated HTML pages: titles, meta, H1, alt text, internal links, oversized assets |
+| `serve_site` | Preview a built site: serve a directory of built pages on a free loopback port in the background and report the URL and the port actually bound (the next free port when yours is taken). A framework dev server still goes through `run_shell` + `run_in_background` |
 | `todo_write` | The agent's visible plan |
 | `ask_user` | One structured clarifying question mid-turn: 2–4 options plus free text in the REPL, answered as the tool result (question and answer land in the transcript). In one-shot/headless mode it picks no option and reports no user available instead of hanging |
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
@@ -338,7 +339,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 622 tests, no network or API key —
+python3 -m unittest tests.selftest   # 629 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

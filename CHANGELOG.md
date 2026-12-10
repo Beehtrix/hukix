@@ -56,6 +56,21 @@
   runs; automation run history/log lines and detached run records
   carry the verbatim `stop_reason` instead of a generic `error`,
   keeping their separate `status` field. 13 new selftests (553 total).
+- `serve_site` tool: preview a built site (fixes #95). The web pipeline
+  ended at "build passed", and the user then had to find and start a
+  server to see the result. `serve_site` starts a static server for a
+  directory of built pages (`path`, default the project root) on a free
+  loopback port in the background, waits until the URL answers, and
+  returns the URL with the port that is actually bound — the next free
+  port, reported as such, when the preferred one (`port`, default 8000)
+  is taken. The server is an ordinary background task, so `task_output`
+  reads its log, `task_stop` stops it, and it is stopped when the session
+  ends. It refuses a directory without an `index.html`, and it is refused
+  in `--no-network` mode, where a preview could not be reached. A
+  framework dev server (`npm run dev`) still goes through `run_shell` with
+  `run_in_background`, because the framework picks its own port. 7 new
+  selftests build a fixture site, fetch it over HTTP, take the port case
+  and stop the server at session end (629 total).
 
 - `/init` command: generate a starter memory file from a codebase
   scan (fixes #46). `/init` scans the project — top-level layout,

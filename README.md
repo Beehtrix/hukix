@@ -303,7 +303,14 @@ seconds, default 60). A remote server behind OAuth declares an
 in your browser) and the token is kept in
 `~/.nexvora/credentials.json` — never in project config — sent as a
 Bearer header and refreshed once on a 401 before asking you to log
-in again; `nexvora mcp logout <name>` removes it. a crashed stdio server is restarted once
+in again; `nexvora mcp logout <name>` removes it. A server's
+resources are listed and read through
+`mcp__<server>__list_resources` and `mcp__<server>__read_resource`
+(text comes through verbatim, binary content is labelled, never
+decoded), and its prompts appear as `/mcp__<server>__<prompt>` slash
+commands with their declared arguments; when a server publishes a
+new resource or prompt it notifies the client and the listings
+refresh without a restart. a crashed stdio server is restarted once
 automatically, and a server that crashes again is marked down and its
 tools withdrawn, with its stderr kept in a per-server temp log. A
 remote server that fails to connect or answers non-200 at startup is
@@ -331,7 +338,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 609 tests, no network or API key —
+python3 -m unittest tests.selftest   # 622 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

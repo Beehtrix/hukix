@@ -116,6 +116,7 @@ session itself.
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
 | `/sessions` | List saved sessions with name, last-updated time, message count and model used. |
 | `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
+| `/mcp__<server>__<prompt> [args]` | Run a connected MCP server's prompt (listed by `/help`); arguments fill the prompt's declared arguments in order, or by `name=value`. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
 ## Configuration file (`.nexvora.json`)

@@ -4662,7 +4662,9 @@ def run_tool(ctx, name, args):
                     "allowed for this agent (allowed: %s)"
                     % (agent_def.get("name"), name,
                        ", ".join(sorted(allowed)) or "(none)"))
-    if not _tool_exposed(name) and (name in MCP_DISPATCH or name in TOOL_FUNCS):
+    if not _tool_exposed(name) and (name in MCP_DISPATCH
+                                    or name in MCP_RESOURCE_DISPATCH
+                                    or name in TOOL_FUNCS):
         # The model should never see these, but refuse a call to one anyway.
         return ("error: tool %s is not enabled for this run "
                 "(see --allowed-tools / --disallowed-tools)" % name)
@@ -4675,7 +4677,29 @@ def run_tool(ctx, name, args):
         return ("error: blocked by PreToolUse hook: %s"
                 % (pre["reason"] or "hook exited %d"
                    % HOOK_BLOCK_EXIT_CODE))
-    if name in MCP_DISPATCH:
+    if name in MCP_RESOURCE_DISPATCH:
+        # Resource tools are reads (issue #65): plan mode blocks MCP
+        # tool calls because they may change state, but listing and
+        # reading a resource cannot — they stay available while
+        # planning, like read_file.
+        server, kind = MCP_RESOURCE_DISPATCH[name]
+        try:
+            if kind == "list":
+                result = _format_mcp_resource_list(server.list_resources())
+            else:
+                uri = (args or {}).get("uri")
+                if not isinstance(uri, str) or not uri:
+                    result = ("error: read_resource needs a resource URI "
+                              "(see mcp__%s__list_resources)" % server.name)
+                else:
+                    result = server.read_resource(uri)
+        except Exception as e:  # a dead server must never crash the loop
+            result = "error: MCP call failed: %s" % e
+        else:
+            if isinstance(result, str) and not result.startswith("error"):
+                # Resource content comes from an external server: label it.
+                result = wrap_untrusted_content(name, result)
+    elif name in MCP_DISPATCH:
         if ctx.plan_mode:
             return ("error: plan mode is ON — MCP tools are blocked too, since "
                     "an external tool may change state outside the project.")
@@ -4741,6 +4765,16 @@ def run_tool(ctx, name, args):
 #                                        "token_url": "https://.../token",
 #                                        "scope": "mcp"}}}
 # Their tools appear as mcp__<server>__<tool> alongside the built-ins.
+# Resources and prompts (issue #65) come along too: a server's
+# resources are listed and read through mcp__<server>__list_resources
+# and mcp__<server>__read_resource (content converted to the message
+# format; binary content is labelled, never decoded), and its prompts
+# appear in the REPL as /mcp__<server>__<prompt> with their declared
+# arguments. A server that publishes a new resource or prompt sends
+# a notifications/*list_changed notification, and the listings are
+# re-fetched on the main thread — a server without resources or
+# prompts support answers those list calls with an error, which
+# simply means "none".
 # "timeout" is the per-call limit in seconds (default 60); a call that
 # exceeds it fails with a model-readable error naming the server and
 # tool. A crashed stdio server is restarted once automatically; if it
@@ -4784,6 +4818,125 @@ def _format_mcp_result(result):
     return _truncate(text)
 
 
+def _format_mcp_resource_contents(contents):
+    """Render a resources/read result as model-facing text (issue #65).
+
+    Text contents come through verbatim; binary (blob) contents are
+    labelled with their mime type and size, never dropped silently
+    and never decoded as text.
+    """
+    parts = []
+    for block in contents or []:
+        if not isinstance(block, dict):
+            parts.append("[unknown resource content]")
+        elif "text" in block:
+            parts.append(block.get("text", ""))
+        elif "blob" in block:
+            parts.append("[binary resource content: %s, %d base64 chars]"
+                         % (block.get("mimeType", "unknown type"),
+                            len(block.get("blob") or "")))
+        else:
+            parts.append("[unknown resource content]")
+    text = "\n".join(parts) if parts else "(resource is empty)"
+    return _truncate(text)
+
+
+def _format_mcp_resource_list(resources):
+    """Render a resources listing as model-facing text: one line per
+    resource — URI, name, description and mime type when present."""
+    lines = []
+    for r in resources or []:
+        line = r.get("uri", "")
+        if r.get("name"):
+            line += " — %s" % r["name"]
+        if r.get("description"):
+            line += ": %s" % r["description"]
+        if r.get("mimeType"):
+            line += " (%s)" % r["mimeType"]
+        lines.append(line)
+    if not lines:
+        return "(no resources exposed by this server)"
+    return _truncate("\n".join(lines))
+
+
+def _mcp_message_to_internal(message):
+    """Convert one MCP prompt message to our message format (issue #65).
+
+    {"role": "user"|"assistant", "content": str}; an embedded-resource
+    block renders as its text (or a binary label), an image block as a
+    label — the same rule _format_mcp_result applies to tool output.
+    A role the format does not know becomes "user".
+    """
+    content = message.get("content") or {}
+    if isinstance(content, dict):
+        kind = content.get("type")
+        if kind == "text":
+            text = content.get("text", "")
+        elif kind == "resource":
+            text = _format_mcp_resource_contents(
+                [content.get("resource") or {}])
+        elif kind == "image":
+            text = "[image content]"
+        else:
+            text = "[%s content]" % (kind or "unknown")
+    else:
+        text = str(content)
+    role = message.get("role") or "user"
+    if role not in ("user", "assistant"):
+        role = "user"
+    return {"role": role, "content": text}
+
+
+def _mcp_list_optional(server, method, key):
+    """List a server's resources or prompts; a server without the
+    feature answers resources/list (or prompts/list) with a JSON-RPC
+    error, which means "none" here, not a failed connection."""
+    try:
+        result = server._request(method, label=method)
+    except ToolError:
+        return []
+    return result.get(key, []) or []
+
+
+def _mcp_note_notification(server, method):
+    """Record a server notification for a later refresh (issue #65).
+
+    Only list-change notifications matter: a server that adds a
+    resource or a prompt tells us with notifications/resources/
+    list_changed (or prompts/list_changed). The listings are
+    re-fetched on the main thread — never here, since this runs
+    inside a request wait and re-listing would recurse.
+    """
+    if method == "notifications/resources/list_changed":
+        server._pending_refresh.add("resources")
+    elif method == "notifications/prompts/list_changed":
+        server._pending_refresh.add("prompts")
+
+
+def _mcp_refresh_if_notified(server):
+    """Re-fetch any listing a server notification marked stale.
+
+    Drains already-queued notifications first, so a change published
+    while the REPL waited for input is picked up too. Returns the
+    kinds refreshed (possibly empty). The listings are only re-read
+    when a notification said they changed — an ordinary call never
+    pays for a re-list.
+    """
+    server.poll_notifications()
+    if not server._pending_refresh:
+        return []
+    kinds = sorted(server._pending_refresh)
+    server._pending_refresh.clear()
+    if "resources" in kinds:
+        server.resources = _mcp_list_optional(
+            server, "resources/list", "resources")
+    if "prompts" in kinds:
+        server.prompts = _mcp_list_optional(server, "prompts/list", "prompts")
+    server.print_fn("MCP '%s': refreshed %s"
+                    % (server.name, ", ".join(kinds)))
+    return kinds
+
+
 class McpServer:
     """One stdio MCP server: a child process speaking JSON-RPC 2.0.
 
@@ -4811,6 +4964,10 @@ class McpServer:
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
         self.tools = []
+        self.resources = []  # resources/list entries (issue #65)
+        self.prompts = []  # prompts/list entries (issue #65)
+        self._pending_refresh = set()  # listing kinds a notification marked stale
+        self._stashed_lines = []  # non-notification lines poll_notifications kept
         self.down = False
         self._restarts = 0
         self._id = 0
@@ -4847,6 +5004,36 @@ class McpServer:
         self._lines = queue.Queue()
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+        # Stashed lines belong to the previous process, if any; a
+        # restart starts with a clean queue (see _start).
+        self._stashed_lines = []
+
+    def poll_notifications(self):
+        """Record any notifications already queued, without blocking.
+
+        Runs on the main thread (the REPL loop and refresh_if_notified
+        call it); anything that is not a notification is stashed for
+        the next _request, which reads stashed lines first. The EOF
+        marker is put back so a later _request still sees the closed
+        connection.
+        """
+        while True:
+            try:
+                line = self._lines.get_nowait()
+            except queue.Empty:
+                return
+            if line is None:
+                self._lines.put(None)
+                return
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and str(
+                    msg.get("method", "")).startswith("notifications/"):
+                _mcp_note_notification(self, msg.get("method", ""))
+            else:
+                self._stashed_lines.append(line)
 
     def _read_loop(self):
         try:
@@ -4915,23 +5102,62 @@ class McpServer:
                 raise ToolError(
                     "MCP server '%s' timed out after %ds waiting for %s"
                     % (self.name, limit, label))
-            try:
-                line = self._lines.get(timeout=remaining)
-            except queue.Empty:
-                raise ToolError(
-                    "MCP server '%s' timed out after %ds waiting for %s"
-                    % (self.name, limit, label))
+            if self._stashed_lines:
+                line = self._stashed_lines.pop(0)
+            else:
+                try:
+                    line = self._lines.get(timeout=remaining)
+                except queue.Empty:
+                    raise ToolError(
+                        "MCP server '%s' timed out after %ds waiting for %s"
+                        % (self.name, limit, label))
             if line is None:
                 raise ToolError("MCP server '%s' closed the connection" % self.name)
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue  # tolerate stray non-JSON lines on stdout
+            if isinstance(msg, dict) and str(
+                    msg.get("method", "")).startswith("notifications/"):
+                # A server notification (e.g. a listing changed) is not
+                # this request's answer; record it for refresh and wait on.
+                _mcp_note_notification(self, msg.get("method", ""))
+                continue
             if msg.get("id") != rid:
-                continue  # a notification or someone else's response
+                continue  # someone else's response
             if "error" in msg:
                 raise ToolError("MCP '%s' error: %s" % (self.name, msg["error"]))
             return msg.get("result") or {}
+
+    def refresh_if_notified(self):
+        """Re-fetch any listing a server notification marked stale."""
+        return _mcp_refresh_if_notified(self)
+
+    def list_resources(self):
+        """Current resources (re-fetched first when a notification said
+        the listing changed); returns the raw server entries."""
+        self.refresh_if_notified()
+        return list(self.resources)
+
+    def read_resource(self, uri):
+        """Read one resource by URI; returns model-facing text.
+
+        The URI is not checked against the listing first: a server
+        may also serve templated URIs the list never named.
+        """
+        self.refresh_if_notified()
+        result = self._request("resources/read", {"uri": uri},
+                               label="resource '%s'" % uri)
+        return _format_mcp_resource_contents(result.get("contents", []))
+
+    def get_prompt(self, name, arguments):
+        """Fetch one server prompt; returns its messages in our format."""
+        self.refresh_if_notified()
+        result = self._request("prompts/get",
+                               {"name": name, "arguments": arguments or {}},
+                               label="prompt '%s'" % name)
+        return [_mcp_message_to_internal(m)
+                for m in result.get("messages", [])]
 
     def connect(self):
         self._request("initialize", {
@@ -4942,6 +5168,10 @@ class McpServer:
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         result = self._request("tools/list")
         self.tools = result.get("tools", [])
+        # Resources and prompts are optional server features (issue
+        # #65): a server without them errors here, which means "none".
+        self.resources = _mcp_list_optional(self, "resources/list", "resources")
+        self.prompts = _mcp_list_optional(self, "prompts/list", "prompts")
         return self.tools
 
     def restart(self):
@@ -4958,6 +5188,9 @@ class McpServer:
                             if not t["name"].startswith(prefix)]
         for key in [k for k in MCP_DISPATCH if k.startswith(prefix)]:
             del MCP_DISPATCH[key]
+        for key in [k for k in MCP_RESOURCE_DISPATCH
+                    if k.startswith(prefix)]:
+            del MCP_RESOURCE_DISPATCH[key]
         note = ("MCP '%s' is down (%s) — its tools were withdrawn"
                 % (self.name, reason))
         tail = self.stderr_tail()
@@ -5436,6 +5669,10 @@ class McpHttpServer:
         self.timeout = timeout if timeout is not None else MCP_DEFAULT_TIMEOUT
         self.print_fn = print_fn or print
         self.tools = []
+        self.resources = []  # resources/list entries (issue #65)
+        self.prompts = []  # prompts/list entries (issue #65)
+        self._pending_refresh = set()  # listing kinds a notification marked stale
+        self._stashed_events = []  # non-notification frames poll_notifications kept
         self.down = False
         self._id = 0
         self._session_id = None
@@ -5588,6 +5825,12 @@ class McpHttpServer:
                     msg = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(msg, dict) and str(
+                        msg.get("method", "")).startswith("notifications/"):
+                    # A server notification (e.g. a listing changed) is
+                    # not this request's answer; record it for refresh.
+                    _mcp_note_notification(self, msg.get("method", ""))
+                    continue
                 if isinstance(msg, dict) and msg.get("id") == rid:
                     return self._check_rpc(msg, rid, label)
             raise ToolError("MCP '%s': no response for %s in the SSE stream"
@@ -5707,15 +5950,24 @@ class McpHttpServer:
                 raise ToolError(
                     "MCP server '%s' timed out after %ds waiting for %s"
                     % (self.name, self.timeout, label))
-            try:
-                msg = self._events.get(timeout=remaining)
-            except queue.Empty:
-                raise ToolError(
-                    "MCP server '%s' timed out after %ds waiting for %s"
-                    % (self.name, self.timeout, label))
+            if self._stashed_events:
+                msg = self._stashed_events.pop(0)
+            else:
+                try:
+                    msg = self._events.get(timeout=remaining)
+                except queue.Empty:
+                    raise ToolError(
+                        "MCP server '%s' timed out after %ds waiting for %s"
+                        % (self.name, self.timeout, label))
             if msg is None:
                 raise ToolError("MCP server '%s' closed the connection"
                                 % self.name)
+            if isinstance(msg, dict) and str(
+                    msg.get("method", "")).startswith("notifications/"):
+                # A server notification (e.g. a listing changed) is not
+                # this request's answer; record it for refresh and wait on.
+                _mcp_note_notification(self, msg.get("method", ""))
+                continue
             if not isinstance(msg, dict) or msg.get("id") != rid:
                 continue
             return self._check_rpc(msg, rid, label)
@@ -5745,7 +5997,66 @@ class McpHttpServer:
         self._request("notifications/initialized")
         result = self._request("tools/list")
         self.tools = result.get("tools", [])
+        # Resources and prompts are optional server features (issue
+        # #65): a server without them errors here, which means "none".
+        self.resources = _mcp_list_optional(self, "resources/list", "resources")
+        self.prompts = _mcp_list_optional(self, "prompts/list", "prompts")
         return self.tools
+
+    def poll_notifications(self):
+        """Record any notifications already queued, without blocking.
+
+        The legacy SSE transport's read loop feeds the event queue, so
+        a notification can arrive while the REPL waits for input; the
+        streamable transport never queues one (its notifications
+        arrive inside a request's SSE frames, handled there). Anything
+        that is not a notification is stashed for the next _request,
+        which reads stashed events first. The closed-stream marker is
+        put back so a later _request still sees it.
+        """
+        while True:
+            try:
+                msg = self._events.get_nowait()
+            except queue.Empty:
+                return
+            if msg is None:
+                self._events.put(None)
+                return
+            if isinstance(msg, dict) and str(
+                    msg.get("method", "")).startswith("notifications/"):
+                _mcp_note_notification(self, msg.get("method", ""))
+            else:
+                self._stashed_events.append(msg)
+
+    def refresh_if_notified(self):
+        """Re-fetch any listing a server notification marked stale."""
+        return _mcp_refresh_if_notified(self)
+
+    def list_resources(self):
+        """Current resources (re-fetched first when a notification said
+        the listing changed); returns the raw server entries."""
+        self.refresh_if_notified()
+        return list(self.resources)
+
+    def read_resource(self, uri):
+        """Read one resource by URI; returns model-facing text.
+
+        The URI is not checked against the listing first: a server
+        may also serve templated URIs the list never named.
+        """
+        self.refresh_if_notified()
+        result = self._request("resources/read", {"uri": uri},
+                               label="resource '%s'" % uri)
+        return _format_mcp_resource_contents(result.get("contents", []))
+
+    def get_prompt(self, name, arguments):
+        """Fetch one server prompt; returns its messages in our format."""
+        self.refresh_if_notified()
+        result = self._request("prompts/get",
+                               {"name": name, "arguments": arguments or {}},
+                               label="prompt '%s'" % name)
+        return [_mcp_message_to_internal(m)
+                for m in result.get("messages", [])]
 
     def call(self, tool, args):
         if self.down:
@@ -5771,6 +6082,43 @@ class McpHttpServer:
             except Exception:
                 pass
         return "closed"
+
+
+def _register_mcp_resource_tools(server):
+    """Register a server's list/read resource tools (issue #65).
+
+    One pair per server, not one tool per resource: the list tool
+    always reflects the server's current listing (refreshed when the
+    server notifies of a change), so a new resource needs no
+    re-registration, and the model reads any URI the list returns —
+    including templated ones the list never named. A server whose own
+    tool already took one of these names keeps its tool; the
+    clashing resource tool is skipped, never silently overwritten.
+    """
+    for suffix, kind, props, required, desc in (
+            ("list_resources", "list", {}, [],
+             "[MCP %s] List the resources this server exposes (files, "
+             "schemas, docs the model can read); read one with "
+             "mcp__%s__read_resource."),
+            ("read_resource", "read",
+             {"uri": {"type": "string",
+                      "description": "resource URI to read"}},
+             ["uri"],
+             "[MCP %s] Read one resource by the URI "
+             "mcp__%s__list_resources returned.")):
+        full = "mcp__%s__%s" % (server.name, suffix)
+        if full in MCP_DISPATCH:
+            server.print_fn(
+                "MCP '%s': resource tool %s skipped — the server's own "
+                "tool already uses that name" % (server.name, full))
+            continue
+        DYNAMIC_TOOLS.append({
+            "name": full,
+            "description": desc % (server.name, server.name),
+            "properties": props,
+            "required": required,
+        })
+        MCP_RESOURCE_DISPATCH[full] = (server, kind)
 
 
 def connect_mcp_servers(config, print_fn=print, no_network=False,
@@ -5839,11 +6187,24 @@ def connect_mcp_servers(config, print_fn=print, no_network=False,
                 "required": schema.get("required", []),
             })
             MCP_DISPATCH[full] = (server, tool["name"])
+        _register_mcp_resource_tools(server)
         servers.append(server)
-        print_fn("MCP '%s': connected, %d tool(s)" % (name, len(tools)))
+        print_fn("MCP '%s': connected, %d tool(s)%s%s"
+                 % (name, len(tools),
+                    (", %d resource(s)" % len(server.resources))
+                    if server.resources else "",
+                    (", %d prompt(s)" % len(server.prompts))
+                    if server.prompts else ""))
         if results is not None:
             results.append({"name": name, "ok": True,
-                            "detail": "%d tool(s)" % len(tools)})
+                            "detail": "%d tool(s)%s%s"
+                                      % (len(tools),
+                                         (", %d resource(s)"
+                                          % len(server.resources))
+                                         if server.resources else "",
+                                         (", %d prompt(s)"
+                                          % len(server.prompts))
+                                         if server.prompts else "")})
     return servers
 
 
@@ -6334,6 +6695,7 @@ def _spec_schema(t):
 
 DYNAMIC_TOOLS = []   # specs registered at runtime (MCP servers)
 MCP_DISPATCH = {}    # full tool name -> (McpServer, remote tool name)
+MCP_RESOURCE_DISPATCH = {}  # resource tool name -> (server, "list"|"read")
 
 # Per-run tool restriction (--allowed-tools / --disallowed-tools). Set once by
 # main(). It is process-wide, like DYNAMIC_TOOLS, so sub-agents share it.
@@ -8769,6 +9131,125 @@ def expand_command_arguments(template, arguments_text):
     return re.sub(r"\$ARGUMENTS\b|\$([1-9])(?![0-9])", replace, template)
 
 
+# --------------------------------------------------------------------------
+# MCP server prompts as REPL slash commands (issue #65)
+#
+# A connected server's prompts appear as /mcp__<server>__<prompt>
+# (the same prefix as its tools, so a prompt name can never collide
+# with a built-in or a custom command). The listing is read live from
+# the connected servers, so a prompt a server publishes after connect
+# works without a restart — handle_repl_command refreshes the
+# listings first.
+# --------------------------------------------------------------------------
+
+def _mcp_prompt_command_name(server_name, prompt_name):
+    return "mcp__%s__%s" % (server_name, prompt_name)
+
+
+def _iter_mcp_prompts(ctx):
+    """(server, prompt) pairs for every connected MCP server's prompts."""
+    for server in getattr(ctx, "mcp_servers", None) or []:
+        for prompt in getattr(server, "prompts", None) or []:
+            yield server, prompt
+
+
+def _parse_mcp_prompt_args(prompt, arguments_text):
+    """Match the invocation text to a prompt's declared arguments.
+
+    Tokens are shell-split (quoted text stays one argument, like
+    expand_command_arguments); `name=value` tokens bind by name and
+    the rest fill the declared arguments in order. A missing required
+    argument raises ToolError instead of calling the server with a
+    half-filled prompt.
+    """
+    declared = prompt.get("arguments") or []
+    try:
+        tokens = shlex.split(arguments_text or "")
+    except ValueError as e:
+        raise ToolError("could not parse prompt arguments: %s" % e)
+    names = {a.get("name") for a in declared}
+    args = {}
+    positional = []
+    for tok in tokens:
+        if "=" in tok:
+            key, _, value = tok.partition("=")
+            if key in names:
+                args[key] = value
+                continue
+        positional.append(tok)
+    if len(positional) > len(declared):
+        raise ToolError("prompt %r takes %d argument(s), got %d"
+                        % (prompt.get("name"), len(declared),
+                           len(positional)))
+    for arg, value in zip(declared, positional):
+        args.setdefault(arg.get("name"), value)
+    missing = [a.get("name") for a in declared
+               if a.get("required") and not args.get(a.get("name"))]
+    if missing:
+        raise ToolError("prompt %r needs argument(s): %s"
+                        % (prompt.get("name"), ", ".join(missing)))
+    return args
+
+
+def _apply_mcp_prompt_messages(session, messages):
+    """Put a fetched prompt's messages into the session and return the
+    prompt text for this turn.
+
+    The messages are already in our format (see get_prompt). All but
+    the last user message join the history as-is, so an assistant
+    message in the prompt (a worked example) keeps its role; the last
+    user message is returned instead, because the REPL appends the
+    returned text as the turn's user message. A prompt with no user
+    message returns None — its messages are in the history and the
+    REPL waits for the user's next line.
+    """
+    last_user = None
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user = i
+    for i, m in enumerate(messages):
+        if i != last_user:
+            session.messages.append(dict(m))
+    if last_user is None:
+        return None
+    return messages[last_user].get("content", "")
+
+
+def _handle_mcp_prompt_command(line, session):
+    """Run a /mcp__<server>__<prompt> line, or return False.
+
+    Returns True when the line was an MCP prompt (handled, or an
+    error was printed), a string when it expands to a prompt for the
+    agent, and False when the line names no known server prompt.
+    """
+    ctx = session.ctx
+    name = line[1:].split(" ", 1)[0]
+    for server in getattr(ctx, "mcp_servers", None) or []:
+        server.refresh_if_notified()
+        for prompt in getattr(server, "prompts", None) or []:
+            if _mcp_prompt_command_name(server.name,
+                                        prompt.get("name")) != name:
+                continue
+            _, _, rest = line[1:].partition(" ")
+            try:
+                args = _parse_mcp_prompt_args(prompt, rest)
+                messages = server.get_prompt(prompt.get("name"), args)
+            except ToolError as e:
+                print("error: %s" % e)
+                return True
+            except Exception as e:  # a dead server must never crash the REPL
+                print("error: MCP prompt failed: %s" % e)
+                return True
+            print("(MCP prompt /%s from server '%s')" % (name, server.name))
+            text = _apply_mcp_prompt_messages(session, messages)
+            if text is None or not text.strip():
+                print("(MCP prompt /%s returned no message to answer)"
+                      % name)
+                return True
+            return text
+    return False
+
+
 def _parse_skill(text):
     """Split a skill file into (frontmatter dict, body).
 
@@ -9825,10 +10306,14 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                 if server_name in live_names:
                     server = next(s for s in mcp_servers
                                   if s.name == server_name)
+                    detail = "%d tool(s)" % len(
+                        getattr(server, "tools", []) or [])
+                    if getattr(server, "resources", None):
+                        detail += ", %d resource(s)" % len(server.resources)
+                    if getattr(server, "prompts", None):
+                        detail += ", %d prompt(s)" % len(server.prompts)
                     results.append({"name": server_name, "ok": True,
-                                    "detail": "%d tool(s)"
-                                              % len(getattr(server, "tools",
-                                                           []) or [])})
+                                    "detail": detail})
                 else:
                     results.append({"name": server_name, "ok": False,
                                     "detail": "not connected (see the "
@@ -10071,6 +10556,17 @@ def handle_repl_command(line, session, input_fn=None):
                   % ", ".join("/%s (%s)" % (
                       c, getattr(session.commands, "sources", {}).get(c, "project"))
                       for c in sorted(session.commands)))
+        mcp_prompts = sorted(
+            _iter_mcp_prompts(ctx),
+            key=lambda sp: _mcp_prompt_command_name(sp[0].name,
+                                                    sp[1].get("name")))
+        if mcp_prompts:
+            print("MCP prompts: %s"
+                  % ", ".join("/%s (%s)" % (
+                      _mcp_prompt_command_name(server.name,
+                                               prompt.get("name")),
+                      prompt.get("description") or "no description")
+                      for server, prompt in mcp_prompts))
         return True
     if line == "/doctor":
         provider = session.provider
@@ -10308,6 +10804,9 @@ def handle_repl_command(line, session, input_fn=None):
         print(run_tool(ctx, "loophalt_scan", {"path": target}))
         return True
     if line.startswith("/"):
+        result = _handle_mcp_prompt_command(line, session)
+        if result is not False:
+            return result
         name = line[1:].split(" ", 1)[0]
         if name in session.commands:
             _, _, rest = line[1:].partition(" ")
@@ -11762,6 +12261,11 @@ def main(argv=None):
         token_budget_warn_threshold=token_budget_warn_threshold)
     print("Interactive session. /help for commands.")
     while True:
+        # A server may have published a new resource or prompt while
+        # the REPL waited; pick the listings up before the next turn
+        # (issue #65).
+        for server in getattr(ctx, "mcp_servers", None) or []:
+            server.refresh_if_notified()
         try:
             line = input("\nnexvora%s> " % (" [plan]" if ctx.plan_mode else "")).strip()
         except (EOFError, KeyboardInterrupt):

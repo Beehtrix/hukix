@@ -36,6 +36,8 @@ Usage:
   nexvora --json "add a login form"          # one-shot; prints one JSON object
                                              # {"outcome", "stop_reason", "exit_code", "text", "steps",
                                              #  "usage", ...} (see docs/cli-reference.md)
+  nexvora --output-format json "..."         # same as --json
+  nexvora --output-format stream-json "..."  # one-shot; NDJSON events as they happen
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -898,6 +900,13 @@ class Context:
         # a TurnResult, or None before the first turn. agent_turn sets
         # it on every exit path, raising ones included.
         self.last_turn_result = None
+        # Headless output hooks (issue #40), wired by main() only:
+        # stream_fn receives streamed assistant text chunks (text mode);
+        # event_fn receives one dict per turn/tool event and is set
+        # only for --output-format stream-json. Both default to None,
+        # which leaves agent_turn behaviour exactly as before.
+        self.stream_fn = None
+        self.event_fn = None
 
     @staticmethod
     def _registry_key(path):
@@ -6558,6 +6567,20 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
+def _emit_event(ctx, event):
+    """Deliver one headless-output event dict (issue #40), if wired.
+
+    main() sets ``ctx.event_fn`` only for --output-format stream-json;
+    with no event_fn this is a no-op and the turn behaves exactly as
+    in human text mode. Sub-agent child contexts do not inherit the
+    parent's event_fn, so only the top-level turn's tool calls (the
+    spawn_agent call itself included) are reported.
+    """
+    event_fn = getattr(ctx, "event_fn", None)
+    if event_fn is not None:
+        event_fn(event)
+
+
 def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                stats=None, max_budget_usd=None, session_token_budget=None,
                token_budget_warn_threshold=(
@@ -6669,6 +6692,14 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         overflow_retried = False
         if os.environ.get("NEXVORA_DEBUG"):
             print("context budget: %d tokens" % budget, file=sys.stderr)
+        # Issue #40: stream-json turn_start, before the provider loop.
+        # Deliberately no prompt text here — headless logs should not
+        # carry what the user typed.
+        _emit_event(ctx, {"type": "turn_start",
+                          "session_id": getattr(ctx, "session_name", None)
+                          or "last",
+                          "provider": getattr(provider, "name", None),
+                          "model": getattr(provider, "model", None)})
         for step in range(max_steps):
             # Issue #41: stop before another provider call when the cap is
             # already reached (e.g. a resumed session) — no call is made.
@@ -6790,6 +6821,14 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 break
             malformed = []
             for tc in resp["tool_calls"]:
+                # Issue #40: stream-json tool_call / tool_result pair for
+                # every call, malformed ones included (their result is
+                # the correction message sent back to the model).
+                call_event = {"type": "tool_call", "name": tc["name"],
+                              "args": tc.get("args") or {}, "id": tc["id"]}
+                if tc.get("args_error"):
+                    call_event["args_error"] = tc["args_error"]
+                _emit_event(ctx, call_event)
                 if tc.get("args_error"):
                     # Unparseable call: not a tool execution error. Do not run
                     # it; tell the model exactly what was wrong and requery.
@@ -6802,6 +6841,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     result = run_tool(ctx, tc["name"], tc["args"])
                     result = _redact_secrets(result, [_provider_key])
                     result = _bound_tool_output(ctx, tc["name"], result)
+                _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
+                                  "id": tc["id"], "content": result})
                 messages.append({"role": "tool", "tool_call_id": tc["id"],
                                  "name": tc["name"], "content": result})
             if malformed:
@@ -9572,13 +9613,23 @@ def _build_main_parser():
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
                 "2 usage or config error, 3 step/budget/token cap reached, "
                 "130 interrupted (Ctrl-C). "
-                "With --json the same outcome is printed as a JSON object. "
+                "With --output-format json (or its --json alias) the same "
+                "outcome is printed as a JSON object; stream-json emits "
+                "NDJSON events. "
                 "Full table: docs/cli-reference.md."))
     ap.add_argument("prompt", nargs="*", help="one-shot task; omit for an interactive session")
+    ap.add_argument("--output-format", choices=("text", "json", "stream-json"),
+                    default=None, metavar="FORMAT",
+                    help="one-shot output format (default text): text is the "
+                         "human-readable output; json prints a single JSON "
+                         "object {\"outcome\", \"exit_code\", \"text\", "
+                         "\"stop_reason\", \"session_id\", \"usage\", "
+                         "\"cost_usd\", ...} at exit; stream-json prints "
+                         "NDJSON events (turn_start, tool_call, tool_result, "
+                         "result) as they happen. Non-text formats need a "
+                         "one-shot prompt")
     ap.add_argument("--json", action="store_true",
-                    help="one-shot mode only: print a single JSON object "
-                         "{\"outcome\", \"stop_reason\", \"exit_code\", \"text\", \"steps\", "
-                         "\"usage\", \"requeries\", \"cost_usd\"} instead of streaming output")
+                    help="alias for --output-format json (one-shot mode only)")
     ap.add_argument("--provider", choices=sorted(CONFIG_PROVIDERS), default=None)
     ap.add_argument("--model", default=None)
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
@@ -10426,10 +10477,25 @@ def main(argv=None):
     ap = _build_main_parser()
     ns = ap.parse_args(args)
     set_debug_sink(ns.debug_file, ns.verbose)
-    json_mode = bool(ns.json)
-    if json_mode and not ns.prompt:
-        print("error: --json only applies to one-shot mode (give a prompt)",
-              file=sys.stderr)
+    # Issue #40: --output-format text|json|stream-json, with --json
+    # kept as an alias for json. Combining --json with an explicit
+    # non-json format is a usage error; --json plus
+    # --output-format json says the same thing twice and is fine.
+    if ns.json and ns.output_format not in (None, "json"):
+        print("error: --json conflicts with --output-format %s "
+              "(--json is an alias for --output-format json)"
+              % ns.output_format, file=sys.stderr)
+        return 2
+    output_format = ns.output_format or ("json" if ns.json else "text")
+    machine_mode = output_format != "text"
+    if machine_mode and not ns.prompt:
+        if ns.json:
+            print("error: --json only applies to one-shot mode "
+                  "(give a prompt)", file=sys.stderr)
+        else:
+            print("error: --output-format %s only applies to one-shot "
+                  "mode (give a prompt)" % output_format,
+                  file=sys.stderr)
         return 2
 
     bad_env_names = [name for name in ns.allow_shell_env
@@ -10452,13 +10518,14 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
-    # In --json mode stdout must stay a single JSON object, so agent output
-    # is collected instead of printed and the banner goes to stderr.
-    _json_lines = []
+    # In a non-text output format stdout must carry only the JSON
+    # object / NDJSON events, so agent output is collected instead of
+    # printed and the banner goes to stderr.
+    _machine_lines = []
     ctx = Context(ns.cwd,
                   auto_yes=ns.yes or bool(cfg.get("auto_yes")),
                   scanner=ns.scanner,
-                  print_fn=_json_lines.append if json_mode else None,
+                  print_fn=_machine_lines.append if machine_mode else None,
                   shell_timeout=ns.shell_timeout or int(cfg.get("shell_timeout") or 300),
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
@@ -10485,7 +10552,16 @@ def main(argv=None):
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
         sys.stdout.flush()
-    ctx.stream_fn = (lambda chunk: None) if json_mode else _stdout_stream
+    ctx.stream_fn = (lambda chunk: None) if machine_mode else _stdout_stream
+
+    def _emit_stream_event(event):
+        # One NDJSON line per event, flushed as it happens so a
+        # consumer sees tool calls/results live, not at exit.
+        # default=str keeps odd tool args/results serialisable.
+        sys.stdout.write(json.dumps(event, default=str) + "\n")
+        sys.stdout.flush()
+    ctx.event_fn = (_emit_stream_event
+                    if output_format == "stream-json" else None)
     max_steps = ns.max_steps or int(cfg.get("max_steps") or 40)
     # Issue #41: --max-budget-usd beats the max_budget_usd config key;
     # either must be a positive number, else this is a usage error.
@@ -10555,14 +10631,19 @@ def main(argv=None):
     system = build_system_prompt(ctx)
     _debug_system_prompt(system)
 
+    # MCP startup/shutdown chatter must not pollute a machine-readable
+    # stdout (issue #40); in text mode it prints exactly as before.
+    _human_print = ((lambda msg: print(msg, file=sys.stderr))
+                    if machine_mode else print)
     mcp_servers = connect_mcp_servers(
-        cfg, no_network=ctx.no_network,
+        cfg, print_fn=_human_print, no_network=ctx.no_network,
         shell_env_allowlist=ctx.shell_env_allowlist)
     # /doctor reports on these instead of reconnecting (issue #47).
     ctx.mcp_servers = mcp_servers
     if mcp_servers:
         import atexit
-        atexit.register(shutdown_mcp_servers, mcp_servers, print_fn=print)
+        atexit.register(shutdown_mcp_servers, mcp_servers,
+                        print_fn=_human_print)
     try:
         set_tool_policy(
             allowed=(parse_tool_names(ns.allowed_tools, "--allowed-tools")
@@ -10578,7 +10659,7 @@ def main(argv=None):
              ", memory: " + mem_name if mem_name else "",
              ", PLAN MODE" if ctx.plan_mode else "",
              ", NO-NETWORK" if ctx.no_network else ""),
-          file=sys.stderr if json_mode else sys.stdout)
+          file=sys.stderr if machine_mode else sys.stdout)
     # Lifecycle hook (issue #71): the session has started. A failing
     # hook warns once and never blocks startup.
     run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})
@@ -10619,28 +10700,38 @@ def main(argv=None):
             return 2
         messages = data.get("messages") or []
         restore_session_checkpoints(ctx, data)
-        print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)))
+        print("Resumed session %r (%d messages)." % (ns.resume or "last", len(messages)),
+              file=sys.stderr if machine_mode else sys.stdout)
     if ns.continue_session:
         found = latest_session_for_root(ctx.root)
         if found is None:
-            print("No prior session for this project — starting fresh.")
+            print("No prior session for this project — starting fresh.",
+                  file=sys.stderr if machine_mode else sys.stdout)
         else:
             name, messages = found
             restore_session_checkpoints(ctx, load_session_data(name))
-            print("Resumed session %r (%d messages)." % (name, len(messages)))
+            print("Resumed session %r (%d messages)." % (name, len(messages)),
+                  file=sys.stderr if machine_mode else sys.stdout)
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
         # 0 = completed, 1 = provider error, 3 = step/budget cap,
-        # 130 = interrupted. --json reports the same outcome verbatim
-        # as both "outcome" and "stop_reason" (issue #57), with steps
-        # and usage from the structured TurnResult.
+        # 130 = interrupted. The json / stream-json formats report
+        # the same outcome verbatim as both "outcome" and
+        # "stop_reason" (issues #40/#57), with steps and usage from
+        # the structured TurnResult.
         outcome = TURN_COMPLETED
         exit_code = EXIT_OK
         final_text = ""
+        # Turn usage/cost/steps for the machine-readable result;
+        # agent_turn fills these in as the turn runs, so a provider
+        # error or interruption still reports what was spent.
+        turn_stats = {"steps": 0, "usage": {"input": 0, "output": 0},
+                      "cost_usd": 0.0}
         try:
             final_text = agent_turn(
                 provider, ctx, messages, " ".join(ns.prompt),
                 max_steps=max_steps, system=system,
+                stats=turn_stats,
                 max_budget_usd=max_budget_usd,
                 session_token_budget=session_token_budget,
                 token_budget_warn_threshold=token_budget_warn_threshold)
@@ -10680,18 +10771,37 @@ def main(argv=None):
             exit_code = EXIT_PROVIDER_ERROR
             print("error: %s (stop_reason: %s)" % (e, outcome),
                   file=sys.stderr)
-        if json_mode:
-            result = getattr(ctx, "last_turn_result", None)
-            usage = getattr(result, "usage", None) or {}
-            print(json.dumps({"outcome": outcome, "stop_reason": outcome,
-                              "exit_code": exit_code,
-                              "text": str(final_text),
-                              "steps": getattr(result, "steps", 0),
-                              "usage": {"input": usage.get("input", 0),
-                                        "output": usage.get("output", 0)},
-                              "requeries": getattr(ctx, "last_turn_requeries", 0),
-                              "cost_usd": round(
-                                  getattr(ctx, "session_cost_usd", 0.0), 4)}))
+        if machine_mode:
+            # Issue #40 result object, shared by both machine
+            # formats and emitted on every path — completed, cap,
+            # provider error and interrupted alike. Built from the
+            # structured TurnResult (issue #57) recorded on ctx,
+            # falling back to turn_stats; outcome / stop_reason /
+            # exit_code / text / steps / usage / requeries /
+            # cost_usd keep the --json fields, session_id is the
+            # headless-output addition.
+            turn_result = getattr(ctx, "last_turn_result", None)
+            usage = (getattr(turn_result, "usage", None)
+                     or turn_stats.get("usage") or {})
+            result = {"outcome": outcome, "stop_reason": outcome,
+                      "exit_code": exit_code,
+                      "text": str(final_text),
+                      "session_id": getattr(ctx, "session_name", None)
+                      or "last",
+                      "usage": {"input": usage.get("input", 0),
+                                "output": usage.get("output", 0)},
+                      "cost_usd": round(
+                          getattr(turn_result, "cost_usd", None)
+                          if getattr(turn_result, "cost_usd", None) is not None
+                          else turn_stats.get("cost_usd", 0.0), 4),
+                      "steps": getattr(turn_result, "steps", None)
+                      if getattr(turn_result, "steps", None) is not None
+                      else turn_stats.get("steps", 0),
+                      "requeries": getattr(ctx, "last_turn_requeries", 0)}
+            if output_format == "stream-json":
+                _emit_stream_event(dict({"type": "result"}, **result))
+            else:
+                print(json.dumps(result, default=str))
         elif outcome == TURN_BUDGET_CAP:
             print("error: stopped after reaching the $%.2f budget cap "
                   "(estimated spend $%.2f) (stop_reason: %s)"

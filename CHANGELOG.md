@@ -11,6 +11,19 @@
   files get a one-line summary, and the output is truncated past 200
   lines. 5 new selftests cover the empty, create/edit/delete,
   rename, truncation and git-repo paths (528 total).
+- Structured stop reasons for every run (fixes #57). `agent_turn` now
+  returns a `TurnResult` — the final text as a string, carrying the
+  stop reason from the enumerated set (`completed`, `step_cap`,
+  `provider_error`, `interrupted`, `malformed_call`, `budget_cap`,
+  `token_limit`),
+  steps used (provider calls), usage totals and estimated cost — and
+  records it on the context on every exit path, provider errors and
+  Ctrl-C included (both still raise). One-shot `--json` gains
+  `stop_reason` (verbatim, same value as `outcome`), `steps` and
+  `usage`; plain one-shot stderr names the reason for non-completed
+  runs; automation run history/log lines and detached run records
+  carry the verbatim `stop_reason` instead of a generic `error`,
+  keeping their separate `status` field. 13 new selftests (553 total).
 
 - `/init` command: generate a starter memory file from a codebase
   scan (fixes #46). `/init` scans the project — top-level layout,

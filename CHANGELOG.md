@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `/diff` command: show everything the session has changed (fixes
+  #39). After a long session `/diff` prints a unified diff per
+  changed file with added/removed line counts, using `git diff` in a
+  repo (so shell-driven edits show up too) and the checkpoint
+  snapshots with difflib otherwise. Untracked new files are
+  included, renames are reported instead of a full-file add, binary
+  files get a one-line summary, and the output is truncated past 200
+  lines. 5 new selftests cover the empty, create/edit/delete,
+  rename, truncation and git-repo paths (528 total).
+
 - `/init` command: generate a starter memory file from a codebase
   scan (fixes #46). `/init` scans the project — top-level layout,
   stack signals from manifests (`pyproject.toml`, `package.json`,

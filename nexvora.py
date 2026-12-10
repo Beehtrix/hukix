@@ -7796,6 +7796,212 @@ def gather_review(root, base=""):
 
 
 # --------------------------------------------------------------------------
+# /diff — show everything the session has changed (issue #39)
+# --------------------------------------------------------------------------
+
+MAX_SESSION_DIFF_LINES = 200
+
+
+def _decode_text_lines(data):
+    """Decode bytes as UTF-8 text lines, or None for binary data."""
+    if data is None:
+        return []
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return None
+
+
+def _count_diff_lines(diff_lines):
+    """Count added/removed lines in a unified diff, skipping headers."""
+    added = removed = 0
+    for line in diff_lines:
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+def _session_changes(ctx):
+    """Collapse the file-checkpoint stack to one entry per changed path.
+
+    Returns [{"path": rel, "old": bytes-or-None, "src": move-src-or-None,
+    "current": bytes-or-None}] in first-touch order, using each file's
+    earliest snapshot as the before-state. A move record contributes a
+    rename entry; when the moved file was edited afterwards, the first
+    later snapshot supplies the before-content for its diff. Entries
+    whose current content matches the snapshot (e.g. restored by
+    /undo, or created then deleted again) are dropped, so the report
+    shows the net session effect.
+    """
+    root = Path(ctx.root)
+    first = {}
+    after_move = {}
+    order = []
+    for _seq, path, old in ctx.checkpoints:
+        if path not in first:
+            first[path] = old
+            order.append(path)
+        elif (isinstance(first[path], tuple)
+                and path not in after_move
+                and isinstance(old, bytes)):
+            after_move[path] = old
+    entries = []
+    for path in order:
+        old = first[path]
+        p = Path(path)
+        try:
+            rel = str(p.relative_to(root))
+        except ValueError:
+            rel = path
+        if isinstance(old, tuple) and len(old) == 2 and old[0] == "__moved_from__":
+            try:
+                src_rel = str(Path(old[1]).relative_to(root))
+            except ValueError:
+                src_rel = old[1]
+            before = after_move.get(path)
+            current = p.read_bytes() if p.is_file() else None
+            if before is not None and current == before:
+                continue
+            entries.append({"path": rel, "old": before, "src": src_rel,
+                            "current": current})
+            continue
+        current = p.read_bytes() if p.is_file() else None
+        if current == old:
+            continue
+        entries.append({"path": rel, "old": old, "src": None,
+                        "current": current})
+    return entries
+
+
+def _git_diff_for_path(root, rel):
+    """Unified diff for one session-touched path in a git repo.
+
+    Tracked files come from `git diff HEAD` (which also catches edits
+    the agent made through the shell, outside the checkpoint stack);
+    untracked files from `git diff --no-index /dev/null`. Returns the
+    diff lines, or None when git has nothing to say about the path.
+    """
+    proc = subprocess.run(["git", "-C", str(root), "diff", "HEAD", "--", rel],
+                          capture_output=True, text=True, timeout=60,
+                          env=scrubbed_env())
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.splitlines()
+    proc = subprocess.run(
+        ["git", "-C", str(root), "diff", "--no-index", "/dev/null", rel],
+        capture_output=True, text=True, timeout=60, env=scrubbed_env())
+    if proc.stdout.strip():
+        return proc.stdout.splitlines()
+    return None
+
+
+def format_session_diff(ctx, max_lines=MAX_SESSION_DIFF_LINES):
+    """Render the session's file changes as a unified diff (fixes #39).
+
+    In a git repo each tracked file's diff comes from `git diff`, so
+    shell-driven edits show up too; outside a repo, or when git is
+    unavailable, the diff is computed from the checkpoint snapshots
+    with difflib. Untracked new files are included either way, binary
+    files get a one-line summary, and the report is truncated past
+    max_lines lines.
+    """
+    entries = _session_changes(ctx)
+    if not entries:
+        return "No file changes this session."
+    root = Path(ctx.root)
+    try:
+        _git(root, ["rev-parse", "--git-dir"])
+        in_repo = True
+    except Exception:
+        in_repo = False
+    sections = []
+    total_added = total_removed = 0
+    for entry in entries:
+        rel = entry["path"]
+        old = entry["old"]
+        current = entry["current"]
+        src = entry["src"]
+        if src is not None and old is None and current is None:
+            sections.append(("renamed %s -> %s, then deleted"
+                             % (src, rel), []))
+            continue
+        if src is not None and old is None:
+            # Pure rename: the content moved unchanged, so there is no
+            # content diff to show — only the rename itself.
+            old = current
+        old_lines = _decode_text_lines(old)
+        new_lines = _decode_text_lines(current)
+        if old_lines is None or new_lines is None:
+            old_size = 0 if old is None else len(old)
+            new_size = 0 if current is None else len(current)
+            if src is not None and old is not None and current is not None \
+                    and old == current:
+                label = "renamed from %s (binary, %d bytes)" % (src, new_size)
+            elif old is None:
+                label = "new binary file (%d bytes)" % new_size
+            elif current is None:
+                label = "deleted binary file (%d bytes)" % old_size
+            else:
+                label = "binary file changed (%d bytes -> %d bytes)" % (
+                    old_size, new_size)
+                if src is not None:
+                    label = "renamed from %s; %s" % (src, label)
+            sections.append(("%s (%s)" % (rel, label), []))
+            continue
+        diff_lines = None
+        if in_repo:
+            diff_lines = _git_diff_for_path(root, rel)
+        if diff_lines is None:
+            diff_lines = list(difflib.unified_diff(
+                old_lines, new_lines,
+                fromfile="a/%s" % rel, tofile="b/%s" % rel))
+        # difflib's generated header lines carry a trailing newline;
+        # strip them so the report joins cleanly.
+        diff_lines = [line.rstrip("\n") for line in diff_lines]
+        added, removed = _count_diff_lines(diff_lines)
+        total_added += added
+        total_removed += removed
+        if old is None:
+            status = "new file"
+        elif current is None:
+            status = "deleted"
+        elif src is not None:
+            status = "renamed from %s" % src
+        else:
+            status = "modified"
+        sections.append(("%s (%s, +%d -%d)" % (rel, status, added, removed),
+                         diff_lines))
+    out = ["Session changes: %d file%s, +%d -%d"
+           % (len(sections), "" if len(sections) == 1 else "s",
+              total_added, total_removed)]
+    shown = 1
+    truncated = False
+    for header, diff_lines in sections:
+        if shown + 1 + len(diff_lines) > max_lines:
+            out.append(header)
+            shown += 1
+            room = max_lines - shown
+            if room > 0:
+                out.extend(diff_lines[:room])
+                shown += room
+            truncated = True
+            break
+        out.append(header)
+        out.extend(diff_lines)
+        shown += 1 + len(diff_lines)
+    if truncated:
+        out.append("... (output truncated after %d lines; run git diff "
+                   "for the rest)" % max_lines if in_repo else
+                   "... (output truncated after %d lines)" % max_lines)
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
 # Reviewing a pull request (issue #100)
 # --------------------------------------------------------------------------
 # --review also accepts a PR number or a github.com PR URL for the
@@ -8530,6 +8736,7 @@ REPL_COMMANDS = [
                       "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
+    ("/diff", "show everything this session has changed"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context into a short summary"),
     ("/skills", "list skills and their source"),
@@ -8736,6 +8943,9 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/undo":
         print(ctx.undo_last())
+        return True
+    if line == "/diff":
+        print(format_session_diff(ctx))
         return True
     if line == "/rewind" or line.startswith("/rewind "):
         arg = line[len("/rewind"):].strip()

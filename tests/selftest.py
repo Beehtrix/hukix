@@ -7060,6 +7060,91 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("Rewound to checkpoint", out.getvalue())
         self.assertEqual(messages, [{"role": "user", "content": "hello"}])
 
+    def test_diff_empty_session(self):
+        self.assertEqual(la.format_session_diff(self.ctx),
+                         "No file changes this session.")
+
+    def test_diff_create_edit_delete(self):
+        # Issue #39: create, edit and delete in a fixture project (no
+        # git repo here, so the diff comes from the checkpoint snapshots).
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        (self.root / "c.txt").write_text("gone\n", encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.txt", "content": "new\n"})
+        la.run_tool(self.ctx, "delete_file", {"path": "c.txt"})
+        # Created then deleted again: net effect zero, so it is omitted.
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "d.txt", "content": "brief\n"})
+        la.run_tool(self.ctx, "delete_file", {"path": "d.txt"})
+        out = la.format_session_diff(self.ctx)
+        self.assertIn("Session changes: 3 files, +2 -2", out)
+        self.assertIn("a.txt (modified, +1 -1)", out)
+        self.assertIn("b.txt (new file, +1 -0)", out)
+        self.assertIn("c.txt (deleted, +0 -1)", out)
+        self.assertNotIn("d.txt", out)
+        self.assertIn("-v1", out)
+        self.assertIn("+v2", out)
+        self.assertIn("+new", out)
+        self.assertIn("-gone", out)
+        # The /diff REPL command prints the same report.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {}, max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command("/diff", session))
+        self.assertIn("Session changes: 3 files", buf.getvalue())
+
+    def test_diff_rename(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "old.txt", "content": "data\n"})
+        la.run_tool(self.ctx, "move_file",
+                    {"src": "old.txt", "dst": "new.txt"})
+        out = la.format_session_diff(self.ctx)
+        self.assertIn("Session changes: 1 file, +0 -0", out)
+        self.assertIn("new.txt (renamed from old.txt, +0 -0)", out)
+
+    def test_diff_truncates_large(self):
+        lines = ["line %d" % i for i in range(300)]
+        (self.root / "big.txt").write_text("\n".join(lines) + "\n",
+                                           encoding="utf-8")
+        la.run_tool(self.ctx, "read_file", {"path": "big.txt"})
+        la.run_tool(self.ctx, "write_file", {"path": "big.txt", "content":
+                    "\n".join("changed %d" % i for i in range(300)) + "\n"})
+        out = la.format_session_diff(self.ctx)
+        self.assertIn("truncated after 200 lines", out)
+        self.assertLessEqual(len(out.splitlines()), 202)
+
+    def test_diff_git_repo(self):
+        # Issue #39: in a git repo the diff comes from git itself.
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
+                       timeout=60)
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "a.txt"],
+                       check=True, timeout=60)
+        subprocess.run(["git", "-C", str(self.root), "-c",
+                        "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-qm", "init"], check=True, timeout=60)
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "new.txt", "content": "fresh\n"})
+        out = la.format_session_diff(self.ctx)
+        self.assertIn("Session changes: 2 files, +2 -1", out)
+        self.assertIn("a.txt (modified, +1 -1)", out)
+        self.assertIn("new.txt (new file, +1 -0)", out)
+        self.assertIn("diff --git a/a.txt b/a.txt", out)
+        self.assertIn("diff --git a/new.txt b/new.txt", out)
+        self.assertIn("-v1", out)
+        self.assertIn("+v2", out)
+        self.assertIn("+fresh", out)
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 

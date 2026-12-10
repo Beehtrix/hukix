@@ -308,7 +308,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## The family
 
 - **[loophalt/loophalt](https://github.com/loophalt/loophalt)** — the
-  security scanner (123 checks), standalone, GitHub Action, MCP server
+  security scanner (124 checks), standalone, GitHub Action, MCP server
 - **[loophalt/mergegate](https://github.com/loophalt/mergegate)** — PR
   triage for maintainers: slop scoring, duplicate-PR detection
 - **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**

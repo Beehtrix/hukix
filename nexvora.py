@@ -8812,6 +8812,45 @@ def _build_mcp_parser():
     return mcp_ap
 
 
+def _build_run_parser():
+    run_ap = argparse.ArgumentParser(
+        prog="nexvora run",
+        description="Run one task: in the foreground like a bare one-shot "
+                    "prompt, or detached in the background with --detach "
+                    "(see `nexvora runs`).")
+    run_ap.add_argument("--detach", action="store_true",
+                        help="start the task in the background and return "
+                             "its run id at once")
+    run_ap.add_argument("--cwd", default=".",
+                        help="project root (default: current directory)")
+    run_ap.add_argument("task", nargs="+", help="the task for the agent")
+    return run_ap
+
+
+def _build_runs_parser():
+    runs_ap = argparse.ArgumentParser(
+        prog="nexvora runs",
+        description="Manage detached background runs "
+                    "(see `nexvora run --detach`).")
+    runs_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    sub = runs_ap.add_subparsers(dest="command", metavar="COMMAND")
+    sub.add_parser("list", help="list detached runs, newest first")
+    logs_ap = sub.add_parser(
+        "logs", help="print a run's log (the same events the REPL shows)")
+    logs_ap.add_argument("run_id",
+                         help="run id (e.g. run-20261209-091500-a1b2)")
+    logs_ap.add_argument("--tail", type=int, default=None, metavar="N",
+                         help="print only the last N lines of the log")
+    attach_ap = sub.add_parser(
+        "attach",
+        help="print a run's log and follow it until the run finishes")
+    attach_ap.add_argument("run_id", help="run id")
+    stop_ap = sub.add_parser("stop", help="stop a running detached run")
+    stop_ap.add_argument("run_id", help="run id")
+    return runs_ap
+
+
 def _build_completions_parser():
     completions_ap = argparse.ArgumentParser(
         prog="nexvora completions",
@@ -8950,7 +8989,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp sessions" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor mcp run runs sessions" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -8975,6 +9014,12 @@ _nexvora_complete() {
         completions)
             if [[ $COMP_CWORD -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") )
+            fi
+            return 0
+            ;;
+        runs)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list logs attach stop" -- "$cur") )
             fi
             return 0
             ;;
@@ -9021,7 +9066,9 @@ _nexvora() {
             'sessions:saved session commands' \\
             'config:configuration commands' \\
             'doctor:run the setup checkup' \\
-            'completions:print shell completion scripts' \\
+            'run:run one task (foreground or detached)' \
+            'runs:manage detached background runs' \
+            'completions:print shell completion scripts' \
             'mcp:log in to a remote MCP server (OAuth)'
         return
     fi
@@ -9064,6 +9111,28 @@ _nexvora() {
             fi
             return
             ;;
+        run)
+            _arguments \\
+                '--detach[start the task in the background]' \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]'
+            return
+            ;;
+        runs)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'runs subcommand' \\
+                    'list:list detached runs' \\
+                    'logs:print a run log' \\
+                    'attach:follow a run log until it finishes' \\
+                    'stop:stop a running detached run'
+                return
+            fi
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--tail[print only the last N lines]:number:' \\
+                '--help[show help]'
+            return
+            ;;
     esac
     _arguments \\
         %(main_args)s
@@ -9089,9 +9158,10 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp sessions' -a 'completions config doctor mcp sessions'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp run runs sessions' -a 'completions config doctor mcp run runs sessions'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
             "complete -c %s -l resume -a '(__nexvora_sessions)'" % cmd,
@@ -9123,6 +9193,409 @@ def print_completions(shell):
     return 0
 
 
+# --------------------------------------------------------------------------
+# Detached background runs (issue #83)
+#
+# `nexvora run --detach "<task>"` starts a session in the background and
+# returns its id at once; `nexvora runs list / logs <id> / attach <id> /
+# stop <id>` manage it. A run is a record in .nexvora/runs/<id>/run.json
+# plus log.txt, the same event stream the REPL shows. The worker is this
+# same file re-invoked as `_detached-run <id>` in its own process group,
+# so `runs stop` can signal the whole tree. The worker writes the
+# standard session (resumable with --resume run-<id>) and the run
+# report (status, stop reason, steps, usage, summary) in run.json.
+# --------------------------------------------------------------------------
+
+_RUN_ID_RE = re.compile(r"^run-\d{8}-\d{6}-[0-9a-f]{4}$")
+RUN_STATUSES = ("running", "completed", "stopped", "error", "step_cap",
+                "interrupted")
+
+
+def _runs_dir(ctx):
+    return _resolve(ctx, ".nexvora/runs")
+
+
+def _run_dir(ctx, run_id):
+    return _runs_dir(ctx) / run_id
+
+
+def _validate_run_id(run_id):
+    """A run id is a fixed-shape slug; anything else is rejected before
+    it can become a path (no traversal out of .nexvora/runs)."""
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        raise ToolError(
+            "unknown detached run %r (ids look like run-20261209-091500-a1b2)"
+            % (run_id,))
+    return run_id
+
+
+def _new_run_id():
+    return "run-%s-%s" % (datetime.now().strftime("%Y%m%d-%H%M%S"),
+                          os.urandom(2).hex())
+
+
+def _run_record_path(ctx, run_id):
+    return _run_dir(ctx, run_id) / "run.json"
+
+
+def _read_run_record(ctx, run_id):
+    """The run record, or None when there is no such run (a malformed
+    id or an unreadable record is also just "no such run")."""
+    if not isinstance(run_id, str) or not _RUN_ID_RE.match(run_id):
+        return None
+    try:
+        data = json.loads(
+            _run_record_path(ctx, run_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_run_record(ctx, record):
+    path = _run_record_path(ctx, record["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=1), encoding="utf-8")
+    return path
+
+
+def _run_is_live(record):
+    """True while the worker process still exists. On platforms without
+    process-group signalling (Windows) a record with no finished_at is
+    assumed live — the worker writes its final report when it ends."""
+    pid = record.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (ValueError, OSError):
+        # ValueError: os.kill(pid, 0) is not a liveness probe on
+        # Windows; OSError: any other probe failure. Assume live and
+        # let the worker's own final write settle the record.
+        return record.get("finished_at") is None
+    return True
+
+
+def _refresh_run_record(ctx, record):
+    """Reconcile a record whose worker died without writing a final
+    report (killed, crashed, machine reboot): it is no longer running,
+    and the report says so instead of claiming it forever."""
+    if record.get("status") == "running" and record.get("pid") is not None \
+            and not _run_is_live(record):
+        record["status"] = "error"
+        record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        record["stop_reason"] = "interrupted"
+        record["summary"] = "detached process exited without writing a report"
+        _write_run_record(ctx, record)
+    return record
+
+
+def list_detached_runs(ctx):
+    """Every run record, newest first, with stale 'running' records
+    reconciled (see _refresh_run_record)."""
+    records = []
+    runs_dir = _runs_dir(ctx)
+    if runs_dir.is_dir():
+        for run_dir in runs_dir.iterdir():
+            if not run_dir.is_dir() \
+                    or not _RUN_ID_RE.match(run_dir.name):
+                continue
+            record = _read_run_record(ctx, run_dir.name)
+            if record is not None:
+                records.append(_refresh_run_record(ctx, record))
+    records.sort(key=lambda r: r.get("started_at") or "", reverse=True)
+    return records
+
+
+def start_detached_run(ctx, task, provider_name=None, model=None,
+                       max_steps=40):
+    """Start a detached run: record it, spawn the worker child, return
+    the record.
+
+    The provider is built here, before spawning, so a missing key is
+    reported at once instead of leaving a run that fails the moment it
+    starts. The child's stdout/stderr go to the run's log.txt
+    (PYTHONUNBUFFERED so `runs logs` sees output as it happens), and
+    it runs in its own process group so `runs stop` can signal the
+    whole tree.
+    """
+    task = (task or "").strip()
+    if not task:
+        raise ToolError("a task is required for a detached run")
+    provider = make_provider(provider_name, model)
+    record = _create_run_record(ctx, task, provider, max_steps=max_steps)
+    run_id = record["id"]
+    log_path = _run_dir(ctx, run_id) / "log.txt"
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
+    log_fh = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_detached-run",
+             run_id],
+            cwd=str(ctx.root), env=env, stdin=subprocess.DEVNULL,
+            stdout=log_fh, stderr=subprocess.STDOUT,
+            start_new_session=True)
+    finally:
+        log_fh.close()
+    record["pid"] = proc.pid
+    _write_run_record(ctx, record)
+    return record
+
+
+def _create_run_record(ctx, task, provider, max_steps=40):
+    """The run.json for a new run (shared by start_detached_run and
+    tests that drive the worker in-process)."""
+    run_id = _new_run_id()
+    record = {
+        "id": run_id,
+        "task": (task or "").strip(),
+        "status": "running",
+        "pid": None,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+        "finished_at": None,
+        "stop_reason": None,
+        "session": "run-" + run_id,
+        "provider": provider.name,
+        "model": getattr(provider, "model", None),
+        "max_steps": max_steps,
+        "steps": 0,
+        "usage": {"input": 0, "output": 0},
+        "summary": None,
+        "log": "log.txt",
+    }
+    _write_run_record(ctx, record)
+    return record
+
+
+def execute_detached_run(ctx, provider, record):
+    """Run one detached task through the normal agent loop and write
+    the standard session plus the run report. The provider is injected
+    so tests can drive the worker with the scripted provider; the real
+    child builds it from the record. Returns the one-shot exit code.
+    """
+    ctx.session_name = record["session"]
+    print("Detached run %s — task: %s" % (record["id"], record["task"]))
+    print("Provider: %s, model: %s" % (record.get("provider"),
+                                       record.get("model")))
+    stats = {"steps": 0, "usage": {"input": 0, "output": 0},
+             "stop_reason": "error"}
+    status, stop_reason, summary = "error", "error", ""
+    exit_code = EXIT_PROVIDER_ERROR
+    messages = []
+    try:
+        cfg = load_config(ctx.root)
+        ctx.skills = load_skills(ctx.root)
+        load_commands(ctx.root)
+        system = build_system_prompt(ctx)
+        mcp_servers = connect_mcp_servers(
+            cfg, no_network=ctx.no_network,
+            shell_env_allowlist=ctx.shell_env_allowlist)
+        if mcp_servers:
+            import atexit
+            atexit.register(shutdown_mcp_servers, mcp_servers,
+                            print_fn=print)
+        run_lifecycle_hook(ctx, "SessionStart", {"cwd": str(ctx.root)})
+        final_text = agent_turn(provider, ctx, messages, record["task"],
+                                max_steps=int(record.get("max_steps") or 40),
+                                system=system, stats=stats)
+        outcome = getattr(ctx, "last_turn_outcome", TURN_COMPLETED)
+        stop_reason = outcome
+        if outcome == TURN_COMPLETED:
+            status, exit_code = "completed", EXIT_OK
+        elif outcome == TURN_STEP_CAP:
+            status, exit_code = "step_cap", EXIT_STEP_CAP
+        else:
+            # Malformed-call stop: the turn ended without finishing.
+            status, exit_code = "error", EXIT_PROVIDER_ERROR
+        summary = (final_text or "").strip()
+    except KeyboardInterrupt:
+        status, stop_reason = "interrupted", "interrupted"
+        exit_code = EXIT_INTERRUPTED
+        summary = "interrupted"
+    except ToolError as e:
+        status, stop_reason = "error", "error"
+        exit_code = EXIT_PROVIDER_ERROR
+        summary = str(e)
+        print("error: %s" % e)
+    except Exception as e:
+        status, stop_reason = "error", "error"
+        exit_code = EXIT_PROVIDER_ERROR
+        summary = "unexpected error: %s" % e
+        print("error: %s" % e)
+    finally:
+        finish_background_tasks(ctx, messages)
+    # The standard session (resumable with --resume run-<id>) plus the
+    # run report in run.json.
+    try:
+        save_session(record["session"], messages, root=ctx.root,
+                     checkpoints=ctx.conversation_checkpoints,
+                     file_checkpoints=ctx.checkpoints,
+                     todos=ctx.todos,
+                     **_session_save_kwargs(ctx, provider))
+    except Exception as e:
+        summary = (summary + " (session save failed: %s)" % e).strip()
+    record["status"] = status
+    record["stop_reason"] = stop_reason
+    record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+    record["steps"] = stats["steps"]
+    record["usage"] = stats["usage"]
+    record["summary"] = " ".join(summary.split())[:300]
+    _write_run_record(ctx, record)
+    print("Run %s %s (%s)." % (record["id"], status, stop_reason))
+    return exit_code
+
+
+def run_detached_child(run_id, root=None):
+    """The `_detached-run` worker: build the provider from the run
+    record and execute it. Detached means nobody is at the terminal,
+    so shell commands are auto-approved (the --yes semantics — a run
+    that stopped to ask would wait forever) and ask_user takes its
+    no-user fallback. Returns the one-shot exit code for the outcome.
+    """
+    root = Path(root or os.getcwd()).resolve()
+    ctx = Context(root, auto_yes=True, interactive=False)
+    record = _read_run_record(ctx, run_id)
+    if record is None:
+        print("error: no detached run %r in %s" % (run_id, ctx.root),
+              file=sys.stderr)
+        return 2
+    try:
+        provider = make_provider(record.get("provider"),
+                                 record.get("model"))
+    except ToolError as e:
+        record["status"] = "error"
+        record["stop_reason"] = "error"
+        record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        record["summary"] = str(e)
+        _write_run_record(ctx, record)
+        print("error: %s" % e)
+        print("Run %s error (error)." % run_id)
+        return EXIT_PROVIDER_ERROR
+    return execute_detached_run(ctx, provider, record)
+
+
+def detached_run_logs(ctx, run_id, tail=None):
+    """A run's log text (the same events the REPL shows), or None when
+    there is no such run. `tail` limits the output to the last N lines.
+    """
+    record = _read_run_record(ctx, run_id)
+    if record is None:
+        return None
+    log_path = _run_dir(ctx, run_id) / "log.txt"
+    if not log_path.is_file():
+        return ""
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    if tail is not None:
+        lines = text.splitlines()
+        if tail <= 0:
+            return ""
+        text = "\n".join(lines[-tail:])
+        if text:
+            text += "\n"
+    return text
+
+
+def stop_detached_run(ctx, run_id):
+    """Stop a running detached run: signal its process group, mark it
+    stopped. Returns (message, stopped_bool). Raises ToolError for an
+    unknown run id; stopping a finished run just reports its status.
+    """
+    _validate_run_id(run_id)
+    record = _read_run_record(ctx, run_id)
+    if record is None:
+        raise ToolError("no detached run %r" % run_id)
+    record = _refresh_run_record(ctx, record)
+    if record["status"] != "running":
+        return ("run %s already %s" % (run_id, record["status"]), False)
+    pid = record.get("pid")
+    killed = False
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            killed = True
+        except AttributeError:
+            # No process groups (Windows): signal the process itself.
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed = True
+            except OSError:
+                pass
+        except OSError:
+            pass
+    if killed:
+        # Give the worker a moment to write its own final report; if
+        # it was already finishing, its outcome stands.
+        for _ in range(20):
+            time.sleep(0.1)
+            current = _read_run_record(ctx, run_id) or {}
+            if current.get("status") != "running":
+                return ("run %s %s" % (run_id, current["status"]), True)
+            if not _run_is_live(current):
+                break
+    record["status"] = "stopped"
+    record["finished_at"] = datetime.now().isoformat(timespec="seconds")
+    record["stop_reason"] = "stopped"
+    record["summary"] = "stopped by the user"
+    _write_run_record(ctx, record)
+    return ("run %s stopped" % run_id, True)
+
+
+def attach_detached_run(ctx, run_id, out=None, follow=True, timeout=None):
+    """Print a run's log, then — while it is still running — follow new
+    output until it finishes, so attaching later shows the full history
+    and the stop reason. Returns the final record, or None when there
+    is no such run. Ctrl-C stops following; the run keeps going.
+    `timeout` (seconds) bounds the follow; None waits indefinitely.
+    """
+    _validate_run_id(run_id)
+    record = _read_run_record(ctx, run_id)
+    if record is None:
+        return None
+    out = out if out is not None else sys.stdout
+    log_path = _run_dir(ctx, run_id) / "log.txt"
+    offset = 0
+    deadline = None if timeout is None else time.monotonic() + timeout
+    try:
+        while True:
+            record = _refresh_run_record(
+                ctx, _read_run_record(ctx, run_id) or record)
+            try:
+                with open(log_path, "rb") as fh:
+                    fh.seek(offset)
+                    raw = fh.read()
+            except OSError:
+                raw = b""
+            if raw:
+                out.write(raw.decode("utf-8", errors="replace"))
+                out.flush()
+                offset += len(raw)
+            if record["status"] != "running" or not follow:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                out.write("(still running — attach again to keep watching)\n")
+                out.flush()
+                return record
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        out.write("\n(detached — the run keeps going; attach again with "
+                  "`nexvora runs attach %s`)\n" % run_id)
+        out.flush()
+        return record
+    if record["status"] == "running":
+        out.write("Run %s is still running (pid %s).\n"
+                  % (run_id, record.get("pid")))
+    else:
+        out.write("Run %s %s (%s). Session: %s — resume with "
+                  "`nexvora --resume %s`.\n"
+                  % (run_id, record["status"], record.get("stop_reason"),
+                     record["session"], record["session"]))
+    out.flush()
+    return record
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if args[:2] == ["sessions", "export"]:
@@ -9146,6 +9619,86 @@ def main(argv=None):
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
+
+    if args[:1] == ["_detached-run"]:
+        if len(args) < 2:
+            print("error: _detached-run needs a run id", file=sys.stderr)
+            return 2
+        return run_detached_child(args[1])
+    if args[:1] == ["run"]:
+        run_ns = _build_run_parser().parse_args(args[1:])
+        if run_ns.detach:
+            try:
+                cfg = load_config(run_ns.cwd)
+            except ToolError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return 2
+            ctx = Context(run_ns.cwd, print_fn=lambda *a: None)
+            try:
+                record = start_detached_run(
+                    ctx, " ".join(run_ns.task),
+                    provider_name=cfg.get("provider"),
+                    model=cfg.get("model"),
+                    max_steps=int(cfg.get("max_steps") or 40))
+            except ToolError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return 2
+            print("Detached run %s started (pid %s)."
+                  % (record["id"], record["pid"]))
+            print("Logs: nexvora runs logs %s — attach: nexvora runs "
+                  "attach %s — stop: nexvora runs stop %s"
+                  % (record["id"], record["id"], record["id"]))
+            return 0
+        # Foreground: exactly the bare one-shot prompt.
+        return main(["--cwd", run_ns.cwd] + list(run_ns.task))
+    if args[:1] == ["runs"]:
+        runs_ns = _build_runs_parser().parse_args(args[1:])
+        ctx = Context(runs_ns.cwd, print_fn=lambda *a: None)
+        if runs_ns.command == "list":
+            records = list_detached_runs(ctx)
+            if not records:
+                print("No detached runs in %s." % ctx.root)
+            for record in records:
+                print("%s  %-12s  %s  %s"
+                      % (record["id"], record["status"],
+                         record.get("started_at", ""),
+                         " ".join((record.get("task") or "").split())[:80]))
+            return 0
+        if runs_ns.command == "logs":
+            try:
+                _validate_run_id(runs_ns.run_id)
+            except ToolError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return 2
+            text = detached_run_logs(ctx, runs_ns.run_id,
+                                     tail=runs_ns.tail)
+            if text is None:
+                print("error: no detached run %r" % runs_ns.run_id,
+                      file=sys.stderr)
+                return 2
+            sys.stdout.write(text)
+            return 0
+        if runs_ns.command == "attach":
+            try:
+                record = attach_detached_run(ctx, runs_ns.run_id)
+            except ToolError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return 2
+            if record is None:
+                print("error: no detached run %r" % runs_ns.run_id,
+                      file=sys.stderr)
+                return 2
+            return 0
+        if runs_ns.command == "stop":
+            try:
+                message, _stopped = stop_detached_run(ctx, runs_ns.run_id)
+            except ToolError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return 2
+            print(message)
+            return 0
+        _build_runs_parser().print_help()
+        return 2
     if args[:1] == ["completions"]:
         completions_ns = _build_completions_parser().parse_args(args[1:])
         return print_completions(completions_ns.shell)

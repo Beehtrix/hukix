@@ -14,6 +14,8 @@ nexvora --review [base]                       # review the current diff and exit
 nexvora --review 123 --post                   # review PR #123 and post the review as a comment
 nexvora --automate "check PRs every 15m"      # design + save an automation
 nexvora --run-automations                     # run every due automation once (for cron)
+nexvora run --detach "refactor the auth module" # start a task in the background and return its run id (see below)
+nexvora runs list                             # list detached background runs (logs / attach / stop)
 nexvora config validate                       # check .nexvora.json without starting a session
 nexvora doctor                                  # run the setup checkup without starting a session (see below)
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
@@ -71,6 +73,11 @@ interactive session.
 |------------|-------|--------|
 | `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `nexvora doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
+| `nexvora run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
+| `nexvora runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
+| `nexvora runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
+| `nexvora runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
+| `nexvora runs stop <id>` | `--cwd PATH` (default `.`) | Stop a running detached run (signals its whole process group). Stopping a finished run just reports its status. Exit 2 for an unknown run id. |
 | `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
 | `nexvora mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.nexvora.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.nexvora/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `nexvora mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
@@ -230,6 +237,32 @@ into a checklist with fixes, without starting a session:
 Each failing check prints a `fix:` line with the concrete next step.
 Exit 0 when every check passes (warnings allowed); exit 1 when any
 check fails, so `nexvora doctor` can gate scripts.
+## Detached background runs
+
+Long tasks (big refactors, full test-fix loops) hold the terminal
+hostage. `nexvora run --detach "<task>"` starts the session in the
+background and returns its run id at once; the work continues while
+you do something else.
+
+- A run lives in `.nexvora/runs/<id>/`: `run.json` is the report
+  (status, stop reason, steps, token usage, summary) and `log.txt` is
+  the same event stream the REPL shows — agent text, tool notices,
+  token counts — written as it happens.
+- The run also writes the standard session as `run-<id>`, resumable
+  with `nexvora --resume run-<id>`, so attaching later shows the full
+  history and the stop reason.
+- `nexvora runs list` lists runs newest first. A run whose worker died
+  without writing a report (killed, crashed, reboot) is listed as
+  `error` instead of `running` forever.
+- `nexvora runs logs <id>` prints the log (`--tail` `N` for the last
+  `N` lines). `nexvora runs attach <id>` prints the log and follows
+  it until the run finishes; Ctrl-C stops following and the run keeps
+  going. `nexvora runs stop <id>` signals the worker's whole process
+  group; stopping a finished run just reports its status.
+- Detached runs are unattended, so shell commands are auto-approved
+  (the `--yes` semantics — a run that stopped to ask would wait
+  forever) and `ask_user` takes its no-user fallback. Run ids look
+  like `run-20261209-091500-a1b2`.
 
 ## Shell hardening: environment scrubbing and `--no-network`
 

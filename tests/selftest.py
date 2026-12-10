@@ -7508,8 +7508,8 @@ class TestShellCompletions(unittest.TestCase):
             self.assertIn(flag, script, flag)
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
-        for word in ("completions", "config", "sessions", "export",
-                     "validate", "bash", "zsh"):
+        for word in ("completions", "config", "run", "runs", "sessions",
+                     "export", "validate", "bash", "zsh"):
             self.assertIn(word, script, word)
         self.assertIn("complete -F _nexvora_complete hukix nexvora",
                       script)
@@ -7530,7 +7530,8 @@ class TestShellCompletions(unittest.TestCase):
                 self.assertIn("-l %s" % flag.lstrip("-"), script, flag)
         for provider in sorted(la.CONFIG_PROVIDERS):
             self.assertIn(provider, script, provider)
-        for word in ("completions", "config", "sessions", "export", "validate",
+        for word in ("completions", "config", "run", "runs", "sessions",
+                     "export", "validate",
                      "bash", "zsh", "fish", "__nexvora_sessions"):
             self.assertIn(word, script, word)
         self.assertIn("complete -c nexvora", script)
@@ -7567,7 +7568,11 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
-            ["completions", "config", "doctor", "mcp", "sessions"])
+            ["completions", "config", "doctor", "mcp", "run", "runs",
+             "sessions"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "runs", ""], 2),
+            ["list", "logs", "attach", "stop"])
         self.assertEqual(
             self._bash_complete(["nexvora", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))
@@ -7612,6 +7617,258 @@ class TestShellCompletions(unittest.TestCase):
         reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
             encoding="utf-8")
         self.assertIn("`nexvora completions", reference)
+
+
+class TestDetachedRuns(unittest.TestCase):
+    """Detached background runs (issue #83): `nexvora run --detach`
+    starts a session in the background; `nexvora runs list / logs /
+    attach / stop` manage it. The scripted provider drives the full
+    lifecycle in-process; the real child subprocess is covered for its
+    provider-error path."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-runs-")
+        self.root = Path(self.tmp)
+        self.ctx = la.Context(self.tmp, auto_yes=True,
+                              print_fn=lambda *a: None)
+        self._home_patch = patch.dict(os.environ, {"HOME": self.tmp})
+        self._home_patch.start()
+        self._sessions = Path(self.tmp) / ".nexvora" / "sessions"
+        self._sessions.mkdir(parents=True, exist_ok=True)
+        self._home = patch.object(la.Path, "home",
+                                  return_value=Path(self.tmp))
+        self._home.start()
+
+    def tearDown(self):
+        self._home.stop()
+        self._home_patch.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _provider(self):
+        provider = ScriptedProvider([{"text": "done", "tool_calls": []}])
+        provider.model = "mock-model"
+        return provider
+
+    def _record(self, task="say hi"):
+        provider = self._provider()
+        record = la._create_run_record(self.ctx, task, provider)
+        return record
+
+    def _wait_for(self, run_id, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            record = la._read_run_record(self.ctx, run_id)
+            if record is not None and record["status"] != "running":
+                return record
+            time.sleep(0.05)
+        self.fail("run %s still running after %.0fs" % (run_id, timeout))
+
+    def test_run_id_format_and_validation(self):
+        run_id = la._new_run_id()
+        self.assertRegex(run_id, r"^run-\d{8}-\d{6}-[0-9a-f]{4}$")
+        self.assertEqual(la._validate_run_id(run_id), run_id)
+        for bad in ("", "nope", "run-20261209-091500",
+                    "../escape", "run-20261209-091500-zzzz",
+                    "run-20261209-091500-a1b2/extra"):
+            with self.assertRaises(la.ToolError, msg=bad):
+                la._validate_run_id(bad)
+            self.assertIsNone(la._read_run_record(self.ctx, bad))
+
+    def test_full_lifecycle_with_scripted_provider(self):
+        record = self._record("write hello.txt")
+        run_id = record["id"]
+        log_path = self.root / ".nexvora" / "runs" / run_id / "log.txt"
+        log_fh = open(log_path, "w", encoding="utf-8")
+        provider = self._provider()
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        thread = threading.Thread(
+            target=lambda: la.execute_detached_run(ctx, provider, record))
+        with contextlib.redirect_stdout(log_fh):
+            thread.start()
+            finished = self._wait_for(run_id)
+            thread.join(timeout=10)
+        log_fh.close()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["stop_reason"], "completed")
+        self.assertEqual(finished["summary"], "done")
+        self.assertGreaterEqual(finished["steps"], 1)
+        self.assertIsNotNone(finished["finished_at"])
+        # The standard session is saved and resumable.
+        data = la.load_session_data("run-" + run_id)
+        self.assertIsNotNone(data)
+        texts = [m.get("content") for m in data["messages"]]
+        self.assertIn("write hello.txt", texts)
+        self.assertIn("done", texts)
+        # The log carries the same events the REPL would show.
+        log = la.detached_run_logs(self.ctx, run_id)
+        self.assertIn("Detached run %s" % run_id, log)
+        self.assertIn("Run %s completed (completed)." % run_id, log)
+        # list / attach / stop on the finished run.
+        records = la.list_detached_runs(self.ctx)
+        self.assertEqual([r["id"] for r in records], [run_id])
+        out = io.StringIO()
+        attached = la.attach_detached_run(self.ctx, run_id, out=out,
+                                          follow=False)
+        self.assertEqual(attached["status"], "completed")
+        self.assertIn("Session: run-%s" % run_id, out.getvalue())
+        message, stopped = la.stop_detached_run(self.ctx, run_id)
+        self.assertFalse(stopped)
+        self.assertIn("already completed", message)
+
+    def test_step_cap_recorded(self):
+        record = self._record("never finishes")
+        provider = ScriptedProvider(
+            [{"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "x.txt"})]}] * 3)
+        provider.model = "mock-model"
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        record["max_steps"] = 2
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.execute_detached_run(ctx, provider, record)
+        self.assertEqual(rc, la.EXIT_STEP_CAP)
+        finished = la._read_run_record(self.ctx, record["id"])
+        self.assertEqual(finished["status"], "step_cap")
+        self.assertEqual(finished["stop_reason"], "step_cap")
+
+    def test_stop_kills_running_process(self):
+        record = self._record("sleeping task")
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True)
+        try:
+            record["pid"] = sleeper.pid
+            la._write_run_record(self.ctx, record)
+            message, stopped = la.stop_detached_run(self.ctx, record["id"])
+            self.assertTrue(stopped)
+            self.assertIn("stopped", message)
+            sleeper.wait(timeout=5)
+            self.assertIsNotNone(sleeper.poll())
+            finished = la._read_run_record(self.ctx, record["id"])
+            self.assertEqual(finished["status"], "stopped")
+            self.assertEqual(finished["stop_reason"], "stopped")
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+
+    def test_stale_running_record_reconciled(self):
+        record = self._record("crashed task")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        record["pid"] = proc.pid  # dead before the list runs: stale
+        la._write_run_record(self.ctx, record)
+        records = la.list_detached_runs(self.ctx)
+        self.assertEqual(records[0]["status"], "error")
+        self.assertIn("without writing a report", records[0]["summary"])
+        self.assertEqual(records[0]["stop_reason"], "interrupted")
+
+    def test_logs_tail_and_unknown(self):
+        record = self._record("loggy")
+        log_path = self.root / ".nexvora" / "runs" / record["id"] / "log.txt"
+        log_path.write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
+        self.assertEqual(la.detached_run_logs(self.ctx, record["id"]),
+                         "one\ntwo\nthree\nfour\n")
+        self.assertEqual(la.detached_run_logs(self.ctx, record["id"], tail=2),
+                         "three\nfour\n")
+        self.assertEqual(la.detached_run_logs(self.ctx, record["id"], tail=0),
+                         "")
+        self.assertIsNone(la.detached_run_logs(self.ctx, "run-20261209-000000-0000"))
+        self.assertIsNone(la.detached_run_logs(self.ctx, "../../etc/passwd"))
+
+    def test_attach_follows_until_finished(self):
+        record = self._record("slow task")
+        run_id = record["id"]
+        log_path = self.root / ".nexvora" / "runs" / run_id / "log.txt"
+
+        def _finish_later():
+            time.sleep(0.5)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write("working...\n")
+            record["status"] = "completed"
+            record["stop_reason"] = "completed"
+            record["finished_at"] = "2026-12-09T00:00:00"
+            record["summary"] = "done"
+            la._write_run_record(self.ctx, record)
+
+        finisher = threading.Thread(target=_finish_later)
+        finisher.start()
+        out = io.StringIO()
+        attached = la.attach_detached_run(self.ctx, run_id, out=out,
+                                          follow=True, timeout=5)
+        finisher.join(timeout=5)
+        self.assertEqual(attached["status"], "completed")
+        self.assertIn("working...", out.getvalue())
+        self.assertIn("Run %s completed (completed)." % run_id,
+                      out.getvalue())
+
+    def test_child_subprocess_records_provider_error(self):
+        (self.root / ".nexvora.json").write_text(
+            json.dumps({"provider": "ollama"}), encoding="utf-8")
+        provider = la.make_provider("ollama")
+        record = la._create_run_record(self.ctx, "say hi", provider)
+        env = dict(os.environ,
+                   OLLAMA_BASE_URL="http://127.0.0.1:9/v1",
+                   PYTHONUNBUFFERED="1")
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "nexvora.py"),
+             "_detached-run", record["id"]],
+            cwd=self.tmp, env=env, capture_output=True, text=True,
+            timeout=120)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        finished = la._read_run_record(self.ctx, record["id"])
+        self.assertEqual(finished["status"], "error")
+        self.assertEqual(finished["stop_reason"], "error")
+        self.assertIn("Connection refused", finished["summary"])
+        # The child was spawned directly here (not via start_detached_run),
+        # so its output went to the captured stdout, not the log file —
+        # the log file is wired up by start_detached_run.
+        self.assertIn("Run %s error (error)." % record["id"], proc.stdout)
+
+    def test_child_subprocess_unknown_run(self):
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "nexvora.py"),
+             "_detached-run", "run-20261209-000000-0000"],
+            cwd=self.tmp, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no detached run", proc.stderr)
+
+    def test_detach_cli_requires_provider(self):
+        with patch.object(la, "make_provider",
+                          side_effect=la.ToolError("no provider available")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = la.main(["run", "--detach", "--cwd", self.tmp,
+                              "do a thing"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no provider available", err.getvalue())
+        self.assertFalse((self.root / ".nexvora" / "runs").exists())
+
+    def test_run_foreground_delegates_to_one_shot(self):
+        with patch.object(la, "make_provider",
+                          side_effect=la.ToolError("no provider available")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = la.main(["run", "--cwd", self.tmp, "do a thing"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no provider available", err.getvalue())
+
+    def test_runs_cli_list_logs_attach_stop(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["runs", "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No detached runs", out.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(la.main(["runs", "logs", "nope"]), 2)
+            self.assertEqual(la.main(["runs", "stop", "nope"]), 2)
+            self.assertEqual(la.main(["runs", "attach", "nope"]), 2)
+        self.assertIn("unknown detached run", err.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(la.main(["runs"]), 2)
 
 
 class TestAskUser(unittest.TestCase):

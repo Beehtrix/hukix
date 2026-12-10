@@ -1,0 +1,980 @@
+{
+  "chat": {
+    "anthropic_malformed_input": {
+      "text": "Editing.",
+      "tool_calls": [
+        {
+          "args": {},
+          "args_error": "expected a JSON object, got str",
+          "args_raw": "\"not-an-object\"",
+          "id": "toolu_02",
+          "name": "edit_file"
+        }
+      ],
+      "usage": {
+        "input": 64,
+        "output": 12
+      }
+    },
+    "anthropic_text_and_tool": {
+      "text": "Reading the file.",
+      "tool_calls": [
+        {
+          "args": {
+            "path": "a.py"
+          },
+          "id": "toolu_01",
+          "name": "read_file"
+        }
+      ],
+      "usage": {
+        "input": 120,
+        "output": 42
+      }
+    },
+    "gemini_text_and_tool": {
+      "text": "Reading the file.",
+      "tool_calls": [
+        {
+          "args": {
+            "path": "a.py"
+          },
+          "id": "gemini-1",
+          "name": "read_file",
+          "thought_signature": "sig-xyz-789"
+        }
+      ],
+      "usage": {
+        "input": 90,
+        "output": 17
+      }
+    },
+    "openai_bad_arguments": {
+      "text": "",
+      "tool_calls": [
+        {
+          "args": {},
+          "args_error": "not valid JSON (Expecting value)",
+          "args_raw": "{\"path\": ",
+          "id": "call_9",
+          "name": "read_file"
+        }
+      ],
+      "usage": {
+        "input": 50,
+        "output": 9
+      }
+    },
+    "openai_text_and_tool": {
+      "text": "Reading the file.",
+      "tool_calls": [
+        {
+          "args": {
+            "path": "a.py"
+          },
+          "id": "call_1",
+          "name": "read_file"
+        }
+      ],
+      "usage": {
+        "input": 88,
+        "output": 31
+      }
+    }
+  },
+  "convert": {
+    "compaction_boundary": {
+      "anthropic": [
+        {
+          "content": "Build the report generator.",
+          "role": "user"
+        },
+        {
+          "content": "[context compacted — summary of 12 earlier messages]\nTask: build the report generator. Done: report.py created with render(). Outstanding: wire the CLI flag.",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "id": "toolu_10",
+              "input": {
+                "path": ".",
+                "pattern": "render"
+              },
+              "name": "grep",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "report.py:12:def render(rows):",
+              "tool_use_id": "toolu_10",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Wiring the flag next.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "Build the report generator."
+            },
+            {
+              "text": "[context compacted — summary of 12 earlier messages]\nTask: build the report generator. Done: report.py created with render(). Outstanding: wire the CLI flag."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "functionCall": {
+                "args": {
+                  "path": ".",
+                  "pattern": "render"
+                },
+                "name": "grep"
+              }
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "grep",
+                "response": {
+                  "result": "report.py:12:def render(rows):"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Wiring the flag next."
+            }
+          ],
+          "role": "model"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "Build the report generator.",
+          "role": "user"
+        },
+        {
+          "content": "[context compacted — summary of 12 earlier messages]\nTask: build the report generator. Done: report.py created with render(). Outstanding: wire the CLI flag.",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\": \".\", \"pattern\": \"render\"}",
+                "name": "grep"
+              },
+              "id": "toolu_10",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "report.py:12:def render(rows):",
+          "role": "tool",
+          "tool_call_id": "toolu_10"
+        },
+        {
+          "content": "Wiring the flag next.",
+          "role": "assistant"
+        }
+      ]
+    },
+    "empty_assistant_turns": {
+      "anthropic": [
+        {
+          "content": "Go.",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "id": "toolu_30",
+              "input": {
+                "path": "."
+              },
+              "name": "list_files",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "a.py\nb.py",
+              "tool_use_id": "toolu_30",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [],
+          "role": "assistant"
+        },
+        {
+          "content": "Continue.",
+          "role": "user"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "Go."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "functionCall": {
+                "args": {
+                  "path": "."
+                },
+                "name": "list_files"
+              }
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "list_files",
+                "response": {
+                  "result": "a.py\nb.py"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": ""
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "Continue."
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "Go.",
+          "role": "user"
+        },
+        {
+          "content": null,
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\": \".\"}",
+                "name": "list_files"
+              },
+              "id": "toolu_30",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "a.py\nb.py",
+          "role": "tool",
+          "tool_call_id": "toolu_30"
+        },
+        {
+          "content": null,
+          "role": "assistant"
+        },
+        {
+          "content": "Continue.",
+          "role": "user"
+        }
+      ]
+    },
+    "image_placeholder": {
+      "anthropic": [
+        {
+          "content": "Why does the layout break? [image: screenshot.png]",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Checking the stylesheet.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_20",
+              "input": {
+                "path": "style.css"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "[image: screenshot.png] shows the sidebar overlapping the content.\n.sidebar { width: 400px; }",
+              "tool_use_id": "toolu_20",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "The fixed 400px sidebar overflows small screens.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "Why does the layout break? [image: screenshot.png]"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Checking the stylesheet."
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "path": "style.css"
+                },
+                "name": "read_file"
+              }
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "read_file",
+                "response": {
+                  "result": "[image: screenshot.png] shows the sidebar overlapping the content.\n.sidebar { width: 400px; }"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "The fixed 400px sidebar overflows small screens."
+            }
+          ],
+          "role": "model"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "Why does the layout break? [image: screenshot.png]",
+          "role": "user"
+        },
+        {
+          "content": "Checking the stylesheet.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\": \"style.css\"}",
+                "name": "read_file"
+              },
+              "id": "toolu_20",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "[image: screenshot.png] shows the sidebar overlapping the content.\n.sidebar { width: 400px; }",
+          "role": "tool",
+          "tool_call_id": "toolu_20"
+        },
+        {
+          "content": "The fixed 400px sidebar overflows small screens.",
+          "role": "assistant"
+        }
+      ]
+    },
+    "simple_text": {
+      "anthropic": [
+        {
+          "content": "What does this project do?",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "It is a terminal coding agent.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks.",
+          "role": "user"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "What does this project do?"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "It is a terminal coding agent."
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "text": "Thanks."
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "What does this project do?",
+          "role": "user"
+        },
+        {
+          "content": "It is a terminal coding agent.",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks.",
+          "role": "user"
+        }
+      ]
+    },
+    "tool_round_trip": {
+      "anthropic": [
+        {
+          "content": "Fix the failing test in a.py.",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading the file and the test first.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_01",
+              "input": {
+                "path": "a.py"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "id": "toolu_02",
+              "input": {
+                "path": "tests/test_a.py"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "def add(a, b):\n    return a - b\n",
+              "tool_use_id": "toolu_01",
+              "type": "tool_result"
+            },
+            {
+              "content": "def test_add():\n    assert add(2, 3) == 5\n",
+              "tool_use_id": "toolu_02",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "The bug is the minus sign; fixing it now.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_03",
+              "input": {
+                "new_text": "return a + b",
+                "old_text": "return a - b",
+                "path": "a.py"
+              },
+              "name": "edit_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "edited a.py",
+              "tool_use_id": "toolu_03",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Fixed. The test should pass now.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "Fix the failing test in a.py."
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Reading the file and the test first."
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "path": "a.py"
+                },
+                "name": "read_file"
+              }
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "path": "tests/test_a.py"
+                },
+                "name": "read_file"
+              },
+              "thoughtSignature": "sig-abc-123"
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "read_file",
+                "response": {
+                  "result": "def add(a, b):\n    return a - b\n"
+                }
+              }
+            },
+            {
+              "functionResponse": {
+                "name": "read_file",
+                "response": {
+                  "result": "def test_add():\n    assert add(2, 3) == 5\n"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "The bug is the minus sign; fixing it now."
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "new_text": "return a + b",
+                  "old_text": "return a - b",
+                  "path": "a.py"
+                },
+                "name": "edit_file"
+              }
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "edit_file",
+                "response": {
+                  "result": "edited a.py"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Fixed. The test should pass now."
+            }
+          ],
+          "role": "model"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "Fix the failing test in a.py.",
+          "role": "user"
+        },
+        {
+          "content": "Reading the file and the test first.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\": \"a.py\"}",
+                "name": "read_file"
+              },
+              "id": "toolu_01",
+              "type": "function"
+            },
+            {
+              "function": {
+                "arguments": "{\"path\": \"tests/test_a.py\"}",
+                "name": "read_file"
+              },
+              "id": "toolu_02",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "def add(a, b):\n    return a - b\n",
+          "role": "tool",
+          "tool_call_id": "toolu_01"
+        },
+        {
+          "content": "def test_add():\n    assert add(2, 3) == 5\n",
+          "role": "tool",
+          "tool_call_id": "toolu_02"
+        },
+        {
+          "content": "The bug is the minus sign; fixing it now.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"new_text\": \"return a + b\", \"old_text\": \"return a - b\", \"path\": \"a.py\"}",
+                "name": "edit_file"
+              },
+              "id": "toolu_03",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "edited a.py",
+          "role": "tool",
+          "tool_call_id": "toolu_03"
+        },
+        {
+          "content": "Fixed. The test should pass now.",
+          "role": "assistant"
+        }
+      ]
+    },
+    "unicode_and_escapes": {
+      "anthropic": [
+        {
+          "content": "Résumé — “quotes”, a \\ backslash, and a newline:\nsecond line ✓",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Got it: café ☕ and \t tab.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_40",
+              "input": {
+                "content": "líne 1\nlíne \"2\"",
+                "path": "notes/ünïcode.md"
+              },
+              "name": "write_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "wrote notes/ünïcode.md",
+              "tool_use_id": "toolu_40",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "gemini": [
+        {
+          "parts": [
+            {
+              "text": "Résumé — “quotes”, a \\ backslash, and a newline:\nsecond line ✓"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "parts": [
+            {
+              "text": "Got it: café ☕ and \t tab."
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "content": "líne 1\nlíne \"2\"",
+                  "path": "notes/ünïcode.md"
+                },
+                "name": "write_file"
+              }
+            }
+          ],
+          "role": "model"
+        },
+        {
+          "parts": [
+            {
+              "functionResponse": {
+                "name": "write_file",
+                "response": {
+                  "result": "wrote notes/ünïcode.md"
+                }
+              }
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "openai": [
+        {
+          "content": "You are Nexvora, a terminal coding agent.",
+          "role": "system"
+        },
+        {
+          "content": "Résumé — “quotes”, a \\ backslash, and a newline:\nsecond line ✓",
+          "role": "user"
+        },
+        {
+          "content": "Got it: café ☕ and \t tab.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"content\": \"l\\u00edne 1\\nl\\u00edne \\\"2\\\"\", \"path\": \"notes/\\u00fcn\\u00efcode.md\"}",
+                "name": "write_file"
+              },
+              "id": "toolu_40",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "content": "wrote notes/ünïcode.md",
+          "role": "tool",
+          "tool_call_id": "toolu_40"
+        }
+      ]
+    }
+  },
+  "stream": {
+    "anthropic_text_and_tool": {
+      "chunks": [
+        "Reading ",
+        "the file."
+      ],
+      "result": {
+        "text": "Reading the file.",
+        "tool_calls": [
+          {
+            "args": {
+              "path": "a.py"
+            },
+            "id": "toolu_01",
+            "name": "read_file"
+          }
+        ],
+        "usage": {
+          "input": 120,
+          "output": 42
+        }
+      }
+    },
+    "anthropic_truncated_tool": {
+      "chunks": [],
+      "result": {
+        "text": "",
+        "tool_calls": [
+          {
+            "args": {},
+            "args_error": "not valid JSON (Unterminated string starting at)",
+            "args_raw": "{\"path\": \"a.py\", \"old_text\": \"ret",
+            "id": "toolu_09",
+            "name": "edit_file"
+          }
+        ],
+        "usage": {
+          "input": 55,
+          "output": 0
+        }
+      }
+    },
+    "gemini_stream": {
+      "chunks": [
+        "Reading ",
+        "the file."
+      ],
+      "result": {
+        "text": "Reading the file.",
+        "tool_calls": [
+          {
+            "args": {
+              "path": "a.py"
+            },
+            "id": "gemini-0",
+            "name": "read_file",
+            "thought_signature": "sig-xyz-789"
+          }
+        ],
+        "usage": {
+          "input": 90,
+          "output": 17
+        }
+      }
+    },
+    "openai_tool_chunks": {
+      "chunks": [
+        "Reading ",
+        "the files."
+      ],
+      "result": {
+        "text": "Reading the files.",
+        "tool_calls": [
+          {
+            "args": {
+              "path": "a.py"
+            },
+            "id": "call_1",
+            "name": "read_file"
+          },
+          {
+            "args": {
+              "pattern": "add"
+            },
+            "id": "call_2",
+            "name": "grep"
+          }
+        ],
+        "usage": {
+          "input": 88,
+          "output": 31
+        }
+      }
+    }
+  }
+}

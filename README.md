@@ -97,7 +97,11 @@ nexvora --session-token-budget 200000 "..."  # cap cumulative session tokens (wa
 ```
 
 Exit codes for one-shot runs (0 completed, 1 provider error, 3 step/budget/
-token cap, 130 interrupted) and `--json` output are documented in
+token cap, 130 interrupted), the structured stop reasons every run ends
+with (`completed`, `step_cap`, `provider_error`, `interrupted`,
+`malformed_call`, `budget_cap`, `token_limit` — surfaced verbatim in
+`--json` as `stop_reason`, in automation run logs and in detached run
+records), and `--json` output are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
 Shell completions cover subcommands, flags, provider names and saved
@@ -319,7 +323,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 540 tests, no network or API key —
+python3 -m unittest tests.selftest   # 553 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

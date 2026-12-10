@@ -5581,7 +5581,7 @@ class TestAutomations(unittest.TestCase):
         self.assertEqual(success["summary"], "Report ready.")
         self.assertLessEqual(success["started_at"], success["finished_at"])
         self.assertEqual(failure["status"], "error")
-        self.assertEqual(failure["stop_reason"], "error")
+        self.assertEqual(failure["stop_reason"], "provider_error")
         self.assertIn("outcome: error", la.run_tool(self.ctx, "list_automations", {}))
         history = la.run_tool(self.ctx, "list_automations", {"history_for": "pr-watch"})
         self.assertIn("Report ready.", history)
@@ -6671,6 +6671,300 @@ class TestOneShotExitCodes(unittest.TestCase):
         la.agent_turn(_LoopingProvider(), ctx2, [], "hi", max_steps=2)
         self.assertEqual(ctx2.last_turn_outcome, "step_cap")
 
+
+
+class TestStructuredStopReasons(unittest.TestCase):
+    """Structured stop reasons for every run (fixes #57): agent_turn
+    returns a TurnResult (final text plus stop_reason / steps / usage /
+    cost) on every path and records it on ctx, raising paths included;
+    --json, automation logs and detached records surface the reason
+    verbatim from the enumerated set."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "hello.txt").write_text("hello\n", encoding="utf-8")
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+        self._home = patch.object(la.Path, "home",
+                                  return_value=self.root)
+        self._home.start()
+
+    def tearDown(self):
+        self._home.stop()
+        self.tmp.cleanup()
+
+    def _ctx(self):
+        return la.Context(self.root, auto_yes=True,
+                          print_fn=lambda s: None)
+
+    def _run_main(self, provider, argv):
+        with patch.object(la, "make_provider", return_value=provider):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root)] + argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_stop_reasons_are_exactly_the_enumerated_set(self):
+        self.assertEqual(la.STOP_REASONS, frozenset({
+            "completed", "step_cap", "provider_error", "interrupted",
+            "malformed_call", "budget_cap", "token_limit"}))
+        with self.assertRaises(ValueError):
+            la.TurnResult("x", stop_reason="error")
+
+    def test_completed_result_fields_and_str_behaviour(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "hello.txt"})],
+             "usage": {"input": 10, "output": 2}},
+            {"text": " done ", "tool_calls": [],
+             "usage": {"input": 5, "output": 3}},
+        ])
+        stats = {}
+        result = la.agent_turn(provider, self.ctx, [], "hi", stats=stats)
+        self.assertIsInstance(result, la.TurnResult)
+        self.assertIsInstance(result, str)
+        self.assertEqual(result, " done ")
+        self.assertEqual(result + "!", " done !")
+        self.assertEqual(result.strip(), "done")
+        self.assertEqual(type(result.text), str)
+        self.assertEqual(result.text, " done ")
+        self.assertEqual(result.stop_reason, "completed")
+        self.assertEqual(result.outcome, "completed")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.usage,
+                         {"input": 15, "output": 5, "total": 20})
+        self.assertGreaterEqual(result.cost_usd, 0.0)
+        self.assertIs(self.ctx.last_turn_result, result)
+        self.assertEqual(self.ctx.last_turn_outcome, "completed")
+        self.assertEqual(stats["stop_reason"], "completed")
+        self.assertEqual(stats["steps"], 2)
+        self.assertEqual(stats["usage"], {"input": 15, "output": 5})
+        self.assertEqual(json.loads(json.dumps({"text": result})),
+                         {"text": " done "})
+
+    def test_step_cap_result(self):
+        stats = {}
+        result = la.agent_turn(_LoopingProvider(), self.ctx, [], "hi",
+                               max_steps=2, stats=stats)
+        self.assertEqual(result, "")
+        self.assertEqual(result.stop_reason, "step_cap")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.usage,
+                         {"input": 0, "output": 0, "total": 0})
+        self.assertEqual(self.ctx.last_turn_result.stop_reason, "step_cap")
+        self.assertEqual(stats["stop_reason"], "step_cap")
+        self.assertEqual(stats["steps"], 2)
+
+    def test_provider_error_raises_with_result_recorded(self):
+        for exc in (la.ToolError("provider down"),
+                    la.ProviderError("network", "dns fail"),
+                    RuntimeError("boom")):
+            with self.subTest(exc=type(exc).__name__):
+                ctx = self._ctx()
+                provider = ScriptedProvider([
+                    {"text": "", "tool_calls": [call("c1", "read_file",
+                                                     {"path": "hello.txt"})],
+                     "usage": {"input": 7, "output": 1}},
+                ])
+                real_chat = provider.chat
+
+                def chat(system, messages, _real=real_chat, _exc=exc):
+                    if provider.calls == 0:
+                        return _real(system, messages)
+                    provider.calls += 1
+                    raise _exc
+                provider.chat = chat
+                stats = {}
+                with self.assertRaises(type(exc)):
+                    la.agent_turn(provider, ctx, [], "hi", stats=stats)
+                result = ctx.last_turn_result
+                self.assertEqual(ctx.last_turn_outcome, "provider_error")
+                self.assertEqual(result.stop_reason, "provider_error")
+                self.assertEqual(result.text, "")
+                self.assertEqual(result.steps, 2)
+                self.assertEqual(result.usage,
+                                 {"input": 7, "output": 1, "total": 8})
+                self.assertEqual(stats["stop_reason"], "provider_error")
+                self.assertEqual(stats["steps"], 2)
+                self.assertEqual(stats["usage"],
+                                 {"input": 7, "output": 1})
+
+    def test_interrupted_provider_raises_with_result_recorded(self):
+        stats = {}
+        with self.assertRaises(KeyboardInterrupt):
+            la.agent_turn(_InterruptingProvider(), self.ctx, [], "hi",
+                          stats=stats)
+        result = self.ctx.last_turn_result
+        self.assertEqual(self.ctx.last_turn_outcome, "interrupted")
+        self.assertEqual(result.stop_reason, "interrupted")
+        self.assertEqual(result.text, "")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(stats["stop_reason"], "interrupted")
+
+    def test_interrupted_during_tool_execution(self):
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call("c1", "read_file",
+                                             {"path": "hello.txt"})],
+             "usage": {"input": 3, "output": 1}},
+        ])
+        with patch.object(la, "run_tool", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                la.agent_turn(provider, self.ctx, [], "hi")
+        result = self.ctx.last_turn_result
+        self.assertEqual(result.stop_reason, "interrupted")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.usage,
+                         {"input": 3, "output": 1, "total": 4})
+
+    def test_malformed_call_result(self):
+        provider = _GarbageThenValidProvider([
+            [_garbage_call("c1")], [_garbage_call("c2")],
+            [_garbage_call("c3")],
+        ])
+        result = la.agent_turn(provider, self.ctx, [], "read it")
+        self.assertEqual(result.stop_reason, "malformed_call")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(self.ctx.last_turn_outcome, "malformed_call")
+
+    def test_budget_cap_result(self):
+        provider = ScriptedProvider([
+            {"text": "Writing.", "tool_calls": [
+                call("1", "write_file", {"path": "app.py",
+                                         "content": "x = 1\n"})],
+             "usage": {"input": 100000, "output": 50000}},
+            {"text": "done", "tool_calls": []},
+        ])
+        result = la.agent_turn(provider, self.ctx, [], "go",
+                               max_budget_usd=1.0)
+        self.assertEqual(result.stop_reason, "budget_cap")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.usage["total"], 150000)
+        self.assertAlmostEqual(result.cost_usd, 1.05)
+        # Cap already reached before the turn: no provider call at all.
+        ctx = self._ctx()
+        ctx.session_cost_usd = 5.0
+        result = la.agent_turn(_CompletingProvider(), ctx, [], "go",
+                               max_budget_usd=1.0)
+        self.assertEqual(result.stop_reason, "budget_cap")
+        self.assertEqual(result.steps, 0)
+
+    def test_context_overflow_retry_is_not_a_stop(self):
+        class OverflowProvider:
+            name = "mock-overflow"
+
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, system, messages):
+                self.calls += 1
+                if system == la._COMPACT_SYSTEM:
+                    return {"text": "Summary.", "tool_calls": [],
+                            "usage": {}}
+                if self.calls == 1:
+                    raise la.ProviderError("context-overflow",
+                                           "prompt is too long")
+                return {"text": "done after compaction",
+                        "tool_calls": [], "usage": {}}
+
+        provider = OverflowProvider()
+        history = [{"role": "user" if i % 2 == 0 else "assistant",
+                    "content": "old %d" % i} for i in range(20)]
+        result = la.agent_turn(provider, self.ctx, history, "continue",
+                               system="sys")
+        self.assertEqual(result, "done after compaction")
+        self.assertEqual(result.stop_reason, "completed")
+        # Failed call + retry; the compaction summariser is not a step.
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(provider.calls, 3)
+
+    def test_json_mode_stop_reason_steps_usage(self):
+        cases = [
+            (_CompletingProvider(), ["--json", "do it"],
+             "completed", 0, 1),
+            (_LoopingProvider(), ["--json", "--max-steps", "2", "keep"],
+             "step_cap", 3, 2),
+            (_FailingProvider(), ["--json", "do it"],
+             "provider_error", 1, 1),
+            (_InterruptingProvider(), ["--json", "do it"],
+             "interrupted", 130, 1),
+            (_GarbageThenValidProvider(
+                [[_garbage_call("c1")], [_garbage_call("c2")],
+                 [_garbage_call("c3")]]),
+             ["--json", "read it"], "malformed_call", 1, 3),
+        ]
+        for provider, argv, reason, code, steps in cases:
+            with self.subTest(stop_reason=reason):
+                rc, out, _err = self._run_main(provider, argv)
+                self.assertEqual(rc, code)
+                data = json.loads(out)
+                self.assertEqual(data["outcome"], reason)
+                self.assertEqual(data["stop_reason"], reason)
+                self.assertEqual(data["exit_code"], code)
+                self.assertEqual(data["steps"], steps)
+                self.assertEqual(data["usage"],
+                                 {"input": 0, "output": 0})
+                self.assertIn("text", data)
+                self.assertIn("requeries", data)
+                self.assertIn("cost_usd", data)
+
+    def test_plain_one_shot_stderr_names_reason_verbatim(self):
+        rc, _out, err = self._run_main(
+            _LoopingProvider(), ["--max-steps", "2", "keep reading"])
+        self.assertEqual(rc, 3)
+        self.assertIn("step_cap", err)
+        rc, _out, err = self._run_main(_FailingProvider(), ["do it"])
+        self.assertEqual(rc, 1)
+        self.assertIn("provider_error", err)
+        rc, _out, err = self._run_main(_InterruptingProvider(), ["do it"])
+        self.assertEqual(rc, 130)
+        self.assertIn("interrupted", err)
+
+    def test_automation_logs_surface_reason_verbatim(self):
+        la.run_tool(self.ctx, "make_automation",
+                    {"name": "watch", "schedule": "15m", "task": "check"})
+        now = datetime(2026, 12, 4, 12, 0)
+        ran = la.run_due_automations(_FailingProvider(), self.ctx, now=now)
+        self.assertEqual(ran[0]["status"], "error")
+        self.assertEqual(ran[0]["stop_reason"], "provider_error")
+        spec = json.loads((self.root / ".nexvora" / "automations"
+                           / "watch.json").read_text(encoding="utf-8"))
+        entry = spec["history"][-1]
+        self.assertEqual(entry["status"], "error")
+        self.assertEqual(entry["stop_reason"], "provider_error")
+        self.assertEqual(entry["steps"], 1)
+        log = (self.root / ".nexvora" / "automations" / "logs"
+               / "watch.log").read_text(encoding="utf-8")
+        self.assertIn("stop_reason=provider_error", log)
+        # A malformed-call stop keeps status "stopped", reason verbatim.
+        provider = _GarbageThenValidProvider([
+            [_garbage_call("c1")], [_garbage_call("c2")],
+            [_garbage_call("c3")],
+        ])
+        ran = la.run_due_automations(provider, self.ctx,
+                                     now=now + timedelta(minutes=15))
+        self.assertEqual(ran[0]["status"], "stopped")
+        self.assertEqual(ran[0]["stop_reason"], "malformed_call")
+
+    def test_detached_records_surface_reason_verbatim(self):
+        for provider, reason, steps in (
+                (_FailingProvider(), "provider_error", 1),
+                (_GarbageThenValidProvider(
+                    [[_garbage_call("c1")], [_garbage_call("c2")],
+                     [_garbage_call("c3")]]), "malformed_call", 3)):
+            with self.subTest(stop_reason=reason):
+                record = la._create_run_record(
+                    self.ctx, "do it", _CompletingProvider())
+                ctx = self._ctx()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = la.execute_detached_run(ctx, provider, record)
+                self.assertEqual(rc, 1)
+                finished = la._read_run_record(self.ctx, record["id"])
+                self.assertEqual(finished["status"], "error")
+                self.assertEqual(finished["stop_reason"], reason)
+                self.assertEqual(finished["steps"], steps)
+                self.assertIn("(%s)" % reason, out.getvalue())
 
 
 class _ExpensiveProvider:
@@ -8381,12 +8675,12 @@ class TestDetachedRuns(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         finished = la._read_run_record(self.ctx, record["id"])
         self.assertEqual(finished["status"], "error")
-        self.assertEqual(finished["stop_reason"], "error")
+        self.assertEqual(finished["stop_reason"], "provider_error")
         self.assertIn("Connection refused", finished["summary"])
         # The child was spawned directly here (not via start_detached_run),
         # so its output went to the captured stdout, not the log file —
         # the log file is wired up by start_detached_run.
-        self.assertIn("Run %s error (error)." % record["id"], proc.stdout)
+        self.assertIn("Run %s error (provider_error)." % record["id"], proc.stdout)
 
     def test_child_subprocess_unknown_run(self):
         proc = subprocess.run(

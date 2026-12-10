@@ -94,14 +94,22 @@ nexvora --run-automations                     # run every due automation once (f
 nexvora --system-prompt "You are terse." "..."       # replace the built-in system prompt
 nexvora --append-system-prompt-file extra.md "..."   # append after the memory file
 nexvora --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
+nexvora --output-format json "..."            # one-shot; single JSON result object at exit
+nexvora --output-format stream-json "..."     # one-shot; NDJSON events as they happen
 ```
 
-Exit codes for one-shot runs (0 completed, 1 provider error, 3 step/budget/
+For headless use, `--output-format` picks the one-shot output format:
+`text` (the default human-readable output), `json` (one JSON object at
+exit with the final text, token usage, cost estimate, stop reason and
+session id; `--json` is an alias), or `stream-json` (newline-delimited
+JSON events — `turn_start`, `tool_call`, `tool_result`, and a final
+`result` — flushed as they happen). Exit codes for one-shot runs
+(0 completed, 1 provider error, 3 step/budget/
 token cap, 130 interrupted), the structured stop reasons every run ends
 with (`completed`, `step_cap`, `provider_error`, `interrupted`,
 `malformed_call`, `budget_cap`, `token_limit` — surfaced verbatim in
 `--json` as `stop_reason`, in automation run logs and in detached run
-records), and `--json` output are documented in
+records), and the exact `--output-format` / `--json` shapes are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
 
 Shell completions cover subcommands, flags, provider names and saved
@@ -323,7 +331,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 553 tests, no network or API key —
+python3 -m unittest tests.selftest   # 562 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

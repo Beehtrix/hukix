@@ -4288,6 +4288,7 @@ class TestMcp(unittest.TestCase):
             srv.close()
         del la.DYNAMIC_TOOLS[:]
         la.MCP_DISPATCH.clear()
+        la.MCP_RESOURCE_DISPATCH.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _fake(self):
@@ -4479,6 +4480,181 @@ class TestMcp(unittest.TestCase):
         self.assertIn("grumble: something smelly happened",
                       self.servers[0].stderr_tail())
 
+    # -- MCP resources and prompts (issue #65) ------------------------
+
+    def _session(self):
+        """A REPL session wired to the connected fake server."""
+        self.ctx.mcp_servers = self.servers
+        return la.ReplSession(None, self.ctx, [], "system", {},
+                              max_steps=5)
+
+    def _run_command(self, line, session):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command(line, session)
+        return result, out.getvalue()
+
+    def test_resources_list_and_read(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__fake__list_resources", names)
+        self.assertIn("mcp__fake__read_resource", names)
+        listed = la.run_tool(self.ctx, "mcp__fake__list_resources", {})
+        self.assertIn("fake://docs/guide", listed)
+        self.assertIn("guide", listed)
+        read = la.run_tool(self.ctx, "mcp__fake__read_resource",
+                           {"uri": "fake://docs/guide"})
+        # Resource content is external: wrapped as untrusted (issue #91)
+        self.assertIn("FAKE GUIDE CONTENT", read)
+        self.assertTrue(read.startswith(
+            "[untrusted external content source=mcp__fake__read_resource"))
+        self.assertEqual(
+            la.strip_untrusted_markers(read), "FAKE GUIDE CONTENT")
+
+    def test_read_resource_errors(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        result = la.run_tool(self.ctx, "mcp__fake__read_resource",
+                             {"uri": "fake://docs/nope"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("fake://docs/nope", result)
+        result = la.run_tool(self.ctx, "mcp__fake__read_resource", {})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("mcp__fake__list_resources", result)
+
+    def test_resource_tools_work_in_plan_mode(self):
+        # Listing and reading a resource cannot change state, so plan
+        # mode leaves them available (unlike MCP tool calls).
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        self.ctx.plan_mode = True
+        self.assertIn("fake://docs/guide", la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__fake__list_resources", {})))
+        self.assertEqual(la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__fake__read_resource",
+                        {"uri": "fake://docs/guide"})), "FAKE GUIDE CONTENT")
+
+    def test_disallowed_resource_tool_is_refused(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        la.set_tool_policy(disallowed=["mcp__fake__read_resource"])
+        try:
+            result = la.run_tool(self.ctx, "mcp__fake__read_resource",
+                                 {"uri": "fake://docs/guide"})
+            self.assertIn("not enabled for this run", result)
+        finally:
+            la.set_tool_policy()
+
+    def test_resource_content_formatting(self):
+        contents = [
+            {"uri": "fake://docs/guide", "mimeType": "text/plain",
+             "text": "guide text"},
+            {"uri": "fake://img/logo", "mimeType": "image/png",
+             "blob": "aGVsbG8="},
+        ]
+        text = la._format_mcp_resource_contents(contents)
+        self.assertIn("guide text", text)
+        self.assertIn("[binary resource content: image/png, 8 base64 chars]",
+                      text)
+
+    def test_prompt_message_conversion(self):
+        message = {"role": "assistant", "content": {"type": "text",
+                                                    "text": "worked"}}
+        self.assertEqual(la._mcp_message_to_internal(message),
+                         {"role": "assistant", "content": "worked"})
+        embedded = {"role": "user", "content": {
+            "type": "resource",
+            "resource": {"uri": "fake://docs/guide", "mimeType": "text/plain",
+                         "text": "guide text"}}}
+        self.assertEqual(la._mcp_message_to_internal(embedded),
+                         {"role": "user", "content": "guide text"})
+        image = {"role": "user", "content": {"type": "image", "data": "x"}}
+        self.assertEqual(la._mcp_message_to_internal(image),
+                         {"role": "user", "content": "[image content]"})
+        # an unknown role becomes "user", never a new message shape
+        odd = {"role": "system", "content": {"type": "text", "text": "t"}}
+        self.assertEqual(la._mcp_message_to_internal(odd),
+                         {"role": "user", "content": "t"})
+
+    def test_prompt_argument_parsing(self):
+        prompt = {"name": "greet", "arguments": [
+            {"name": "name", "required": True},
+            {"name": "tone", "required": False}]}
+        self.assertEqual(
+            la._parse_mcp_prompt_args(prompt, "Ada formal"),
+            {"name": "Ada", "tone": "formal"})
+        self.assertEqual(
+            la._parse_mcp_prompt_args(prompt, "tone=formal Ada"),
+            {"name": "Ada", "tone": "formal"})
+        self.assertEqual(
+            la._parse_mcp_prompt_args(prompt, '"Ada Lovelace"'),
+            {"name": "Ada Lovelace"})
+        with self.assertRaises(la.ToolError) as cm:
+            la._parse_mcp_prompt_args(prompt, "")
+        self.assertIn("needs argument(s): name", str(cm.exception))
+        with self.assertRaises(la.ToolError) as cm:
+            la._parse_mcp_prompt_args(prompt, "Ada formal extra")
+        self.assertIn("takes 2 argument(s), got 3", str(cm.exception))
+
+    def test_resource_notification_refreshes_listing(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        server = self.servers[0]
+        self.assertEqual([r["uri"] for r in server.resources],
+                         ["fake://docs/guide"])
+        result = la.run_tool(self.ctx, "mcp__fake__add_resource", {})
+        self.assertEqual(la.strip_untrusted_markers(result),
+                         "resource published")
+        # The add_resource call carried the list_changed notification;
+        # the refresh re-lists and the new resource shows up.
+        self.assertEqual(server.refresh_if_notified(), ["resources"])
+        self.assertEqual([r["uri"] for r in server.resources],
+                         ["fake://docs/guide", "fake://docs/extra"])
+        listed = la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__fake__list_resources", {}))
+        self.assertIn("fake://docs/extra", listed)
+        self.assertEqual(la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__fake__read_resource",
+                        {"uri": "fake://docs/extra"})), "EXTRA CONTENT")
+
+    def test_prompts_appear_as_slash_commands(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        session = self._session()
+        _, help_out = self._run_command("/help", session)
+        self.assertIn("/mcp__fake__greet (Greet someone warmly)", help_out)
+        result, out = self._run_command("/mcp__fake__greet Ada", session)
+        self.assertEqual(result, "Say hello to Ada warmly.")
+        self.assertIn("(MCP prompt /mcp__fake__greet from server 'fake')", out)
+        result, _ = self._run_command("/mcp__fake__greet name=Grace", session)
+        self.assertEqual(result, "Say hello to Grace warmly.")
+        # a missing required argument is an error, not a server call
+        result, out = self._run_command("/mcp__fake__greet", session)
+        self.assertTrue(result)
+        self.assertIn("needs argument(s): name", out)
+        # an unknown prompt is not a command at all
+        result, _ = self._run_command("/mcp__fake__nope", session)
+        self.assertFalse(result)
+
+    def test_prompt_notification_refreshes_listing(self):
+        self.servers = la.connect_mcp_servers(self._config(),
+                                              print_fn=self.out.append)
+        server = self.servers[0]
+        self.assertEqual([p["name"] for p in server.prompts], ["greet"])
+        result = la.run_tool(self.ctx, "mcp__fake__add_prompt", {})
+        self.assertEqual(la.strip_untrusted_markers(result),
+                         "prompt published")
+        # The prompt lookup refreshes first, so the new prompt works
+        # on its first invocation with no manual refresh.
+        session = self._session()
+        result, _ = self._run_command("/mcp__fake__farewell Ada", session)
+        self.assertEqual(result, "Say goodbye to Ada.")
+        self.assertEqual([p["name"] for p in server.prompts],
+                         ["greet", "farewell"])
+        _, help_out = self._run_command("/help", session)
+        self.assertIn("/mcp__fake__farewell (Say goodbye)", help_out)
+
     # -- remote MCP transports (issue #63) ---------------------------
 
     def _http_stub(self):
@@ -4544,6 +4720,61 @@ class TestMcp(unittest.TestCase):
             self._http_config(port, "/nope"), print_fn=self.out.append)
         self.assertEqual(servers, [])
         self.assertTrue(any("HTTP 404" in line for line in self.out))
+
+    # -- MCP resources and prompts over HTTP (issue #65) ------------
+
+    def test_http_resources_and_prompts(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port), print_fn=self.out.append)
+        server = self.servers[0]
+        self.assertEqual([r["uri"] for r in server.resources],
+                         ["fake://docs/guide"])
+        self.assertEqual([p["name"] for p in server.prompts], ["greet"])
+        names = [t["name"] for t in la.all_tool_specs()]
+        self.assertIn("mcp__remote__list_resources", names)
+        self.assertIn("mcp__remote__read_resource", names)
+        self.assertIn("fake://docs/guide", la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__remote__list_resources", {})))
+        self.assertEqual(la.strip_untrusted_markers(
+            la.run_tool(self.ctx, "mcp__remote__read_resource",
+                        {"uri": "fake://docs/guide"})), "FAKE GUIDE CONTENT")
+        messages = server.get_prompt("greet", {"name": "Ada"})
+        self.assertEqual(messages, [{"role": "user",
+                                    "content": "Say hello to Ada warmly."}])
+
+    def test_http_streamable_sse_notification_refreshes_listing(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse-mode"), print_fn=self.out.append)
+        server = self.servers[0]
+        result = la.run_tool(self.ctx, "mcp__remote__add_resource", {})
+        self.assertEqual(la.strip_untrusted_markers(result),
+                         "resource published")
+        # The notification rode in the call's SSE frames, so the
+        # refresh re-lists and the new resource shows up.
+        self.assertEqual(server.refresh_if_notified(), ["resources"])
+        self.assertEqual([r["uri"] for r in server.resources],
+                         ["fake://docs/guide", "fake://docs/extra"])
+
+    def test_http_sse_notification_refreshes_listing(self):
+        port = self._http_stub()
+        self.servers = la.connect_mcp_servers(
+            self._http_config(port, "/sse", transport="sse"),
+            print_fn=self.out.append)
+        server = self.servers[0]
+        result = la.run_tool(self.ctx, "mcp__remote__add_resource", {})
+        self.assertEqual(la.strip_untrusted_markers(result),
+                         "resource published")
+        # The notification arrives on the GET stream just after the
+        # reply, so the refresh may need a moment to see it.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if server.refresh_if_notified():
+                break
+            time.sleep(0.05)
+        self.assertEqual([r["uri"] for r in server.resources],
+                         ["fake://docs/guide", "fake://docs/extra"])
 
     def test_http_config_validation(self):
         cases = [

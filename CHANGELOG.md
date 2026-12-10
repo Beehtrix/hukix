@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- MCP resources and prompts support (fixes #65). A connected MCP
+  server's resources are listed and read through
+  `mcp__<server>__list_resources` and `mcp__<server>__read_resource`
+  (content converted to the message format: text verbatim, binary
+  content labelled with mime type and size, and wrapped as untrusted
+  external content like other MCP output), and its prompts appear in
+  the REPL as `/mcp__<server>__<prompt>` slash commands with their
+  declared arguments (positional, or `name=value`; a missing required
+  argument is an error, not a half-filled server call), listed by
+  `/help`. A server that publishes a new resource or prompt sends a
+  `notifications/*list_changed` notification and the listings are
+  re-fetched on the main thread, so the new resource or prompt works
+  without a restart; a server without resources/prompts support
+  answers those list calls with an error, which simply means "none".
+  Resource reads are reads, so plan mode leaves them available while
+  MCP tool calls stay blocked. 13 new selftests drive the stdio and
+  both HTTP transports end to end against the stub servers, including
+  the notification refresh (622 total).
 - `view_image` tool: let the model inspect screenshots and image files (fixes #19). `view_image` loads a local image (png, jpg, gif, webp) inside the project root and sends it to the model in the provider's native image format — an Anthropic image block, an OpenAI `image_url` part, or Gemini `inlineData`. Providers without vision support (the scripted fake provider, and local presets whose default models are text-only) get a clear model-readable error instead of a failed turn. Images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the stated limit; `read_file` on an image now points at `view_image`. 18 new selftests (591 total).
 - Worktree-isolated sub-agents for safe parallel edits (fixes #62).
   `spawn_agent` and `spawn_agents` accept `isolation: "worktree"`,

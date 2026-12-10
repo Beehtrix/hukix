@@ -6241,6 +6241,155 @@ def list_local_models(base_url, api_key=None, timeout=2.0):
     return _parse_model_list(data), None
 
 
+class FakeProvider:
+    """Scripted fake provider for deterministic end-to-end tests (#74).
+
+    Plays back a queue of canned responses through the real provider
+    interface (``chat`` / ``chat_stream``), so a full agent behaviour —
+    multi-step tool use, compaction mid-task, sub-agent delegation —
+    can be regression-tested in CI with no network and no API key.
+
+    Each script item is one of:
+
+    - a dict ``{"text": ..., "tool_calls": [{"id", "name", "args"}],
+      "usage": {"input": n, "output": n}}`` (every key optional;
+      ``input_tokens`` / ``output_tokens`` are accepted as usage keys,
+      and a tool call without an ``id`` gets a generated one),
+    - a plain string, shorthand for a text-only response,
+    - an exception instance, raised as-is, or
+    - ``{"error": kind}`` where kind is a PROVIDER_ERROR_KINDS value,
+      raised as a ProviderError of that kind.
+
+    Every request is recorded in ``requests`` as
+    ``{"system", "messages", "tools"}`` (messages deep-copied, tools the
+    names offered via all_tool_specs()) so a test can assert the
+    protocol shape it was sent with assert_request(). Running off the
+    end of the script raises AssertionError — a test that drives more
+    provider calls than it scripted fails loudly instead of silently
+    answering "(script exhausted)".
+    """
+
+    name = "fake"
+
+    def __init__(self, script, model="fake-model", context_budget=None):
+        self.script = list(script)
+        self.model = model
+        self.api_key = None
+        if context_budget is not None:
+            self.context_budget = context_budget
+        self.requests = []
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    @property
+    def remaining(self):
+        """Scripted responses not yet played back."""
+        return len(self.script)
+
+    def _next(self, system, messages):
+        with self._lock:
+            self.calls += 1
+            self.requests.append({
+                "system": system,
+                "messages": copy.deepcopy(messages),
+                "tools": [t["name"] for t in all_tool_specs()],
+            })
+            if not self.script:
+                raise AssertionError(
+                    "FakeProvider script exhausted after %d call(s); "
+                    "the code under test made an unscripted provider "
+                    "call (last system prompt: %r)"
+                    % (self.calls, (system or "")[:80]))
+            return self.script.pop(0)
+
+    def chat(self, system, messages):
+        item = self._next(system, messages)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict):
+            raise AssertionError(
+                "FakeProvider script items must be dicts, strings or "
+                "exceptions, got %r" % (item,))
+        if "error" in item:
+            error = item["error"]
+            if isinstance(error, BaseException):
+                raise error
+            raise ProviderError(error, item.get("detail", "scripted"))
+        calls = []
+        for i, tc in enumerate(item.get("tool_calls") or []):
+            call = dict(tc)
+            call.setdefault("id", "fake-%d-%d" % (self.calls, i))
+            call.setdefault("args", {})
+            calls.append(call)
+        usage = item.get("usage") or {}
+        return {"text": item.get("text") or "", "tool_calls": calls,
+                "usage": {"input": usage.get("input",
+                                             usage.get("input_tokens", 0)),
+                          "output": usage.get("output",
+                                              usage.get("output_tokens", 0))}}
+
+    def chat_stream(self, system, messages, on_text):
+        resp = self.chat(system, messages)
+        if resp["text"]:
+            on_text(resp["text"])
+        return resp
+
+    def assert_exhausted(self):
+        """Fail unless every scripted response was played back."""
+        if self.script:
+            raise AssertionError(
+                "FakeProvider: %d scripted response(s) never used"
+                % len(self.script))
+
+    def assert_request(self, index=-1, tools_include=None,
+                       tools_exclude=None, system_contains=None,
+                       roles=None, last_role=None, content_contains=None):
+        """Assert the shape of a recorded request; returns the request.
+
+        ``roles`` is the exact message-role sequence, ``content_contains``
+        a substring some message content must contain. Any mismatch
+        raises AssertionError naming what was actually sent, so protocol
+        regressions fail loudly.
+        """
+        if not self.requests:
+            raise AssertionError("FakeProvider: no requests recorded yet")
+        req = self.requests[index]
+        for tool in tools_include or []:
+            if tool not in req["tools"]:
+                raise AssertionError(
+                    "request %d: tool %r not offered (offered: %s)"
+                    % (index, tool, ", ".join(req["tools"])))
+        for tool in tools_exclude or []:
+            if tool in req["tools"]:
+                raise AssertionError(
+                    "request %d: tool %r must not be offered"
+                    % (index, tool))
+        if system_contains is not None \
+                and system_contains not in (req["system"] or ""):
+            raise AssertionError(
+                "request %d: system prompt does not contain %r"
+                % (index, system_contains))
+        actual_roles = [m.get("role") for m in req["messages"]]
+        if roles is not None and actual_roles != list(roles):
+            raise AssertionError(
+                "request %d: message roles %r != expected %r"
+                % (index, actual_roles, list(roles)))
+        if last_role is not None and (not actual_roles
+                                      or actual_roles[-1] != last_role):
+            raise AssertionError(
+                "request %d: last message role %r != %r"
+                % (index, actual_roles[-1:] or None, last_role))
+        if content_contains is not None and not any(
+                content_contains in (m.get("content") or "")
+                for m in req["messages"]):
+            raise AssertionError(
+                "request %d: no message content contains %r"
+                % (index, content_contains))
+        return req
+
+
 def make_provider(provider_name=None, model=None):
     provider_name = (provider_name or os.environ.get("NEXVORA_PROVIDER")
                      or os.environ.get("LOOPHALT_AGENT_PROVIDER")

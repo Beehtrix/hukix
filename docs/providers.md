@@ -83,6 +83,27 @@ first. `/model` shows the current provider and model in a session, and
 preset, bare `/model` also lists the models the runtime reports from
 its OpenAI-compatible `GET /models` endpoint, so the choices come from
 the server itself; if the server is down it prints one line saying so
+
+### Cheap model for compaction and sub-agents
+
+Compaction summaries and sub-agent turns are cheap work: they do not
+need the main model's quality, but they bill at its price. Point them
+at a smaller model on the same provider instead:
+
+```bash
+nexvora --small-model claude-haiku-4-5   # per run
+export NEXVORA_SMALL_MODEL=claude-haiku-4-5   # per shell
+```
+
+Or pin it in `.nexvora.json`: `{"small_model": "claude-haiku-4-5"}`.
+Precedence matches the main model: `--small-model` beats the config
+file, which beats `NEXVORA_SMALL_MODEL` (legacy:
+`LOOPHALT_AGENT_SMALL_MODEL`). Unset means the main model does that
+work too, exactly as before. A single `spawn_agent` / `spawn_agents`
+call can still override the model for that child with its `model`
+argument. The small model must exist on the same provider — a name
+from another provider fails with "model not found", just like a wrong
+`--model` would.
 and changes nothing.
 
 Inside the Muse environment, most providers can also fall back to

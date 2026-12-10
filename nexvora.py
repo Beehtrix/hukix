@@ -606,6 +606,7 @@ TOOL_SPECS = [
                 "agent": {"type": "string", "description": "Optional name of a sub-agent definition (see the sub-agents catalogue in the system prompt) to run this task as"},
                 "isolation": {"type": "string", "description": "Optional isolation for the child: 'worktree' runs it in a temporary git worktree on a scratch branch (needs a git repository) instead of the shared working tree"},
                 "on_complete": {"type": "string", "description": "With isolation 'worktree': 'patch' (default) returns the child's changes as a patch in its result; 'discard' reports only the diff stat and throws the changes away"},
+                "model": {"type": "string", "description": "Optional model for the sub-agent (e.g. a cheaper model for a small task); defaults to the session's small_model when one is configured, else the main model"},
             },
             "required": ["task"],
         },
@@ -635,6 +636,7 @@ TOOL_SPECS = [
                               "description": "Step budget per child (default 20, max 25)"},
                 "isolation": {"type": "string", "description": "Optional isolation for every child: 'worktree' runs each one in its own temporary git worktree on a scratch branch (needs a git repository) instead of the shared working tree"},
                 "on_complete": {"type": "string", "description": "With isolation 'worktree': 'patch' (default) returns each child's changes as a patch in its result block; 'discard' reports only the diff stat and throws the changes away"},
+                "model": {"type": "string", "description": "Optional model for every sub-agent (e.g. a cheaper model for small tasks); defaults to the session's small_model when one is configured, else the main model"},
             },
             "required": ["tasks"],
         },
@@ -849,7 +851,7 @@ class Context:
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
                  shell_env_allowlist=None, no_network=False,
-                 interactive=False):
+                 interactive=False, small_model=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -894,6 +896,10 @@ class Context:
         # The image never travels in a result string, so the tool-output
         # spill bound and the token estimate never see base64.
         self._pending_image = None
+        # Cheap model for compaction and sub-agents (issue #12): None
+        # means \"use the main model\". Set by main() from --small-model,
+        # NEXVORA_SMALL_MODEL or the small_model config key.
+        self.small_model = small_model
         # Named sub-agent definition this context runs as (issue #58), or
         # None for an ad-hoc agent. When set, run_tool refuses every tool
         # outside the definition's allowed tools — enforcement lives in
@@ -3710,7 +3716,7 @@ def _finish_worktree(root, worktree, on_complete):
 
 
 def _run_child_agent(ctx, task, steps, index=None, agent=None,
-                     isolation=None, on_complete="patch"):
+                     isolation=None, on_complete="patch", model=None):
     """Run one sub-agent turn in a fresh context (own messages, todos and
     checkpoint stack; same project, same provider). Returns its final
     text. Raises if the child's turn itself fails — callers that fan
@@ -3736,6 +3742,12 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     if err is not None:
         raise ToolError(err[len("error: "):])
     provider = ctx.provider
+    # Issue #12: a child runs on the cheap model when one is resolved
+    # (explicit model arg, else the session's small_model); the clone
+    # keeps the provider kind, key and endpoint, so the child behaves
+    # exactly like the parent except for the model id.
+    child_provider = _provider_for_model(
+        provider, _resolve_small_model(ctx, model))
     tag = "sub-agent" if index is None else "sub-agent %d" % (index + 1)
 
     def child_print(text):
@@ -3749,14 +3761,19 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     input_fn=ctx.input_fn, print_fn=child_print,
                     shell_timeout=ctx.shell_timeout, plan_mode=ctx.plan_mode,
                     allow_shell=list(ctx.allow_shell), hooks=dict(ctx.hooks),
-                    depth=ctx.depth + 1, provider=provider,
+                    depth=ctx.depth + 1, provider=child_provider,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
                     no_network=ctx.no_network,
                     # Sub-agents never prompt the user directly (issue
                     # #21): ask_user in a child — possibly one of several
                     # running concurrently — reports no user available.
-                    interactive=False)
+                    interactive=False,
+                    # The child already runs on the resolved model, so it
+                    # must not re-resolve the parent's small_model (issue
+                    # #12): a grandchild is impossible (depth cap), but
+                    # compaction inside the child uses this same provider.
+                    small_model=None)
     # A named agent (issue #58) is the child's identity: its tool
     # restrictions are enforced by run_tool on this context. An ad-hoc
     # child keeps agent None and is unrestricted.
@@ -3805,7 +3822,7 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
     try:
         try:
             final = agent_turn(
-                provider, child, child_messages, task,
+                child_provider, child, child_messages, task,
                 max_steps=steps, system=system,
                 max_budget_usd=child_budget,
                 session_token_budget=child_token_budget,
@@ -3843,7 +3860,7 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
 
 
 def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
-                     isolation=None, on_complete="patch"):
+                     isolation=None, on_complete="patch", model=None):
     """Delegate a sub-task to a fresh sub-agent (own context, same project).
 
     Depth is capped at 1: a sub-agent cannot spawn its own sub-agents.
@@ -3851,6 +3868,11 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
     approval mode) and gets its own checkpoint stack. Only its final
     summary comes back — the intermediate steps stay out of the parent's
     context, which is the point.
+
+    With ``model`` the child runs on that model instead of the main one;
+    without it the session's small_model applies when configured (issue
+    #12), so cheap work stays cheap without the caller spelling the
+    model out every time.
 
     When ``agent`` names a sub-agent definition (issue #58), the child
     runs as that agent and its tool restrictions are enforced by the
@@ -3884,13 +3906,14 @@ def tool_spawn_agent(ctx, task, max_steps=20, agent=None,
     except (TypeError, ValueError):
         steps = 20
     final = _run_child_agent(ctx, task, steps, agent=agent_def,
-                             isolation=isolation, on_complete=on_complete)
+                             isolation=isolation, on_complete=on_complete,
+                             model=model)
     return _truncate("[sub-agent result]\n%s" % (final or "(no summary produced)"),
                      8000)
 
 
 def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
-                      isolation=None, on_complete="patch"):
+                      isolation=None, on_complete="patch", model=None):
     """Run several independent sub-tasks concurrently, one fresh sub-agent
     per task, and return one aggregated result block labelled per task.
 
@@ -3900,6 +3923,9 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
     slot — the other children still run and their results still come
     back. Use this for parallelisable work (check these five modules,
     review these three files); use spawn_agent for a single sub-task.
+
+    ``model`` routes every child to that model; without it the session's
+    small_model applies when configured (issue #12).
 
     With ``isolation="worktree"`` (issue #62) each child additionally
     runs in its own temporary git worktree on a scratch branch, so
@@ -3938,7 +3964,7 @@ def tool_spawn_agents(ctx, tasks, max_concurrent=3, max_steps=20,
         try:
             final = _run_child_agent(ctx, task, steps, index,
                                      isolation=isolation,
-                                     on_complete=on_complete)
+                                     on_complete=on_complete, model=model)
         except Exception as e:
             return index, "error: sub-agent %d failed: %s" % (index + 1, e)
         return index, final or "(no summary produced)"
@@ -6235,6 +6261,15 @@ class AnthropicProvider:
         self.api_key = api_key
         self.model = model
 
+    def with_model(self, model):
+        """A provider of the same kind talking to another model (issue #12).
+
+        Compaction and sub-agents run on the cheap model when one is
+        configured; the clone keeps the key, so no new credential is
+        needed. The original provider is untouched.
+        """
+        return AnthropicProvider(self.api_key, model)
+
     def _convert(self, messages):
         out = []
         for m in messages:
@@ -6387,6 +6422,20 @@ class OpenAIProvider:
         self.model = model
         self.base_url = base_url.rstrip("/")
 
+    def with_model(self, model):
+        """A provider of the same kind talking to another model (issue #12).
+
+        Keeps the endpoint, the preset name (moonshot, groq, openrouter,
+        mistral, or a local runtime) and the local context budget, so a
+        cheap-model clone behaves exactly like the original except for
+        the model id. The original provider is untouched.
+        """
+        clone = OpenAIProvider(self.api_key, model, self.base_url)
+        clone.name = self.name
+        if hasattr(self, "context_budget"):
+            clone.context_budget = self.context_budget
+        return clone
+
     def _convert(self, system, messages):
         out = [{"role": "system", "content": system}]
         for m in messages:
@@ -6509,6 +6558,39 @@ def _model_env():
     return os.environ.get("NEXVORA_MODEL") or os.environ.get("LOOPHALT_AGENT_MODEL")
 
 
+def _small_model_env():
+    """Cheap-model override from the environment (issue #12)."""
+    return (os.environ.get("NEXVORA_SMALL_MODEL")
+            or os.environ.get("LOOPHALT_AGENT_SMALL_MODEL"))
+
+
+def _resolve_small_model(ctx=None, explicit=None):
+    """The cheap model for compaction and sub-agents, or None.
+
+    Precedence: an explicit per-call model, then the session's
+    configured small_model (--small-model, NEXVORA_SMALL_MODEL or the
+    small_model config key). None means \"use the main model\".
+    """
+    if explicit:
+        return explicit
+    if ctx is not None:
+        value = getattr(ctx, "small_model", None)
+        if value:
+            return value
+    return None
+
+
+def _provider_for_model(provider, model):
+    """The provider to run a call on: ``provider`` itself, or a clone
+    talking to ``model`` when one is given and differs (issue #12)."""
+    if not model or model == getattr(provider, "model", None):
+        return provider
+    with_model = getattr(provider, "with_model", None)
+    if with_model is None:
+        return provider
+    return with_model(model)
+
+
 class GeminiProvider:
     """Google Gemini via the AI Studio generateContent API.
 
@@ -6522,6 +6604,13 @@ class GeminiProvider:
     def __init__(self, api_key, model):
         self.api_key = api_key
         self.model = model
+
+    def with_model(self, model):
+        """A provider of the same kind talking to another model (issue #12).
+
+        The original provider is untouched.
+        """
+        return GeminiProvider(self.api_key, model)
 
     def _convert(self, messages):
         contents = []
@@ -6756,6 +6845,18 @@ class FakeProvider:
         self.requests = []
         self.calls = 0
         self._lock = threading.Lock()
+
+    def with_model(self, model):
+        """A clone talking to another model (issue #12).
+
+        The clone gets its own copy of the remaining script, so the
+        parent's and the child's playbacks never race each other, and
+        its own request log. The original provider is untouched.
+        """
+        clone = FakeProvider(list(self.script), model=model)
+        if hasattr(self, "context_budget"):
+            clone.context_budget = self.context_budget
+        return clone
 
     @property
     def remaining(self):
@@ -7136,7 +7237,8 @@ _COMPACT_SYSTEM = (
 
 
 def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
-                     keep_head=2, keep_tail=10, focus="", force=False):
+                     keep_head=2, keep_tail=10, focus="", force=False,
+                     small_model=None):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
 
@@ -7168,9 +7270,13 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     if focus:
         digest = ("Focus instructions: %s\n\nTranscript excerpt:\n%s"
                   % (focus, digest))
+    # Issue #12: the summariser is cheap work — run it on the small
+    # model when one is configured, so compaction never burns the
+    # main model's price (or its quality) on a summary.
+    summariser = _provider_for_model(provider, small_model)
     try:
-        resp = provider.chat(_COMPACT_SYSTEM,
-                             [{"role": "user", "content": digest}])
+        resp = summariser.chat(_COMPACT_SYSTEM,
+                               [{"role": "user", "content": digest}])
         summary = (resp.get("text") or "").strip()
         if not summary:
             raise ValueError("empty summary")
@@ -7377,7 +7483,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             _guard_context(messages, budget)
             if _estimate_tokens(messages) > budget:
                 _compact_context(provider, system or SYSTEM_PROMPT, messages,
-                                 budget=budget)
+                                 budget=budget,
+                                 small_model=getattr(ctx, "small_model", None))
             resp = None
             streamed = {"shown": False}
             stream_fn = getattr(ctx, "stream_fn", None)
@@ -7415,7 +7522,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             except ProviderError as e:
                 if (e.kind == "context-overflow" and not overflow_retried
                         and _compact_context(provider, system or SYSTEM_PROMPT,
-                                             messages, budget=budget, force=True)):
+                                             messages, budget=budget, force=True,
+                                             small_model=getattr(
+                                                 ctx, "small_model", None))):
                     # The provider's effective limit is stricter than our
                     # estimate, so compact even though the transcript looks
                     # inside budget — then retry the call once.
@@ -7577,7 +7686,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         raise
 
 
-CONFIG_KEYS = {"provider", "model", "max_steps", "shell_timeout", "auto_yes",
+CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout", "auto_yes",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
@@ -9223,6 +9332,11 @@ def validate_config_data(data, path=".nexvora.json"):
         value = data["model"]
         if not isinstance(value, str) or not value.strip():
             error("model", "a non-empty string", value)
+    if "small_model" in data:
+        # Cheap model for compaction and sub-agents (issue #12).
+        value = data["small_model"]
+        if not isinstance(value, str) or not value.strip():
+            error("small_model", "a non-empty string", value)
     for key in ("max_steps", "shell_timeout", "max_tool_output_chars"):
         if key in data:
             value = data[key]
@@ -9941,7 +10055,8 @@ def handle_repl_command(line, session, input_fn=None):
         before_messages = len(session.messages)
         before_tokens = _estimate_tokens(session.messages)
         if _compact_context(session.provider, session.system,
-                            session.messages, budget=0, focus=focus):
+                            session.messages, budget=0, focus=focus,
+                            small_model=getattr(ctx, "small_model", None)):
             saved_messages = before_messages - len(session.messages)
             saved_tokens = max(0, before_tokens
                                - _estimate_tokens(session.messages))
@@ -10316,6 +10431,11 @@ def _build_main_parser():
                     help="alias for --output-format json (one-shot mode only)")
     ap.add_argument("--provider", choices=sorted(CONFIG_PROVIDERS), default=None)
     ap.add_argument("--model", default=None)
+    ap.add_argument("--small-model", default=None,
+                    help="cheap model for compaction summaries and sub-agents "
+                    "(issue #12); overrides the small_model config key and "
+                    "NEXVORA_SMALL_MODEL. Unset means the main model does "
+                    "that work too")
     ap.add_argument("--cwd", default=".", help="project root (default: current directory)")
     ap.add_argument("--yes", action="store_true", help="auto-approve shell commands")
     ap.add_argument("--no-network", action="store_true",
@@ -11224,6 +11344,12 @@ def main(argv=None):
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
                   no_network=bool(ns.no_network or cfg.get("no_network")),
+                  # Cheap model for compaction and sub-agents (issue #12):
+                  # --small-model beats NEXVORA_SMALL_MODEL, which beats
+                  # the small_model config key; unset means the main
+                  # model does that work too.
+                  small_model=(ns.small_model or _small_model_env()
+                               or cfg.get("small_model")),
                   # ask_user (issue #21) may prompt only in the REPL:
                   # a one-shot prompt, --review, --automate,
                   # --run-automations and --rewind are headless, so

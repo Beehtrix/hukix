@@ -3220,6 +3220,164 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestSmallModelRouting(unittest.TestCase):
+    """Cheap-model routing for compaction and sub-agents (issue #12)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _spy_with_model(self, provider):
+        clones = []
+        real = provider.with_model
+
+        def spy(model):
+            clone = real(model)
+            clones.append(clone)
+            return clone
+
+        provider.with_model = spy
+        return clones
+
+    def test_with_model_openai_keeps_key_endpoint_and_budget(self):
+        provider = la.OpenAIProvider("key-1", "gpt-4.1",
+                                     "https://example.test/v1")
+        provider.name = "groq"
+        provider.context_budget = 32000
+        clone = provider.with_model("gpt-4.1-mini")
+        self.assertEqual(clone.model, "gpt-4.1-mini")
+        self.assertEqual(clone.api_key, "key-1")
+        self.assertEqual(clone.base_url, "https://example.test/v1")
+        self.assertEqual(clone.name, "groq")
+        self.assertEqual(clone.context_budget, 32000)
+        self.assertEqual(provider.model, "gpt-4.1")
+
+    def test_with_model_anthropic_and_gemini(self):
+        for cls in (la.AnthropicProvider, la.GeminiProvider):
+            provider = cls("key-1", "big-model")
+            clone = provider.with_model("small-model")
+            self.assertIsInstance(clone, cls)
+            self.assertEqual(clone.model, "small-model")
+            self.assertEqual(clone.api_key, "key-1")
+            self.assertEqual(provider.model, "big-model")
+
+    def test_with_model_fake_copies_script_without_sharing(self):
+        provider = la.FakeProvider(["one", "two"], model="fake-model")
+        clone = provider.with_model("fake-small")
+        self.assertEqual(clone.model, "fake-small")
+        self.assertEqual(provider.model, "fake-model")
+        self.assertEqual(clone.remaining, 2)
+        clone.chat("sys", [])
+        self.assertEqual(clone.remaining, 1)
+        self.assertEqual(provider.remaining, 2)
+
+    def test_provider_for_model_returns_same_provider_when_unset_or_same(self):
+        provider = la.FakeProvider([])
+        self.assertIs(la._provider_for_model(provider, None), provider)
+        self.assertIs(la._provider_for_model(provider, "fake-model"),
+                      provider)
+        stub = _StubProvider()  # no with_model: falls back to itself
+        self.assertIs(la._provider_for_model(stub, "anything"), stub)
+
+    def test_resolve_small_model_precedence(self):
+        ctx = la.Context(self.root, small_model="ctx-small")
+        self.assertEqual(la._resolve_small_model(ctx, "explicit"), "explicit")
+        self.assertEqual(la._resolve_small_model(ctx), "ctx-small")
+        self.assertIsNone(la._resolve_small_model(la.Context(self.root)))
+        self.assertIsNone(la._resolve_small_model(None))
+
+    def test_compact_uses_small_model(self):
+        provider = la.FakeProvider(["SUMMARY: done."])
+        clones = self._spy_with_model(provider)
+        msgs = _long_transcript()
+        self.assertTrue(la._compact_context(provider, "sys", msgs,
+                                            budget=100,
+                                            small_model="fake-small"))
+        self.assertEqual([c.model for c in clones], ["fake-small"])
+        self.assertEqual(clones[0].calls, 1)
+        self.assertEqual(provider.calls, 0)
+        self.assertIn("SUMMARY:", msgs[2]["content"])
+
+    def test_compact_without_small_model_uses_main_provider(self):
+        provider = la.FakeProvider(["SUMMARY: done."])
+        msgs = _long_transcript()
+        self.assertTrue(la._compact_context(provider, "sys", msgs,
+                                            budget=100))
+        self.assertEqual(provider.calls, 1)
+
+    def test_spawn_agent_uses_ctx_small_model(self):
+        provider = la.FakeProvider(["child summary"])
+        clones = self._spy_with_model(provider)
+        self.ctx.provider = provider
+        self.ctx.small_model = "fake-small"
+        out = la.tool_spawn_agent(self.ctx, "do it")
+        self.assertIn("child summary", out)
+        self.assertEqual([c.model for c in clones], ["fake-small"])
+        self.assertEqual(clones[0].calls, 1)
+        self.assertEqual(provider.calls, 0)
+
+    def test_spawn_agent_explicit_model_beats_ctx_small_model(self):
+        provider = la.FakeProvider(["child summary"])
+        clones = self._spy_with_model(provider)
+        self.ctx.provider = provider
+        self.ctx.small_model = "ctx-small"
+        out = la.tool_spawn_agent(self.ctx, "do it", model="explicit-small")
+        self.assertIn("child summary", out)
+        self.assertEqual([c.model for c in clones], ["explicit-small"])
+
+    def test_spawn_agent_without_small_model_uses_main_provider(self):
+        provider = la.FakeProvider(["child summary"])
+        self.ctx.provider = provider
+        out = la.tool_spawn_agent(self.ctx, "do it")
+        self.assertIn("child summary", out)
+        self.assertEqual(provider.calls, 1)
+
+    def test_spawn_agents_routes_every_child_to_small_model(self):
+        provider = la.FakeProvider(["child summary", "child summary"])
+        clones = self._spy_with_model(provider)
+        self.ctx.provider = provider
+        self.ctx.small_model = "fake-small"
+        out = la.tool_spawn_agents(self.ctx, ["one", "two"])
+        self.assertIn("[spawn_agents: 2 task(s)]", out)
+        self.assertEqual(out.count("child summary"), 2)
+        self.assertEqual(len(clones), 2)
+        self.assertEqual({c.model for c in clones}, {"fake-small"})
+        self.assertEqual(provider.calls, 0)
+
+    def test_spawn_agent_spec_exposes_model(self):
+        specs = {s["name"]: s for s in la.TOOL_SPECS}
+        for name in ("spawn_agent", "spawn_agents"):
+            props, required = la._spec_schema(specs[name])
+            self.assertEqual(props["model"]["type"], "string")
+            self.assertNotIn("model", required)
+
+    def test_small_model_config_validated(self):
+        _w, errors = la.validate_config_data({"small_model": "haiku"})
+        self.assertEqual(errors, [])
+        _w, errors = la.validate_config_data({"small_model": ""})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("small_model", errors[0])
+        _w, errors = la.validate_config_data({"small_model": 3})
+        self.assertEqual(len(errors), 1)
+        self.assertIn("small_model", la.CONFIG_KEYS)
+
+    def test_small_model_env(self):
+        with patch.dict(os.environ, {"NEXVORA_SMALL_MODEL": "env-small"}):
+            self.assertEqual(la._small_model_env(), "env-small")
+        env = {k: v for k, v in os.environ.items()
+               if k != "NEXVORA_SMALL_MODEL"}
+        env["LOOPHALT_AGENT_SMALL_MODEL"] = "legacy-small"
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(la._small_model_env(), "legacy-small")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(la._small_model_env())
+
 
 class TestFakeProviderE2E(unittest.TestCase):
     """Issue #74: scripted FakeProvider end-to-end scenarios.

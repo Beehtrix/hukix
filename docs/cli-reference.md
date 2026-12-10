@@ -102,6 +102,7 @@ session itself.
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
+| `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `NEXVORA.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). If the live conversation has changes that are not in that session's saved copy, `/resume` asks for confirmation before replacing it. Resuming restores the session's checkpoint stacks, so `/undo` cannot reach into the previous session's files. |
@@ -163,6 +164,27 @@ also listed per provider in docs/providers.md.
 | `LMSTUDIO_BASE_URL` | `http://localhost:1234/v1` | Base URL of the LM Studio server for the `lmstudio` preset (no API key needed). |
 | `LLAMACPP_BASE_URL` | `http://localhost:8080/v1` | Base URL of the llama.cpp server for the `llamacpp` preset (no API key needed). |
 | `VLLM_BASE_URL` | `http://localhost:8000/v1` | Base URL of the vLLM server for the `vllm` preset (no API key needed). |
+
+## Project memory and `/init`
+
+The project memory file (`NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`
+— the first found wins) is loaded into every session, so it is the
+place for standing instructions: stack, commands, conventions,
+gotchas. `/init` drafts one for a project that does not have one
+yet. It scans the project — top-level layout, stack signals from
+manifests (`pyproject.toml`, `package.json`, `Cargo.toml`,
+`go.mod`, …), the test/build/lint commands those manifests and CI
+workflows actually declare, and conventions found in existing
+config (ruff/black/mypy sections, `.editorconfig`) — and shows a
+concise draft containing only facts the scan verified on disk.
+
+`/init` never writes without confirmation, not even under `--yes`:
+the memory file is standing instructions to every future session,
+so the draft is shown and a `y` is required. When a memory file
+already exists, `/init` never overwrites it; it proposes an
+additions block containing only the scan facts the file does not
+already state, and appends it on confirmation. Run `/init` again
+after the project changes shape to pick up new commands or layout.
 
 ## Session export
 

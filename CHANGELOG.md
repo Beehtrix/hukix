@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `/init` command: generate a starter memory file from a codebase
+  scan (fixes #46). `/init` scans the project — top-level layout,
+  stack signals from manifests (`pyproject.toml`, `package.json`,
+  `Cargo.toml`, `go.mod`, …), the test/build/lint commands those
+  manifests and CI workflows actually declare, and conventions
+  found in existing config (ruff/black/mypy, `.editorconfig`) — and
+  drafts a concise `NEXVORA.md` containing only facts the scan
+  verified on disk. The draft is shown and written only after an
+  explicit confirmation (not even `--yes` skips it: the memory
+  file is standing instructions to every future session). When a
+  memory file already exists, `/init` never overwrites it; it
+  proposes an additions block with only the facts the file does
+  not already state, and appends on confirmation. 8 new selftests
+  run `/init` against Python and Node fixture projects, including
+  the decline, EOF, and existing-file paths (519 total).
+
 - MCP OAuth authentication for remote servers (fixes #64). A remote
   `mcp_servers` entry can declare an `oauth` block (`client_id`,
   `authorization_url`, `token_url`, optional `scope`,

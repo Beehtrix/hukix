@@ -169,6 +169,7 @@ session itself.
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
+| `/copy [code]` | Copy the last assistant response (plain text) to the clipboard using the OSC 52 terminal escape, which also works over SSH. With `code`, copy the last fenced code block instead; if there is none, print a message and copy nothing. Your terminal must allow OSC 52 clipboard writes. |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
 | `/skills` | List project skills. |

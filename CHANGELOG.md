@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Skill packs from a git URL (fixes #68). `nexvora skills install
+  <git-url>` clones a repository into `~/.nexvora/skills/<pack>`
+  (or the project's `.nexvora/skills/<pack>` with `--project`),
+  validating before anything is moved into place that the clone
+  actually contains `SKILL.md` or `commands/*.md` files — an
+  invalid repository installs nothing. Inside a pack the skill and
+  command loaders look a few levels deep (`<skill>/SKILL.md`,
+  `skills/<skill>/SKILL.md`, `.nexvora/skills/…`, a root
+  `SKILL.md`, `commands/<name>.md`), with the usual
+  project-over-user precedence and loose files winning over pack
+  entries in the same scope. The source URL is recorded in the
+  pack's `.nexvora-pack.json`; `nexvora skills list` shows each
+  pack with its source, `update` re-pulls with `git pull
+  --ff-only` and re-validates, and `remove` deletes by name.
+  Installing over an existing pack is refused without `--force`,
+  and pack names are validated so they cannot escape the skills
+  directory. 10 new selftests install from local `file://` fixture
+  repositories and cover discovery, listing, refusal/`--force`,
+  update, removal, invalid packs and name traversal (681 total).
+
 - Built-in sub-agent roles: explore, plan and general (fixes #61).
   The three roles ship with the agent and appear in the sub-agents
   catalogue (and `/agents`, labelled `built-in`) alongside user

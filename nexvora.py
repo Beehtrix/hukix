@@ -175,7 +175,7 @@ How you work:
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
 - Permission rules in .nexvora/permissions.json can auto-allow or deny tools by name with an optional argument glob (deny wins over allow; "ask" is the fallback). Plan mode still blocks writes regardless of rules.
-- Skills from ~/.nexvora/skills/ and the project's .nexvora/skills/ are listed in your instructions with one-line descriptions. Project skills override user-level skills of the same name. When a task matches a skill's description, load it with use_skill and follow the instructions it returns.
+- Skills from ~/.nexvora/skills/ and the project's .nexvora/skills/ are listed in your instructions with one-line descriptions. Project skills override user-level skills of the same name. When a task matches a skill's description, load it with use_skill and follow the instructions it returns. Plugin bundles in ~/.nexvora/plugins/ and the project's .nexvora/plugins/ contribute commands, skills, sub-agents and hooks namespaced "<plugin>:<name>" (e.g. the skill "my-plugin:review"); use the full namespaced name exactly as listed.
 - Sub-agents are listed in your instructions with one-line descriptions: the built-in explore (read-only search), plan (read-only, produces a step plan) and general (full tools) roles, plus any definitions from .hukix/agents/*.md (project) and ~/.hukix/agents/*.md (user-level), which override a built-in of the same name. When a task matches a sub-agent's description, delegate it with spawn_agent and pass that sub-agent's name in the agent argument; its tool restrictions are enforced by the dispatcher, so a child that tries a tool outside its definition gets an error instead of running it. The user can also force one in the REPL with @name. When parallel children would edit the same files, pass isolation 'worktree' (spawn_agent or spawn_agents) so each child works in its own temporary git worktree on a scratch branch; its changes come back as a patch for you to apply, or are discarded with on_complete 'discard', and the worktree is removed afterwards.
 - Automations: when the user asks for recurring work — a watch, a periodic check, a scheduled report — create it with make_automation instead of doing it once and forgetting it. Due automations execute via `nexvora --run-automations` (typically from cron). list_automations shows what exists; remove_automation deletes one.
 - All file tools are confined to the project root. Do not try to escape it.
@@ -4683,20 +4683,48 @@ READ_ONLY_TOOLS = frozenset({
 })
 
 
+def _hook_entries(ctx, hook_name):
+    """[(plugin_name_or_None, command)] configured for one hook.
+
+    ctx.hooks maps a hook name to a command string (the .nexvora.json
+    form) or, once plugin hooks are merged in (issue #70), to a list
+    of {"command": ..., "plugin": name-or-None} entries: the config
+    command first, then each plugin's, so several plugins can hook
+    the same event without overwriting each other.
+    """
+    value = (getattr(ctx, "hooks", None) or {}).get(hook_name)
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [(None, value)]
+    entries = []
+    for item in value:
+        if isinstance(item, dict):
+            if item.get("command"):
+                entries.append((item.get("plugin"), item["command"]))
+        elif item:
+            entries.append((None, item))
+    return entries
+
+
 def _run_hook(ctx, hook_name):
-    cmd = ctx.hooks.get(hook_name)
-    if not cmd:
-        return ""
-    try:
-        argv, use_shell = _shell_invocation(ctx, cmd)
-        proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
-                              env=_child_env(ctx),
-                              capture_output=True, text=True, timeout=60)
-        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-        return "\n[hook %s exit %d] %s" % (hook_name, proc.returncode, out[:800]) if out \
-            else "\n[hook %s exit %d]" % (hook_name, proc.returncode)
-    except Exception as e:
-        return "\n[hook %s failed: %s]" % (hook_name, e)
+    notes = []
+    for plugin, cmd in _hook_entries(ctx, hook_name):
+        label = hook_name if not plugin else "%s (plugin %s)" % (
+            hook_name, plugin)
+        try:
+            argv, use_shell = _shell_invocation(ctx, cmd)
+            proc = subprocess.run(argv, shell=use_shell, cwd=str(ctx.root),
+                                  env=_child_env(ctx),
+                                  capture_output=True, text=True, timeout=60)
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            notes.append("\n[hook %s exit %d] %s"
+                         % (label, proc.returncode, out[:800]) if out
+                         else "\n[hook %s exit %d]" % (label,
+                                                       proc.returncode))
+        except Exception as e:
+            notes.append("\n[hook %s failed: %s]" % (label, e))
+    return "".join(notes)
 
 
 def _bound_tool_output(ctx, name, result):
@@ -4744,16 +4772,25 @@ HOOK_BLOCK_EXIT_CODE = 2
 HOOK_TIMEOUT = 60  # seconds per hook invocation
 
 
-def _warn_hook_once(ctx, event, message):
-    """Warn about a failing hook once per session (issue #71)."""
+def _warn_hook_once(ctx, event, message, plugin=None):
+    """Warn about a failing hook once per session (issue #71).
+
+    Plugin hooks (issue #70) warn separately per plugin, so one
+    plugin's broken hook does not silence another's warning.
+    """
     warned = getattr(ctx, "_hook_warned", None)
     if warned is None:
         warned = ctx._hook_warned = set()
-    if event in warned:
+    key = (event, plugin)
+    if key in warned:
         return
-    warned.add(event)
+    warned.add(key)
     try:
-        ctx.print_fn("warning: %s hook failed (%s)" % (event, message))
+        if plugin:
+            ctx.print_fn("warning: %s hook from plugin %r failed (%s)"
+                         % (event, plugin, message))
+        else:
+            ctx.print_fn("warning: %s hook failed (%s)" % (event, message))
     except Exception:
         pass
 
@@ -4767,34 +4804,51 @@ def run_lifecycle_hook(ctx, event, payload):
     that fails any other way returns blocked False and warns once via
     _warn_hook_once — the loop never crashes on a hook. No configured
     command returns {"blocked": False, "reason": "", "output": ""}.
+
+    Several commands may hook one event (the config command plus
+    plugin hooks, issue #70): they run in order, outputs concatenate,
+    and the first PreToolUse command to exit with the block code
+    blocks the call. A plugin hook's event payload carries a
+    "plugin" field naming its plugin.
     """
-    cmd = (ctx.hooks or {}).get(event)
-    if not cmd:
-        return {"blocked": False, "reason": "", "output": ""}
-    event_payload = dict(payload)
-    event_payload.setdefault("hook_event_name", event)
-    try:
-        argv, use_shell = _shell_invocation(ctx, cmd)
-        proc = subprocess.run(
-            argv, shell=use_shell, cwd=str(ctx.root), env=_child_env(ctx),
-            input=json.dumps(event_payload),
-            capture_output=True, text=True, timeout=HOOK_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        _warn_hook_once(ctx, event, "timed out after %ds" % HOOK_TIMEOUT)
-        return {"blocked": False, "reason": "", "output": ""}
-    except Exception as e:
-        _warn_hook_once(ctx, event, str(e))
-        return {"blocked": False, "reason": "", "output": ""}
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
-    if proc.returncode == HOOK_BLOCK_EXIT_CODE and event == "PreToolUse":
-        return {"blocked": True, "reason": err or out,
-                "output": out}
-    if proc.returncode != 0:
-        _warn_hook_once(ctx, event,
-                        "exit %d%s" % (proc.returncode,
-                                       (": " + err[:200]) if err else ""))
-    return {"blocked": False, "reason": "", "output": out}
+    outputs = []
+    for plugin, cmd in _hook_entries(ctx, event):
+        event_payload = dict(payload)
+        event_payload.setdefault("hook_event_name", event)
+        if plugin:
+            event_payload.setdefault("plugin", plugin)
+        try:
+            argv, use_shell = _shell_invocation(ctx, cmd)
+            proc = subprocess.run(
+                argv, shell=use_shell, cwd=str(ctx.root),
+                env=_child_env(ctx), input=json.dumps(event_payload),
+                capture_output=True, text=True, timeout=HOOK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _warn_hook_once(ctx, event,
+                            "timed out after %ds" % HOOK_TIMEOUT,
+                            plugin=plugin)
+            continue
+        except Exception as e:
+            _warn_hook_once(ctx, event, str(e), plugin=plugin)
+            continue
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if out:
+            outputs.append(out)
+        if proc.returncode == HOOK_BLOCK_EXIT_CODE \
+                and event == "PreToolUse":
+            reason = err or out
+            if plugin and reason:
+                reason = "plugin %s: %s" % (plugin, reason)
+            return {"blocked": True, "reason": reason,
+                    "output": "\n".join(outputs)}
+        if proc.returncode != 0:
+            _warn_hook_once(ctx, event,
+                            "exit %d%s" % (proc.returncode,
+                                           (": " + err[:200])
+                                           if err else ""),
+                            plugin=plugin)
+    return {"blocked": False, "reason": "", "output": "\n".join(outputs)}
 
 
 def run_tool(ctx, name, args):
@@ -9880,6 +9934,295 @@ def _pack_dirs(skills_dir):
             if _is_skill_pack(sub)]
 
 
+# --------------------------------------------------------------------------
+# Plugin bundles (issue #70)
+#
+# A plugin is one installable folder bundling any of the four
+# extension kinds, instead of scattering files across four
+# directories:
+#
+#   my-plugin/
+#     plugin.json          manifest: {"name", "version", "description"}
+#     commands/*.md        slash commands, as in .nexvora/commands/
+#     agents/*.md          sub-agent definitions, as in .hukix/agents/
+#     skills/<name>/SKILL.md (or skills/<name>.md), as in .nexvora/skills/
+#     hooks/hooks.json     {"PreToolUse": "command", ...}, as in the
+#                          "hooks" object of .nexvora.json (scripts the
+#                          commands invoke may live beside it)
+#
+# Plugins are discovered in ~/.nexvora/plugins/ (user-level) and the
+# project's .nexvora/plugins/; each immediate subfolder holding a
+# plugin.json is a plugin, and a project plugin overrides a user-level
+# plugin of the same manifest name — the same precedence the
+# standalone loaders use. Contained extensions register through those
+# same loaders (load_commands / load_skills / load_agents below, and
+# apply_plugin_hooks for hooks), namespaced "<plugin>:<name>" so a
+# plugin's "review" command, skill or agent can never collide with a
+# standalone one or another plugin's: invoke /my-plugin:review, load
+# the skill "my-plugin:review", delegate to agent "my-plugin:review"
+# (or force it with @my-plugin:review). A plugin that fails
+# validate_plugin is skipped at session load — `nexvora plugins
+# validate <folder>` reports exactly why — so a broken bundle never
+# breaks startup, and with no plugins installed nothing changes.
+# --------------------------------------------------------------------------
+
+_PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_PLUGIN_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
+_PLUGIN_KINDS = ("commands", "agents", "skills", "hooks")
+
+
+def _plugin_dirs(root):
+    """Plugin bundle directories, lowest precedence first."""
+    return _extension_dirs(root, "plugins")
+
+
+def _read_plugin_text(path, errors, where):
+    """Read one plugin entry file; an unreadable file is a structural
+    error (reported by validate, plugin skipped at load), never a
+    crash."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        errors.append("%s: cannot read file (%s)" % (where, e))
+        return ""
+
+
+def _validate_plugin_entries(path, errors):
+    """Structural checks for a plugin's extension folders.
+
+    Appends one message per problem to errors and returns
+    {kind: [entry names]} for the entries that are structurally
+    sound (hook names for hooks). A kind folder that is absent is
+    fine — every kind is optional — but one that is present must
+    hold well-formed entries: a skill/agent needs frontmatter with a
+    description and a non-empty body, names must be slug-like (they
+    become the part after "<plugin>:"), duplicates within the plugin
+    are errors, and hooks/hooks.json must map known hook names to
+    non-empty command strings, exactly as in .nexvora.json.
+    """
+    entries = {kind: [] for kind in _PLUGIN_KINDS}
+    for kind in _PLUGIN_KINDS:
+        folder = path / kind
+        if folder.exists() and not folder.is_dir():
+            errors.append("%s: must be a directory" % kind)
+    commands = path / "commands"
+    if commands.is_dir():
+        for f in sorted(commands.glob("*.md")):
+            if not _PLUGIN_NAME_RE.match(f.stem):
+                errors.append("commands/%s: command name %r must be "
+                              "slug-like (lowercase letters, digits, "
+                              "'-' and '_')" % (f.name, f.stem))
+            elif not _read_plugin_text(f, errors,
+                                       "commands/" + f.name).strip():
+                errors.append("commands/%s: command template is empty"
+                              % f.name)
+            else:
+                entries["commands"].append(f.stem)
+    for kind in ("agents", "skills"):
+        folder = path / kind
+        if not folder.is_dir():
+            continue
+        candidates = []
+        if kind == "skills":
+            for sub in sorted(folder.iterdir()):
+                if sub.is_dir():
+                    if (sub / "SKILL.md").is_file():
+                        candidates.append((sub.name, sub / "SKILL.md"))
+                    else:
+                        errors.append("skills/%s: skill folder has no "
+                                      "SKILL.md" % sub.name)
+                elif sub.is_file() and sub.suffix == ".md":
+                    candidates.append((sub.stem, sub))
+        else:
+            candidates = [(f.stem, f) for f in sorted(folder.glob("*.md"))]
+        seen = set()
+        for fallback, f in candidates:
+            where = "%s/%s" % (kind, f.relative_to(folder))
+            meta, body = _parse_skill(
+                _read_plugin_text(f, errors, where))
+            name = meta.get("name") or fallback
+            if not _PLUGIN_NAME_RE.match(name):
+                errors.append("%s: %s name %r must be slug-like "
+                              "(lowercase letters, digits, '-' and '_')"
+                              % (where, kind[:-1], name))
+            elif name in seen:
+                errors.append("%s: duplicate %s name %r in this plugin"
+                              % (where, kind[:-1], name))
+            elif not meta.get("description"):
+                errors.append("%s: frontmatter needs a description "
+                              "(it is the one line the catalogue shows)"
+                              % where)
+            elif not body.strip():
+                errors.append("%s: %s body is empty" % (where, kind[:-1]))
+            else:
+                seen.add(name)
+                entries[kind].append(name)
+    hooks_file = path / "hooks" / "hooks.json"
+    if hooks_file.exists():
+        try:
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            errors.append("hooks/hooks.json: not valid JSON (%s)" % e)
+            data = None
+        if data is not None:
+            if not isinstance(data, dict):
+                errors.append("hooks/hooks.json: must be an object "
+                              "mapping hook names to command strings")
+            else:
+                known = {"after_write"} | set(HOOK_EVENTS)
+                for name in sorted(data):
+                    if name not in known:
+                        errors.append("hooks/hooks.json: unknown hook "
+                                      "name %r (known: %s)"
+                                      % (name, ", ".join(sorted(known))))
+                    elif not isinstance(data[name], str) \
+                            or not data[name].strip():
+                        errors.append("hooks/hooks.json: hooks.%s must "
+                                      "be a non-empty command string"
+                                      % name)
+                    else:
+                        entries["hooks"].append(name)
+    return entries
+
+
+def validate_plugin(path):
+    """Check one plugin folder; return (manifest, errors, entries).
+
+    manifest is the parsed plugin.json dict (None when it cannot be
+    read as a JSON object), errors is a list of structural problems
+    (empty when the plugin is valid), and entries maps each extension
+    kind to its entry names. The manifest needs a slug-like "name"
+    (it becomes the namespace prefix), a "version" and a
+    "description", all strings; unknown extra fields are ignored so
+    newer bundles stay loadable.
+    """
+    path = Path(path)
+    errors = []
+    if not path.is_dir():
+        return None, ["%s: not a directory" % path], {
+            kind: [] for kind in _PLUGIN_KINDS}
+    manifest = None
+    manifest_path = path / "plugin.json"
+    if not manifest_path.is_file():
+        errors.append("plugin.json: missing manifest (a plugin folder "
+                      "needs plugin.json with name, version and "
+                      "description)")
+    else:
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            errors.append("plugin.json: not valid JSON (%s)" % e)
+            data = None
+        if data is not None:
+            if not isinstance(data, dict):
+                errors.append("plugin.json: manifest must be a JSON "
+                              "object")
+            else:
+                manifest = data
+    if manifest is not None:
+        name = manifest.get("name")
+        if not isinstance(name, str) or not _PLUGIN_NAME_RE.match(name):
+            errors.append("plugin.json: \"name\" must be a slug-like "
+                          "string (lowercase letters, digits, '-' and "
+                          "'_', starting with a letter or digit) — it "
+                          "namespaces every contained extension")
+        version = manifest.get("version")
+        if not isinstance(version, str) \
+                or not _PLUGIN_VERSION_RE.match(version):
+            errors.append("plugin.json: \"version\" must be a version "
+                          "string like \"1.0.0\"")
+        description = manifest.get("description")
+        if not isinstance(description, str) or not description.strip():
+            errors.append("plugin.json: \"description\" must be a "
+                          "non-empty string")
+        if "hooks" in manifest:
+            errors.append("plugin.json: hooks belong in "
+                          "hooks/hooks.json, not in the manifest")
+    entries = _validate_plugin_entries(path, errors)
+    if not any(entries.values()) and not errors:
+        errors.append("plugin contains no commands, agents, skills or "
+                      "hooks — add at least one extension folder")
+    return manifest, errors, entries
+
+
+def discover_plugins(root):
+    """Valid plugins for a project, lowest precedence first.
+
+    Each immediate subfolder of ~/.nexvora/plugins/ and the project's
+    .nexvora/plugins/ that holds a plugin.json is a candidate; one
+    that fails validate_plugin is skipped (run `nexvora plugins
+    validate` on it to see why), and a project plugin overrides a
+    user-level plugin with the same manifest name. Returns a list of
+    {"name", "version", "description", "path", "source", "entries"}.
+    """
+    by_name = {}
+    order = []
+    for source, d in _plugin_dirs(root):
+        if not d.is_dir():
+            continue
+        for sub in sorted(d.iterdir()):
+            if not sub.is_dir() or not (sub / "plugin.json").is_file():
+                continue
+            manifest, errors, entries = validate_plugin(sub)
+            if errors or manifest is None:
+                continue
+            name = manifest["name"]
+            if name not in by_name:
+                order.append(name)
+            by_name[name] = {
+                "name": name,
+                "version": manifest["version"],
+                "description": manifest["description"],
+                "path": sub, "source": source, "entries": entries}
+    return [by_name[name] for name in order]
+
+
+def _plugin_source(plugin):
+    return "plugin %s (%s)" % (plugin["name"], plugin["source"])
+
+
+def apply_plugin_hooks(ctx):
+    """Merge plugin hooks into ctx.hooks (issue #70).
+
+    The .nexvora.json command for an event keeps running first, then
+    each plugin's command for that event in discovery order (see
+    _hook_entries); no plugin hook ever replaces the configured one.
+    Idempotent: the pre-plugin hooks are remembered, so re-applying
+    after /clear reloads plugin hooks without duplicating them.
+    """
+    base = getattr(ctx, "_base_hooks", None)
+    if base is None:
+        base = ctx._base_hooks = dict(ctx.hooks or {})
+    merged = {}
+    for event, value in base.items():
+        if isinstance(value, str) and value:
+            merged[event] = [{"command": value, "plugin": None}]
+        elif value:
+            merged[event] = list(value)
+    for plugin in discover_plugins(ctx.root):
+        hooks_file = plugin["path"] / "hooks" / "hooks.json"
+        if not hooks_file.is_file():
+            continue
+        try:
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue  # validate_plugin already vetted it; be safe
+        if not isinstance(data, dict):
+            continue
+        for event in sorted(data):
+            if isinstance(data[event], str) and data[event].strip():
+                merged.setdefault(event, []).append(
+                    {"command": data[event], "plugin": plugin["name"]})
+    # Keep the plain string form when nothing was merged, so a
+    # plugin-free session's ctx.hooks is exactly the config mapping.
+    ctx.hooks = {
+        event: (entries[0]["command"]
+                if len(entries) == 1 and not entries[0]["plugin"]
+                else entries)
+        for event, entries in merged.items()}
+    return ctx.hooks
+
+
 class CommandTemplates(dict):
     """A name-to-template mapping with the origin of each loaded command."""
 
@@ -9888,10 +10231,30 @@ class CommandTemplates(dict):
         self.sources = {}
 
 
+def _load_commands_dir(cmds, d, source, prefix=""):
+    """Register every *.md template in one commands directory.
+
+    prefix namespaces the names ("<plugin>:" for plugin bundles,
+    issue #70); standalone directories pass no prefix.
+    """
+    if not d.is_dir():
+        return
+    for f in sorted(d.glob("*.md")):
+        try:
+            cmds[prefix + f.stem] = f.read_text(encoding="utf-8",
+                                                errors="replace")
+        except OSError:
+            continue
+        cmds.sources[prefix + f.stem] = source
+
+
 def load_commands(root):
     """Load user and project slash-command templates, with project precedence.
 
-    $ARGUMENTS and $1..$9 are replaced from the invocation.
+    Plugin commands (issue #70) register through the same directory
+    loader, namespaced "<plugin>:<name>", so they cannot collide
+    with standalone commands. $ARGUMENTS and $1..$9 are replaced
+    from the invocation.
     """
     cmds = CommandTemplates()
     command_dirs = dict(_extension_dirs(root, "commands"))
@@ -9911,6 +10274,10 @@ def load_commands(root):
             except OSError:
                 continue
             cmds.sources[name] = source
+    for plugin in discover_plugins(root):
+        _load_commands_dir(cmds, plugin["path"] / "commands",
+                           _plugin_source(plugin),
+                           prefix=plugin["name"] + ":")
     return cmds
 
 
@@ -10080,12 +10447,38 @@ def _parse_skill(text):
     return meta, body
 
 
+def _load_skills_dir(skills, d, source, prefix=""):
+    """Register every skill in one skills directory (see load_skills).
+
+    prefix namespaces the names ("<plugin>:" for plugin bundles,
+    issue #70); standalone directories pass no prefix.
+    """
+    if not d.is_dir():
+        return
+    candidates = []
+    for sub in sorted(d.iterdir()):
+        if sub.is_dir() and (sub / "SKILL.md").is_file():
+            candidates.append((sub.name, sub / "SKILL.md"))
+        elif sub.is_file() and sub.suffix == ".md":
+            candidates.append((sub.stem, sub))
+    for name, path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        meta, body = _parse_skill(text)
+        skills[prefix + (meta.get("name") or name)] = {
+            "description": meta.get("description", ""), "body": body,
+            "source": source}
+
+
 def load_skills(root):
     """Load user and project skills, with project precedence by skill name.
 
     Accepts <name>/SKILL.md folders or flat <name>.md files in either
     .nexvora/skills/ directory, plus the SKILL.md files inside an
     installed skill pack (issue #68; see _pack_contents).
+    Plugin skills (issue #70) register namespaced "<plugin>:<name>".
     Returns {name: {description, body, source}}.
     """
     skills = {}
@@ -10109,6 +10502,10 @@ def load_skills(root):
             skills[meta.get("name") or name] = {
                 "description": meta.get("description", ""), "body": body,
                 "source": source}
+    for plugin in discover_plugins(root):
+        _load_skills_dir(skills, plugin["path"] / "skills",
+                         _plugin_source(plugin),
+                         prefix=plugin["name"] + ":")
     return skills
 
 
@@ -10514,34 +10911,50 @@ def load_agents(root):
     # Fresh copies, so a caller mutating one catalogue entry cannot
     # corrupt the built-ins for the next load.
     agents = {name: dict(agent) for name, agent in BUILTIN_AGENTS.items()}
-    known = {t["name"] for t in TOOL_SPECS}
     for source, d in _agent_dirs(root):
-        if not d.is_dir():
-            continue
-        for path in sorted(d.glob("*.md")):
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            meta, body = _parse_skill(text)
-            name = meta.get("name") or path.stem
-            tools_value = meta.get("tools") or meta.get("allowed_tools")
-            allowed = (_parse_tool_list(tools_value)
-                       if tools_value else None)
-            agents[name] = {
-                "name": name,
-                "description": meta.get("description", ""),
-                "body": body,
-                "allowed_tools": allowed,
-                "disallowed_tools": _parse_tool_list(
-                    meta.get("disallowed_tools")),
-                "model": meta.get("model") or None,
-                "source": source,
-                "invalid_tools": sorted(
-                    t for t in (allowed or frozenset())
-                    if t not in known and not t.startswith("mcp__")),
-            }
+        _load_agents_dir(agents, d, source)
+    # Plugin agents (issue #70) register through the same directory
+    # loader, namespaced "<plugin>:<name>", so a plugin's explore
+    # never overrides the built-in or a standalone definition.
+    for plugin in discover_plugins(root):
+        _load_agents_dir(agents, plugin["path"] / "agents",
+                         _plugin_source(plugin),
+                         prefix=plugin["name"] + ":")
     return agents
+
+
+def _load_agents_dir(agents, d, source, prefix=""):
+    """Register every *.md definition in one agents directory.
+
+    prefix namespaces the names ("<plugin>:" for plugin bundles,
+    issue #70); standalone directories pass no prefix.
+    """
+    if not d.is_dir():
+        return
+    known = {t["name"] for t in TOOL_SPECS}
+    for path in sorted(d.glob("*.md")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        meta, body = _parse_skill(text)
+        name = prefix + (meta.get("name") or path.stem)
+        tools_value = meta.get("tools") or meta.get("allowed_tools")
+        allowed = (_parse_tool_list(tools_value)
+                   if tools_value else None)
+        agents[name] = {
+            "name": name,
+            "description": meta.get("description", ""),
+            "body": body,
+            "allowed_tools": allowed,
+            "disallowed_tools": _parse_tool_list(
+                meta.get("disallowed_tools")),
+            "model": meta.get("model") or None,
+            "source": source,
+            "invalid_tools": sorted(
+                t for t in (allowed or frozenset())
+                if t not in known and not t.startswith("mcp__")),
+        }
 
 
 def agents_catalogue(agents):
@@ -10567,10 +10980,12 @@ def parse_agent_mention(ctx, line):
     Returns (agent_dict_or_None, remaining_text, error_or_None). A line
     with no leading @ passes through unchanged; an unknown name or a
     mention with no task after it returns an error string instead.
+    Plugin agents are namespaced "<plugin>:<name>" (issue #70), so the
+    mention pattern admits one colon segment: @my-plugin:reviewer.
     """
     if not line.startswith("@"):
         return None, line, None
-    match = re.match(r"@([A-Za-z0-9][A-Za-z0-9_-]*)\s*(.*)$", line, re.S)
+    match = re.match(r"@([A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9][A-Za-z0-9_-]*)?)\s*(.*)$", line, re.S)
     if match is None:
         return None, line, "error: @mention needs a sub-agent name, e.g. @reviewer <task>"
     name, rest = match.group(1), match.group(2).strip()
@@ -12043,6 +12458,7 @@ def handle_repl_command(line, session, input_fn=None):
         ctx.skills = load_skills(ctx.root)
         ctx.agents = load_agents(ctx.root)
         session.commands = load_commands(ctx.root)
+        apply_plugin_hooks(ctx)  # reload plugin hooks too (issue #70)
         session.system = build_system_prompt(ctx)
         _debug_system_prompt(session.system)
         print("Conversation cleared (memory file and skills re-applied).")
@@ -12304,6 +12720,73 @@ def _build_validate_parser():
     validate_ap.add_argument("--cwd", default=".",
                              help="project root (default: current directory)")
     return validate_ap
+
+
+def _build_plugins_parser():
+    plugins_ap = argparse.ArgumentParser(
+        prog="nexvora plugins",
+        description="Plugin bundles (issue #70): one folder with a "
+                    "plugin.json manifest plus optional commands/, "
+                    "agents/, skills/ and hooks/ folders, installed "
+                    "in ~/.nexvora/plugins/ or the project's "
+                    ".nexvora/plugins/. Contained extensions register "
+                    "namespaced \"<plugin>:<name>\".")
+    sub = plugins_ap.add_subparsers(dest="action", metavar="COMMAND")
+    validate_ap = sub.add_parser(
+        "validate",
+        help="check a plugin folder and report structural errors")
+    validate_ap.add_argument("path", help="plugin folder to check")
+    list_ap = sub.add_parser(
+        "list",
+        help="list installed plugins (user-level and project)")
+    list_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    return plugins_ap
+
+
+def run_plugins_command(ns):
+    """`nexvora plugins validate <path>` / `nexvora plugins list`.
+
+    validate exits 0 with a summary when the bundle is structurally
+    sound and 2 listing every problem otherwise; list shows the
+    plugins a session in this project would load (project bundles
+    overriding user-level ones of the same name).
+    """
+    if ns.action == "validate":
+        manifest, errors, entries = validate_plugin(ns.path)
+        if errors:
+            for error in errors:
+                print("error: %s" % error, file=sys.stderr)
+            return 2
+        counts = ", ".join(
+            "%d %s" % (len(entries[kind]),
+                       kind if len(entries[kind]) != 1 else kind[:-1])
+            for kind in _PLUGIN_KINDS)
+        print("Plugin %s %s is valid: %s (%s)"
+              % (manifest["name"], manifest["version"], counts, ns.path))
+        for kind in _PLUGIN_KINDS:
+            if entries[kind]:
+                print("  %s: %s" % (kind, ", ".join(
+                    "%s:%s" % (manifest["name"], name)
+                    if kind != "hooks" else name
+                    for name in entries[kind])))
+        return 0
+    if ns.action == "list":
+        plugins = discover_plugins(ns.cwd)
+        if not plugins:
+            print("No plugins installed in ~/.nexvora/plugins/ or "
+                  "this project's .nexvora/plugins/.")
+            return 0
+        for plugin in plugins:
+            counts = ", ".join(
+                "%d %s" % (len(plugin["entries"][kind]), kind)
+                for kind in _PLUGIN_KINDS if plugin["entries"][kind])
+            print("%s %s (%s) — %s [%s]"
+                  % (plugin["name"], plugin["version"], plugin["source"],
+                     plugin["description"], counts))
+        return 0
+    _build_plugins_parser().print_help()
+    return 2
 
 
 def _build_doctor_parser():
@@ -12677,7 +13160,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp run runs sessions skills" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -12716,6 +13199,14 @@ _nexvora_complete() {
                 COMPREPLY=( $(compgen -W "install list update remove" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "%(skills_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
+        plugins)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list validate" -- "$cur") )
+            elif [[ "${COMP_WORDS[2]}" == "validate" ]]; then
+                COMPREPLY=( $(compgen -f -- "$cur") )
             fi
             return 0
             ;;
@@ -12765,6 +13256,7 @@ _nexvora() {
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
+            'plugins:validate and list plugin bundles' \
             'mcp:log in to a remote MCP server (OAuth)' \
             'skills:install and manage skill packs from a git URL'
         return
@@ -12806,6 +13298,19 @@ _nexvora() {
                     'zsh:zsh completion script'
                 return
             fi
+            return
+            ;;
+        plugins)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'plugins subcommand' \
+                    'validate:check a plugin folder' \
+                    'list:list installed plugins'
+                return
+            fi
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]' \\
+                '1:plugin folder:_files -/'
             return
             ;;
         run)
@@ -12873,11 +13378,12 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp run runs sessions skills' -a 'completions config doctor mcp run runs sessions skills'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills' -a 'completions config doctor mcp plugins run runs sessions skills'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from skills' -a 'install list update remove'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from plugins' -a 'list validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
             "complete -c %s -l resume -a '(__nexvora_sessions)'" % cmd,
@@ -13106,7 +13612,14 @@ def execute_detached_run(ctx, provider, record):
     try:
         cfg = load_config(ctx.root)
         ctx.skills = load_skills(ctx.root)
+        ctx.agents = load_agents(ctx.root)
         load_commands(ctx.root)
+        # Config hooks plus plugin hooks (issue #70), merged before
+        # SessionStart fires below.
+        ctx.hooks = dict(cfg.get("hooks") or {})
+        if hasattr(ctx, "_base_hooks"):
+            del ctx._base_hooks
+        apply_plugin_hooks(ctx)
         system = build_system_prompt(ctx)
         mcp_servers = connect_mcp_servers(
             cfg, no_network=ctx.no_network,
@@ -13370,6 +13883,12 @@ def main(argv=None):
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
+    if args[:1] == ["plugins"]:
+        if len(args) < 2:
+            _build_plugins_parser().print_help()
+            return 2
+        plugins_ns = _build_plugins_parser().parse_args(args[1:])
+        return run_plugins_command(plugins_ns)
 
     if args[:1] == ["_detached-run"]:
         if len(args) < 2:
@@ -13618,6 +14137,10 @@ def main(argv=None):
     commands = load_commands(ctx.root)
     ctx.skills = load_skills(ctx.root)
     ctx.agents = load_agents(ctx.root)
+    # Plugin hooks merge onto the config hooks before SessionStart
+    # fires below (issue #70); the loaders above already registered
+    # plugin commands, skills and agents, namespaced by plugin.
+    apply_plugin_hooks(ctx)
     ctx.session_name = ns.resume or "last"
     mem_name, _mem_text = load_memory(ctx.root)
     system = build_system_prompt(ctx)

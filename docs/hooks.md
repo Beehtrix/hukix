@@ -18,6 +18,15 @@ Run `nexvora config validate` to check the mapping without starting a
 session; unknown hook names warn, and a non-empty command string is
 required for each entry.
 
+Plugin bundles can ship hooks too: a plugin's `hooks/hooks.json` uses
+the same mapping (see Plugin bundles in
+[cli-reference.md](cli-reference.md)). Plugin hooks run after the
+configured command for the same event — several plugins may hook one
+event, and none replaces the configured hook — their JSON event
+carries a `plugin` field naming the plugin, and a blocking
+`PreToolUse` plugin hook names its plugin in the reason shown to the
+model. `nexvora plugins validate <folder>` checks the file.
+
 ## The event contract
 
 Every hook receives **one JSON event on stdin** and runs in the project

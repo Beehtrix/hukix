@@ -10585,6 +10585,344 @@ class TestShellHardening(unittest.TestCase):
         self.assertIn("--allow-shell-env", err)
 
 
+class TestPlugins(unittest.TestCase):
+    """Plugin bundles (issue #70): one folder with a plugin.json
+    manifest plus commands/, agents/, skills/ and hooks/, discovered
+    in ~/.nexvora/plugins/ and the project's .nexvora/plugins/ and
+    registered namespaced "<plugin>:<name>" through the standalone
+    loaders."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-plugins-")
+        self.home = Path(self.tmp) / "home"
+        self.proj = Path(self.tmp) / "proj"
+        self.home.mkdir()
+        self.proj.mkdir()
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+
+    def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_plugin(self, plugins_dir, name="demo", version="1.0.0",
+                      description="Demo plugin", command_body=None):
+        """A fixture plugin exercising all four extension kinds."""
+        plugin = Path(plugins_dir) / name
+        (plugin / "commands").mkdir(parents=True)
+        (plugin / "agents").mkdir()
+        (plugin / "skills" / "checklist").mkdir(parents=True)
+        (plugin / "hooks").mkdir()
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": name, "version": version,
+            "description": description,
+            "author": "ignored extra field"}), encoding="utf-8")
+        (plugin / "commands" / "review.md").write_text(
+            command_body or "Plugin review of $ARGUMENTS",
+            encoding="utf-8")
+        (plugin / "agents" / "reviewer.md").write_text(
+            "---\nname: reviewer\ndescription: Reviews code\n"
+            "tools: read_file, grep\n---\nYou review code carefully.\n",
+            encoding="utf-8")
+        (plugin / "skills" / "checklist" / "SKILL.md").write_text(
+            "---\nname: checklist\ndescription: Release checklist\n"
+            "---\nCheck every item before shipping.\n",
+            encoding="utf-8")
+        hook_script = plugin / "hooks" / "guard.py"
+        hook_script.write_text(
+            "import json, sys\n"
+            "event = json.load(sys.stdin)\n"
+            "print('plugin=' + str(event.get('plugin')))\n"
+            "if event.get('tool_name') == 'run_shell':\n"
+            "    sys.stderr.write('no shell from the demo plugin')\n"
+            "    sys.exit(2)\n", encoding="utf-8")
+        (plugin / "hooks" / "hooks.json").write_text(json.dumps({
+            "PreToolUse": "%s %s" % (sys.executable, hook_script)}),
+            encoding="utf-8")
+        return plugin
+
+    def _project_plugins(self):
+        return self.proj / ".nexvora" / "plugins"
+
+    def _user_plugins(self):
+        return self.home / ".nexvora" / "plugins"
+
+    def test_fixture_plugin_registers_all_four_kinds_namespaced(self):
+        self._write_plugin(self._project_plugins())
+        cmds = la.load_commands(self.proj)
+        self.assertEqual(cmds["demo:review"],
+                         "Plugin review of $ARGUMENTS")
+        self.assertEqual(cmds.sources["demo:review"],
+                         "plugin demo (project)")
+        skills = la.load_skills(self.proj)
+        self.assertEqual(skills["demo:checklist"]["description"],
+                         "Release checklist")
+        self.assertIn("Check every item",
+                      skills["demo:checklist"]["body"])
+        self.assertIn("demo:checklist", la.skills_catalogue(skills))
+        agents = la.load_agents(self.proj)
+        agent = agents["demo:reviewer"]
+        self.assertEqual(agent["name"], "demo:reviewer")
+        self.assertEqual(agent["allowed_tools"],
+                         frozenset({"read_file", "grep"}))
+        self.assertEqual(agent["source"], "plugin demo (project)")
+        self.assertIn("demo:reviewer", la.agents_catalogue(agents))
+        # Hooks merge onto the config hooks and really fire, tagged
+        # with the plugin name; PreToolUse can still block.
+        ctx = la.Context(self.proj, print_fn=lambda *a: None,
+                         hooks={"SessionStart": "echo config"})
+        la.apply_plugin_hooks(ctx)
+        self.assertEqual(ctx.hooks["SessionStart"], "echo config")
+        blocked = la.run_lifecycle_hook(
+            ctx, "PreToolUse",
+            {"tool_name": "run_shell", "tool_input": {}})
+        self.assertTrue(blocked["blocked"])
+        self.assertIn("plugin demo: no shell", blocked["reason"])
+        self.assertIn("plugin=demo", blocked["output"])
+        allowed = la.run_lifecycle_hook(
+            ctx, "PreToolUse",
+            {"tool_name": "read_file", "tool_input": {}})
+        self.assertFalse(allowed["blocked"])
+        # Re-applying (the /clear reload) does not duplicate hooks.
+        la.apply_plugin_hooks(ctx)
+        self.assertEqual(len(la._hook_entries(ctx, "PreToolUse")), 1)
+
+    def test_plugin_names_work_end_to_end(self):
+        self._write_plugin(self._project_plugins())
+        ctx = la.Context(self.proj, print_fn=lambda *a: None)
+        ctx.skills = la.load_skills(self.proj)
+        ctx.agents = la.load_agents(self.proj)
+        # use_skill by the namespaced name.
+        self.assertIn("Check every item",
+                      la.tool_use_skill(ctx, "demo:checklist"))
+        # @mention forcing a plugin agent.
+        agent, rest, error = la.parse_agent_mention(
+            ctx, "@demo:reviewer check the diff")
+        self.assertIsNone(error)
+        self.assertEqual(agent["name"], "demo:reviewer")
+        self.assertEqual(rest, "check the diff")
+        # The REPL slash command expands through the real handler.
+        session = la.ReplSession(
+            ScriptedProvider([]), ctx, [], "sys",
+            la.load_commands(self.proj), max_steps=40)
+        with patch("sys.stdout", new_callable=io.StringIO):
+            expanded = la.handle_repl_command(
+                "/demo:review the auth module", session)
+        self.assertEqual(expanded,
+                         "Plugin review of the auth module")
+
+    def test_user_and_project_discovery_project_wins(self):
+        self._write_plugin(self._user_plugins(), version="0.1.0",
+                           command_body="User-level review")
+        self._write_plugin(self._user_plugins(), name="extra",
+                           command_body="Extra review")
+        plugins = la.discover_plugins(self.proj)
+        self.assertEqual([p["name"] for p in plugins],
+                         ["demo", "extra"])
+        self.assertTrue(all(p["source"] == "user-level"
+                            for p in plugins))
+        self.assertEqual(la.load_commands(self.proj)["demo:review"],
+                         "User-level review")
+        # A project plugin of the same name overrides the user-level
+        # one entirely; the other user plugin still loads.
+        self._write_plugin(self._project_plugins(), version="2.0.0",
+                           command_body="Project review")
+        plugins = la.discover_plugins(self.proj)
+        by_name = {p["name"]: p for p in plugins}
+        self.assertEqual(by_name["demo"]["version"], "2.0.0")
+        self.assertEqual(by_name["demo"]["source"], "project")
+        cmds = la.load_commands(self.proj)
+        self.assertEqual(cmds["demo:review"], "Project review")
+        self.assertEqual(cmds["extra:review"], "Extra review")
+
+    def test_namespacing_prevents_standalone_collisions(self):
+        # Standalone command/skill/agent sharing the plugin entries'
+        # bare names keep working side by side with the namespaced
+        # plugin ones, and the built-in explore is not overridden by
+        # a plugin agent of the same bare name.
+        cmd_dir = self.proj / ".nexvora" / "commands"
+        cmd_dir.mkdir(parents=True)
+        (cmd_dir / "review.md").write_text("Standalone review",
+                                           encoding="utf-8")
+        skill_dir = self.proj / ".nexvora" / "skills"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "checklist.md").write_text(
+            "---\nname: checklist\ndescription: Standalone\n---\n"
+            "Standalone body.\n", encoding="utf-8")
+        agent_dir = self.proj / ".hukix" / "agents"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "reviewer.md").write_text(
+            "---\nname: reviewer\ndescription: Standalone\n---\n"
+            "Standalone agent.\n", encoding="utf-8")
+        plugin = self._write_plugin(self._project_plugins())
+        (plugin / "agents" / "explore.md").write_text(
+            "---\nname: explore\ndescription: Plugin explore\n---\n"
+            "Plugin explore body.\n", encoding="utf-8")
+        cmds = la.load_commands(self.proj)
+        self.assertEqual(cmds["review"], "Standalone review")
+        self.assertEqual(cmds["demo:review"],
+                         "Plugin review of $ARGUMENTS")
+        skills = la.load_skills(self.proj)
+        self.assertIn("Standalone body", skills["checklist"]["body"])
+        self.assertIn("Check every item",
+                      skills["demo:checklist"]["body"])
+        agents = la.load_agents(self.proj)
+        self.assertEqual(agents["reviewer"]["description"],
+                         "Standalone")
+        self.assertEqual(agents["demo:reviewer"]["description"],
+                         "Reviews code")
+        self.assertEqual(agents["explore"]["source"], "built-in")
+        self.assertEqual(agents["demo:explore"]["description"],
+                         "Plugin explore")
+
+    def test_no_plugins_changes_nothing(self):
+        self.assertEqual(la.discover_plugins(self.proj), [])
+        self.assertEqual(la.load_commands(self.proj), {})
+        self.assertEqual(la.load_skills(self.proj), {})
+        self.assertEqual(sorted(la.load_agents(self.proj)),
+                         ["explore", "general", "plan"])
+        ctx = la.Context(self.proj, print_fn=lambda *a: None,
+                         hooks={"PreToolUse": "echo hi"})
+        la.apply_plugin_hooks(ctx)
+        self.assertEqual(ctx.hooks, {"PreToolUse": "echo hi"})
+
+    def test_validate_accepts_fixture_plugin(self):
+        plugin = self._write_plugin(Path(self.tmp) / "bundles")
+        manifest, errors, entries = la.validate_plugin(plugin)
+        self.assertEqual(errors, [])
+        self.assertEqual(manifest["name"], "demo")
+        self.assertEqual(entries["commands"], ["review"])
+        self.assertEqual(entries["agents"], ["reviewer"])
+        self.assertEqual(entries["skills"], ["checklist"])
+        self.assertEqual(entries["hooks"], ["PreToolUse"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["plugins", "validate", str(plugin)])
+        self.assertEqual(rc, 0)
+        self.assertIn("Plugin demo 1.0.0 is valid", out.getvalue())
+        self.assertIn("demo:review", out.getvalue())
+
+    def test_validate_reports_structural_errors(self):
+        cases = {}
+
+        def case(name):
+            folder = Path(self.tmp) / name
+            folder.mkdir()
+            cases[name] = folder
+            return folder
+
+        case("empty")  # no manifest at all
+        bad_json = case("bad-json")
+        (bad_json / "plugin.json").write_text("{not json",
+                                              encoding="utf-8")
+        missing_fields = case("missing-fields")
+        (missing_fields / "plugin.json").write_text(
+            json.dumps({"name": "Demo Plugin!"}), encoding="utf-8")
+        bad_skill = self._write_plugin(Path(self.tmp) / "bad-skill")
+        (bad_skill / "skills" / "checklist" / "SKILL.md").write_text(
+            "No frontmatter, no description.\n", encoding="utf-8")
+        cases["bad-skill"] = bad_skill
+        bad_hook = self._write_plugin(Path(self.tmp) / "bad-hook")
+        (bad_hook / "hooks" / "hooks.json").write_text(
+            json.dumps({"BogusEvent": "echo hi", "Stop": ""}),
+            encoding="utf-8")
+        cases["bad-hook"] = bad_hook
+        manifest_only = case("manifest-only")
+        (manifest_only / "plugin.json").write_text(json.dumps({
+            "name": "bare", "version": "1.0.0",
+            "description": "Nothing inside"}), encoding="utf-8")
+
+        expected = {
+            "empty": "missing manifest",
+            "bad-json": "not valid JSON",
+            "missing-fields": '"name" must be a slug-like',
+            "bad-skill": "frontmatter needs a description",
+            "bad-hook": "unknown hook name",
+            "manifest-only": "contains no commands",
+        }
+        for name, folder in cases.items():
+            _manifest, errors, _entries = la.validate_plugin(folder)
+            self.assertTrue(errors, name)
+            self.assertTrue(
+                any(expected[name] in e for e in errors),
+                (name, errors))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = la.main(["plugins", "validate", str(folder)])
+            self.assertEqual(rc, 2, name)
+            self.assertIn("error:", err.getvalue(), name)
+        # Missing version/description are each reported, not just
+        # the first problem found.
+        _m, errors, _e = la.validate_plugin(cases["missing-fields"])
+        self.assertTrue(any('"version"' in e for e in errors), errors)
+        self.assertTrue(any('"description"' in e for e in errors),
+                            errors)
+        _m, errors, _e = la.validate_plugin(cases["bad-hook"])
+        self.assertTrue(any("non-empty command string" in e
+                            for e in errors), errors)
+
+    def test_invalid_plugin_is_skipped_at_load(self):
+        plugin = self._write_plugin(self._project_plugins())
+        (plugin / "plugin.json").write_text("{broken",
+                                            encoding="utf-8")
+        self.assertEqual(la.discover_plugins(self.proj), [])
+        self.assertEqual(la.load_commands(self.proj), {})
+        self.assertNotIn("demo:checklist",
+                         la.load_skills(self.proj))
+
+    def test_plugins_list_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["plugins", "list", "--cwd", str(self.proj)])
+        self.assertEqual(rc, 0)
+        self.assertIn("No plugins installed", out.getvalue())
+        self._write_plugin(self._project_plugins())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["plugins", "list", "--cwd", str(self.proj)])
+        self.assertEqual(rc, 0)
+        self.assertIn("demo 1.0.0 (project)", out.getvalue())
+        self.assertIn("Demo plugin", out.getvalue())
+
+    def test_plugin_hooks_run_after_config_hook(self):
+        self._write_plugin(self._project_plugins())
+        log = Path(self.tmp) / "order.log"
+        config_hook = "%s -c \"open(%r, 'a').write('config\\n')\"" % (
+            sys.executable, str(log))
+        ctx = la.Context(self.proj, print_fn=lambda *a: None,
+                         hooks={"Stop": config_hook})
+        la.apply_plugin_hooks(ctx)
+        entries = la._hook_entries(ctx, "Stop")
+        self.assertEqual([plugin for plugin, _cmd in entries], [None])
+        # The plugin has no Stop hook; give it one and reload.
+        hooks_file = (self._project_plugins() / "demo" / "hooks"
+                      / "hooks.json")
+        data = json.loads(hooks_file.read_text(encoding="utf-8"))
+        data["Stop"] = "%s -c \"open(%r, 'a').write('plugin\\n')\"" % (
+            sys.executable, str(log))
+        hooks_file.write_text(json.dumps(data), encoding="utf-8")
+        la.apply_plugin_hooks(ctx)
+        entries = la._hook_entries(ctx, "Stop")
+        self.assertEqual([plugin for plugin, _cmd in entries],
+                         [None, "demo"])
+        la.run_lifecycle_hook(ctx, "Stop", {"stop_reason": "completed"})
+        self.assertEqual(log.read_text(encoding="utf-8"),
+                         "config\nplugin\n")
+
+    def test_plugins_documented(self):
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("nexvora plugins validate", readme)
+        self.assertIn(".nexvora/plugins/", readme)
+        reference = (REPO_ROOT / "docs" / "cli-reference.md").read_text(
+            encoding="utf-8")
+        self.assertIn("`nexvora plugins validate", reference)
+        self.assertIn("`nexvora plugins list", reference)
+        self.assertIn("plugin.json", reference)
+
+
 class TestShellCompletions(unittest.TestCase):
     """Shell completions (issue #45): `nexvora completions bash|zsh`
     prints an installable script covering subcommands, flags, provider
@@ -10688,8 +11026,11 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
-            ["completions", "config", "doctor", "mcp", "run", "runs",
-             "sessions", "skills"])
+            ["completions", "config", "doctor", "mcp", "plugins",
+             "run", "runs", "sessions", "skills"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "plugins", ""], 2),
+            ["list", "validate"])
         self.assertEqual(
             self._bash_complete(["nexvora", "runs", ""], 2),
             ["list", "logs", "attach", "stop"])

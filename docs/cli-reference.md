@@ -25,6 +25,7 @@ nexvora completions bash                      # print a bash completion script (
 nexvora mcp login remote                      # OAuth login for a remote MCP server (nexvora mcp logout remote removes the token)
 nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
 nexvora mcp list                              # list configured MCP servers and where each is defined
+nexvora plugins validate ./my-plugin          # check a plugin bundle folder (nexvora plugins list shows installed plugins)
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 nexvora skills install https://github.com/me/my-skills  # clone a skill pack into ~/.nexvora/skills/ (--project for this project)
 nexvora skills list                           # list installed skill packs and their source URLs (update / remove manage them)
@@ -100,7 +101,58 @@ interactive session.
 | `nexvora skills list` | `--project`, `--cwd` `PATH` (default `.`) | List installed skill packs (user-level and project; `--project` lists only this project's) with each pack's source URL and skill/command counts. Exit 0, even when nothing is installed. |
 | `nexvora skills update <name>` | `--project`, `--cwd` `PATH` (default `.`) | Re-pull an installed pack (`git pull --ff-only`) and re-validate that it still contains `SKILL.md` or command files. Exit 0 on success, 2 for an unknown pack, a pack that is not a git clone, or a failed pull. |
 | `nexvora skills remove <name>` | `--project`, `--cwd` `PATH` (default `.`) | Remove an installed pack by name from `~/.nexvora/skills/` (or the project's `.nexvora/skills/` with `--project`). Exit 0 on success, 2 for an unknown or invalid pack name. |
+| `nexvora plugins validate <path>` | — | Check a plugin bundle folder (see Plugin bundles below): manifest, and the structure of its `commands/`, `agents/`, `skills/` and `hooks/` entries. Exit 0 with a summary of the namespaced entries when valid; exit 2 listing every structural error otherwise. |
+| `nexvora plugins list` | `--cwd PATH` (default `.`) | List the plugins a session in this project would load — from `~/.nexvora/plugins/` and `<cwd>/.nexvora/plugins/`, project bundles overriding user-level ones of the same name — with version, source, description and entry counts. Exit 0, even when none are installed. |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
+
+
+## Plugin bundles
+
+A plugin is one installable folder bundling any mix of the four
+extension kinds, instead of scattering files across four directories:
+
+```
+my-plugin/
+  plugin.json            manifest: {"name": "my-plugin", "version": "1.0.0",
+                                    "description": "What it does"}
+  commands/review.md     slash command, as in .nexvora/commands/
+  agents/reviewer.md     sub-agent definition, as in .hukix/agents/
+  skills/checklist/SKILL.md   skill, as in .nexvora/skills/
+                         (a flat skills/<name>.md also works)
+  hooks/hooks.json       {"PreToolUse": "python3 hooks/guard.py"}
+                         — the same name-to-command mapping as the
+                         "hooks" object in .nexvora.json; scripts the
+                         commands invoke may live beside it
+```
+
+Install by dropping the folder in the project's `.nexvora/plugins/`
+or in `~/.nexvora/plugins/` for every project; each immediate
+subfolder holding a `plugin.json` is a plugin, and a project plugin
+overrides a user-level plugin with the same manifest `name` — the
+same precedence the standalone loaders use. The manifest needs a
+slug-like `name` (lowercase letters, digits, `-` and `_`), a
+`version` string like `1.0.0` and a non-empty `description`; unknown
+extra fields are ignored. Every kind folder is optional, but a
+plugin must contain at least one extension.
+
+Contained extensions register through the same loaders as their
+standalone equivalents, namespaced `<plugin>:<name>` so they can
+never collide with a standalone entry or another plugin's: the
+command is `/my-plugin:review`, the skill loads as
+`my-plugin:checklist`, the agent delegates as `my-plugin:reviewer`
+(or `@my-plugin:reviewer` in the REPL). `/help`, `/skills` and
+`/agents` label plugin entries `plugin <name> (project|user-level)`.
+Plugin hooks run after the `.nexvora.json` command for the same
+event (several plugins may hook one event; a `PreToolUse` plugin
+hook exiting 2 blocks the call, with the plugin named in the
+reason), and their JSON event carries a `plugin` field naming the
+plugin. A plugin that fails validation is skipped at session load —
+startup never breaks on a broken bundle — so check a bundle before
+installing it with `nexvora plugins validate <folder>`, which
+reports each structural error (missing or malformed manifest,
+missing fields, a skill or agent without a frontmatter description,
+unknown hook names, …) and exits 2, or prints the namespaced entry
+summary and exits 0. `nexvora plugins list` shows the installed set.
 
 ## REPL commands
 

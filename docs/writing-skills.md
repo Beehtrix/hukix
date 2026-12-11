@@ -28,7 +28,7 @@ A skill is one Markdown file, in either of two layouts:
 .nexvora/skills/<name>.md            # flat layout — one file, no extras
 ```
 
-Both layouts also work under `~/.nexvora/skills/`. User-level skills
+Both layouts also work under `~/.nexvora/skills/`. Both layouts also work inside a plugin bundle's `skills/` folder, registering namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)). User-level skills
 load first; a project skill with the same effective name (frontmatter
 `name`, or the folder/file name when absent) replaces the user-level
 skill completely. Other user-level skills remain available. A missing

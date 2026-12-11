@@ -4934,6 +4934,23 @@ def run_tool(ctx, name, args):
 # there. A non-200 response or a connection failure at startup skips
 # the server with a per-server error naming the URL and the status,
 # never a mid-turn surprise.
+#
+# Managing servers (issue #66): `nexvora mcp add/list/remove/get`
+# manages server entries, and /mcp in the REPL shows connection
+# status per server. `mcp add` writes to a project .mcp.json by
+# default (the shareable project-level file, ecosystem format
+# {"mcpServers": {...}} with the same per-server shape as
+# "mcp_servers" in .nexvora.json); --main-config writes to
+# .nexvora.json instead. Both files are loaded at startup: a server
+# in .mcp.json is used unless .nexvora.json declares the same name,
+# in which case the .nexvora.json entry wins (the main config is the
+# explicit override; the shared file is the default). A malformed
+# .mcp.json is warned about and ignored rather than failing startup;
+# `nexvora config validate` reports its errors. Environment variables
+# are expanded ($VAR and ${VAR}; unset variables are left as-is) in
+# server commands, URLs, headers and env values when the servers are
+# loaded, so a shared .mcp.json can reference $HOME or a token
+# variable without committing the value.
 # --------------------------------------------------------------------------
 
 
@@ -5757,6 +5774,264 @@ def run_mcp_auth_command(action, server, cwd=".", print_fn=print,
         print_fn("error: %s" % e)
         return 1
     return 0
+
+
+# MCP server management (issue #66): `nexvora mcp add/list/remove/get`.
+#
+# `add` writes to the project .mcp.json by default (the shareable
+# file); --main-config writes to .nexvora.json instead. Both files
+# keep their other keys untouched — only the server mapping is
+# rewritten, as indented JSON. Reads go through
+# load_merged_mcp_servers so list/get/remove see the same merged
+# view (with .nexvora.json winning a name clash) as startup does.
+# --------------------------------------------------------------------------
+
+_MCP_ADD_FLAGS = frozenset({
+    "--url", "--transport", "--env", "--header", "--timeout",
+    "--main-config", "--force", "--cwd"})
+
+
+def _describe_mcp_server(entry):
+    """One-line summary of a server entry for list output."""
+    if entry.get("url"):
+        return "remote %s (%s)" % (
+            entry["url"], entry.get("transport") or "streamable-http")
+    return "stdio: %s" % " ".join(entry.get("command") or [])
+
+
+def _parse_mcp_key_values(items, flag):
+    """Parse ["KEY=VALUE", ...] (from --env) into a dict."""
+    values = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ToolError("%s needs KEY=VALUE, got %r" % (flag, item))
+        key, value = item.split("=", 1)
+        if not _ENV_NAME_RE.match(key):
+            raise ToolError("%s needs a valid environment variable name, "
+                            "got %r" % (flag, key))
+        values[key] = value
+    return values
+
+
+def _parse_mcp_header_values(items):
+    """Parse ["Name: value", ...] (from --header) into a dict."""
+    values = {}
+    for item in items or []:
+        if ":" not in item:
+            raise ToolError('--header needs "Name: value", got %r' % item)
+        name, value = item.split(":", 1)
+        if not name.strip() or not value.strip():
+            raise ToolError('--header needs "Name: value", got %r' % item)
+        values[name.strip()] = value.strip()
+    return values
+
+
+def _load_mcp_servers_file(path, key):
+    """Read one servers file; returns (full data, servers dict).
+
+    A missing file yields ({}, {}). Raises ToolError when the file
+    is malformed or the server mapping has the wrong shape, so a
+    write never proceeds on top of a broken file.
+    """
+    if not path.is_file():
+        return {}, {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ToolError("%s: expected valid JSON: %s" % (path, e))
+    except OSError as e:
+        raise ToolError("%s: expected a readable JSON object: %s" % (path, e))
+    if not isinstance(data, dict):
+        raise ToolError("%s: expected a JSON object at the top level, got %s"
+                        % (path, _config_value_summary(data)))
+    servers = data.get(key, {})
+    if not isinstance(servers, dict):
+        raise ToolError("%s: %s: expected an object mapping server names "
+                        "to server objects, got %s"
+                        % (path, key, _config_value_summary(servers)))
+    return data, servers
+
+
+def _write_mcp_servers_file(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def run_mcp_add(name, command, url=None, transport=None, env=None,
+                headers=None, timeout=None, main_config=False,
+                force=False, cwd=".", print_fn=print):
+    """`nexvora mcp add <name> ...`; returns an exit code."""
+    if url and command:
+        print_fn("error: mcp add takes either a server command (after --) "
+                 "or --url, not both")
+        return 2
+    if not url and not command:
+        print_fn("error: mcp add needs a server command after -- (e.g. "
+                 "`nexvora mcp add docs -- npx -y some-mcp-server`) or "
+                 "--url URL for a remote server")
+        return 2
+    if url and not re.match(r"^https?://", url):
+        print_fn("error: --url must be an http(s) URL, got %r" % url)
+        return 2
+    entry = {}
+    if url:
+        entry["url"] = url
+        if transport:
+            entry["transport"] = transport
+        if headers:
+            entry["headers"] = headers
+    else:
+        entry["command"] = list(command)
+    if env:
+        entry["env"] = env
+    if timeout is not None:
+        entry["timeout"] = timeout
+    _warnings, errors = _validate_mcp_server_entries(
+        {name: entry}, "mcp add")
+    if errors:
+        for error in errors:
+            print_fn("error: %s" % error)
+        return 2
+    servers, sources, _w, _e = load_merged_mcp_servers(cwd)
+    target = ".nexvora.json" if main_config else ".mcp.json"
+    key = "mcp_servers" if main_config else "mcpServers"
+    if name in servers and not force:
+        print_fn("error: MCP server '%s' already exists in %s — remove "
+                 "it first (`nexvora mcp remove %s`) or re-add with "
+                 "--force" % (name, sources[name], name))
+        return 2
+    path = Path(cwd) / target
+    try:
+        data, file_servers = _load_mcp_servers_file(path, key)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    if force and name in servers and sources[name] != target:
+        # The other file's entry would still shadow this one; drop
+        # it so --force actually takes effect.
+        other = ".nexvora.json" if main_config else ".mcp.json"
+        other_key = "mcp_servers" if not main_config else "mcpServers"
+        try:
+            other_data, other_servers = _load_mcp_servers_file(
+                Path(cwd) / other, other_key)
+        except ToolError as e:
+            print_fn("error: %s" % e)
+            return 2
+        if name in other_servers:
+            del other_servers[name]
+            other_data[other_key] = other_servers
+            _write_mcp_servers_file(Path(cwd) / other, other_data)
+            print_fn("MCP '%s': removed the shadowed entry from %s"
+                     % (name, other))
+    file_servers[name] = entry
+    data[key] = file_servers
+    _write_mcp_servers_file(path, data)
+    print_fn("MCP '%s': added to %s (%s)"
+             % (name, target, _describe_mcp_server(entry)))
+    return 0
+
+
+def run_mcp_list(cwd=".", as_json=False, print_fn=print):
+    """`nexvora mcp list`; returns an exit code."""
+    servers, sources, _w, errors = load_merged_mcp_servers(cwd)
+    for error in errors:
+        print_fn("warning: .mcp.json ignored: %s" % error)
+    if as_json:
+        print_fn(json.dumps({"servers": servers, "sources": sources},
+                            indent=2, sort_keys=True))
+        return 0
+    if not servers:
+        print_fn("No MCP servers configured (add one with "
+                 "`nexvora mcp add <name> ...`).")
+        return 0
+    for name in sorted(servers):
+        print_fn("- %s (%s): %s"
+                 % (name, sources[name], _describe_mcp_server(servers[name])))
+    return 0
+
+
+def run_mcp_get(name, cwd=".", print_fn=print):
+    """`nexvora mcp get <name>`; returns an exit code."""
+    servers, sources, _w, _e = load_merged_mcp_servers(cwd)
+    if name not in servers:
+        known = ", ".join(sorted(servers)) or "(none configured)"
+        print_fn("error: no MCP server named '%s' (configured: %s)"
+                 % (name, known))
+        return 2
+    print_fn("MCP '%s' (%s):" % (name, sources[name]))
+    print_fn(json.dumps(servers[name], indent=2, sort_keys=True))
+    return 0
+
+
+def run_mcp_remove(name, cwd=".", print_fn=print):
+    """`nexvora mcp remove <name>`; returns an exit code."""
+    servers, _sources, _w, _e = load_merged_mcp_servers(cwd)
+    if name not in servers:
+        known = ", ".join(sorted(servers)) or "(none configured)"
+        print_fn("error: no MCP server named '%s' (configured: %s)"
+                 % (name, known))
+        return 2
+    removed = []
+    for target, key in ((".mcp.json", "mcpServers"),
+                        (".nexvora.json", "mcp_servers")):
+        path = Path(cwd) / target
+        try:
+            data, file_servers = _load_mcp_servers_file(path, key)
+        except ToolError as e:
+            print_fn("error: %s" % e)
+            return 2
+        if name in file_servers:
+            del file_servers[name]
+            data[key] = file_servers
+            _write_mcp_servers_file(path, data)
+            removed.append(target)
+    for target in removed:
+        print_fn("MCP '%s': removed from %s" % (name, target))
+    return 0
+
+
+def run_mcp_command(ns, command=None, print_fn=print, open_browser=None):
+    """Dispatch a parsed `nexvora mcp ...` namespace; returns an exit code.
+
+    `command` is the server command split off at `--` by main() for
+    `mcp add`; when None the add subparser's REMAINDER value is used.
+    """
+    if ns.action in ("login", "logout"):
+        return run_mcp_auth_command(
+            ns.action, ns.server, cwd=ns.cwd, print_fn=print_fn,
+            open_browser=(lambda url: None)
+            if getattr(ns, "no_browser", False) else open_browser)
+    if ns.action == "add":
+        cmd = command if command is not None else getattr(ns, "command", None)
+        if command is None:
+            # Without an explicit `--`, argparse's REMAINDER swallows
+            # an add flag placed after the name into the command;
+            # refuse rather than writing a broken command line.
+            for item in cmd or []:
+                if item in _MCP_ADD_FLAGS:
+                    print_fn("error: mcp add: %s must come before the "
+                             "server command — use `nexvora mcp add %s "
+                             "[options] -- <command...>`"
+                             % (item, ns.name))
+                    return 2
+        try:
+            env = _parse_mcp_key_values(ns.env, "--env")
+            headers = _parse_mcp_header_values(ns.headers)
+        except ToolError as e:
+            print_fn("error: %s" % e)
+            return 2
+        return run_mcp_add(ns.name, cmd, url=ns.url,
+                           transport=ns.transport, env=env,
+                           headers=headers, timeout=ns.timeout,
+                           main_config=ns.main_config, force=ns.force,
+                           cwd=ns.cwd, print_fn=print_fn)
+    if ns.action == "list":
+        return run_mcp_list(cwd=ns.cwd, as_json=ns.json, print_fn=print_fn)
+    if ns.action == "get":
+        return run_mcp_get(ns.name, cwd=ns.cwd, print_fn=print_fn)
+    if ns.action == "remove":
+        return run_mcp_remove(ns.name, cwd=ns.cwd, print_fn=print_fn)
+    _build_mcp_parser().print_help()
+    return 2
 
 
 
@@ -10353,6 +10628,134 @@ def _config_value_summary(value):
     return type(value).__name__
 
 
+def _validate_mcp_server_entries(servers, path, key="mcp_servers"):
+    """Validate a mapping of MCP server names to server objects.
+
+    Shared by .nexvora.json ("mcp_servers") and .mcp.json
+    ("mcpServers", issue #66). Returns (warnings, errors) in the
+    same format as validate_config_data.
+    """
+    warnings = []
+    errors = []
+
+    def error(k, expected, value):
+        errors.append("%s: %s: expected %s, got %s"
+                      % (path, k, expected, _config_value_summary(value)))
+
+    if not isinstance(servers, dict):
+        error(key, "an object mapping server names to server objects",
+              servers)
+        return warnings, errors
+    for name, server in servers.items():
+        prefix = "%s.%s" % (key, name)
+        if not isinstance(server, dict):
+            error(prefix, "an object with command or url, env, "
+                   "headers and timeout", server)
+            continue
+        unknown_server = sorted(set(server) - {
+            "command", "env", "timeout", "url", "transport",
+            "headers", "oauth"})
+        if unknown_server:
+            warnings.append("%s: %s: unknown key(s): %s"
+                            % (path, prefix, ", ".join(unknown_server)))
+        command = server.get("command")
+        url = server.get("url")
+        if command and url:
+            error(prefix, "command and url are mutually exclusive "
+                  "— use one transport", server)
+        elif command:
+            if not isinstance(command, list) or not command or any(
+                    not isinstance(item, str) or not item.strip()
+                    for item in command):
+                error(prefix + ".command",
+                      "a non-empty array of command strings", command)
+        elif url:
+            if not isinstance(url, str) or not re.match(
+                    r"^https?://", url):
+                error(prefix + ".url", "an http(s) URL", url)
+            transport = server.get("transport", "streamable-http")
+            if transport not in MCP_HTTP_TRANSPORTS:
+                error(prefix + ".transport",
+                      '"streamable-http" or "sse"', transport)
+            headers = server.get("headers", {})
+            if not isinstance(headers, dict) or any(
+                    not isinstance(k, str) or not isinstance(v, str)
+                    for k, v in headers.items()):
+                error(prefix + ".headers",
+                      "an object mapping names to string values",
+                      headers)
+            if "oauth" in server:
+                oauth = server["oauth"]
+                if not isinstance(oauth, dict):
+                    error(prefix + ".oauth",
+                          "an object with client_id, "
+                          "authorization_url and token_url", oauth)
+                else:
+                    unknown_oauth = sorted(set(oauth) - {
+                        "client_id", "authorization_url",
+                        "token_url", "scope", "client_secret_env",
+                        "redirect_port"})
+                    if unknown_oauth:
+                        warnings.append(
+                            "%s: %s.oauth: unknown key(s): %s"
+                            % (path, prefix,
+                               ", ".join(unknown_oauth)))
+                    for key in ("client_id", "authorization_url",
+                                "token_url"):
+                        value = oauth.get(key)
+                        if not isinstance(value, str) or not value.strip():
+                            error(prefix + ".oauth." + key,
+                                  "a non-empty string", value)
+                    for key in ("authorization_url", "token_url"):
+                        value = oauth.get(key)
+                        if isinstance(value, str) and value.strip() \
+                                and not re.match(r"^https?://", value):
+                            error(prefix + ".oauth." + key,
+                                  "an http(s) URL", value)
+                    if "scope" in oauth and not isinstance(
+                            oauth["scope"], str):
+                        error(prefix + ".oauth.scope", "a string",
+                              oauth["scope"])
+                    if "client_secret_env" in oauth and not (
+                            isinstance(oauth["client_secret_env"], str)
+                            and _ENV_NAME_RE.match(
+                                oauth["client_secret_env"])):
+                        error(prefix + ".oauth.client_secret_env",
+                              "an environment variable name",
+                              oauth["client_secret_env"])
+                    if "redirect_port" in oauth:
+                        port = oauth["redirect_port"]
+                        if isinstance(port, bool) or not isinstance(
+                                port, int) or not 0 <= port <= 65535:
+                            error(prefix + ".oauth.redirect_port",
+                                  "an integer port 0-65535", port)
+                    if isinstance(headers, dict) and any(
+                            k.lower() == "authorization"
+                            for k in headers):
+                        error(prefix,
+                              "oauth and an Authorization header "
+                              "are mutually exclusive — use one",
+                              server)
+        else:
+            error(prefix, "an object with command or url", server)
+        if command and "oauth" in server:
+            error(prefix + ".oauth",
+                  "oauth only applies to remote (url) servers",
+                  server["oauth"])
+        env = server.get("env", {})
+        if not isinstance(env, dict) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in env.items()):
+            error(prefix + ".env",
+                  "an object mapping names to string values", env)
+        if "timeout" in server:
+            timeout = server["timeout"]
+            if isinstance(timeout, bool) or not isinstance(
+                    timeout, (int, float)) or timeout <= 0:
+                error(prefix + ".timeout", "a positive number", timeout)
+    return warnings, errors
+
+
 def validate_config_data(data, path=".nexvora.json"):
     """Validate parsed config data. Returns (warnings, errors)."""
     warnings = []
@@ -10455,118 +10858,10 @@ def validate_config_data(data, path=".nexvora.json"):
                     error("hooks.%s" % name, "a non-empty command string",
                           command)
     if "mcp_servers" in data:
-        value = data["mcp_servers"]
-        if not isinstance(value, dict):
-            error("mcp_servers",
-                  "an object mapping server names to server objects", value)
-        else:
-            for name, server in value.items():
-                prefix = "mcp_servers.%s" % name
-                if not isinstance(server, dict):
-                    error(prefix, "an object with command or url, env, "
-                           "headers and timeout", server)
-                    continue
-                unknown_server = sorted(set(server) - {
-                    "command", "env", "timeout", "url", "transport",
-                    "headers", "oauth"})
-                if unknown_server:
-                    warnings.append("%s: %s: unknown key(s): %s"
-                                    % (path, prefix, ", ".join(unknown_server)))
-                command = server.get("command")
-                url = server.get("url")
-                if command and url:
-                    error(prefix, "command and url are mutually exclusive "
-                          "— use one transport", server)
-                elif command:
-                    if not isinstance(command, list) or not command or any(
-                            not isinstance(item, str) or not item.strip()
-                            for item in command):
-                        error(prefix + ".command",
-                              "a non-empty array of command strings", command)
-                elif url:
-                    if not isinstance(url, str) or not re.match(
-                            r"^https?://", url):
-                        error(prefix + ".url", "an http(s) URL", url)
-                    transport = server.get("transport", "streamable-http")
-                    if transport not in MCP_HTTP_TRANSPORTS:
-                        error(prefix + ".transport",
-                              '"streamable-http" or "sse"', transport)
-                    headers = server.get("headers", {})
-                    if not isinstance(headers, dict) or any(
-                            not isinstance(k, str) or not isinstance(v, str)
-                            for k, v in headers.items()):
-                        error(prefix + ".headers",
-                              "an object mapping names to string values",
-                              headers)
-                    if "oauth" in server:
-                        oauth = server["oauth"]
-                        if not isinstance(oauth, dict):
-                            error(prefix + ".oauth",
-                                  "an object with client_id, "
-                                  "authorization_url and token_url", oauth)
-                        else:
-                            unknown_oauth = sorted(set(oauth) - {
-                                "client_id", "authorization_url",
-                                "token_url", "scope", "client_secret_env",
-                                "redirect_port"})
-                            if unknown_oauth:
-                                warnings.append(
-                                    "%s: %s.oauth: unknown key(s): %s"
-                                    % (path, prefix,
-                                       ", ".join(unknown_oauth)))
-                            for key in ("client_id", "authorization_url",
-                                        "token_url"):
-                                value = oauth.get(key)
-                                if not isinstance(value, str) or not value.strip():
-                                    error(prefix + ".oauth." + key,
-                                          "a non-empty string", value)
-                            for key in ("authorization_url", "token_url"):
-                                value = oauth.get(key)
-                                if isinstance(value, str) and value.strip() \
-                                        and not re.match(r"^https?://", value):
-                                    error(prefix + ".oauth." + key,
-                                          "an http(s) URL", value)
-                            if "scope" in oauth and not isinstance(
-                                    oauth["scope"], str):
-                                error(prefix + ".oauth.scope", "a string",
-                                      oauth["scope"])
-                            if "client_secret_env" in oauth and not (
-                                    isinstance(oauth["client_secret_env"], str)
-                                    and _ENV_NAME_RE.match(
-                                        oauth["client_secret_env"])):
-                                error(prefix + ".oauth.client_secret_env",
-                                      "an environment variable name",
-                                      oauth["client_secret_env"])
-                            if "redirect_port" in oauth:
-                                port = oauth["redirect_port"]
-                                if isinstance(port, bool) or not isinstance(
-                                        port, int) or not 0 <= port <= 65535:
-                                    error(prefix + ".oauth.redirect_port",
-                                          "an integer port 0-65535", port)
-                            if isinstance(headers, dict) and any(
-                                    k.lower() == "authorization"
-                                    for k in headers):
-                                error(prefix,
-                                      "oauth and an Authorization header "
-                                      "are mutually exclusive — use one",
-                                      server)
-                else:
-                    error(prefix, "an object with command or url", server)
-                if command and "oauth" in server:
-                    error(prefix + ".oauth",
-                          "oauth only applies to remote (url) servers",
-                          server["oauth"])
-                env = server.get("env", {})
-                if not isinstance(env, dict) or any(
-                        not isinstance(k, str) or not isinstance(v, str)
-                        for k, v in env.items()):
-                    error(prefix + ".env",
-                          "an object mapping names to string values", env)
-                if "timeout" in server:
-                    timeout = server["timeout"]
-                    if isinstance(timeout, bool) or not isinstance(
-                            timeout, (int, float)) or timeout <= 0:
-                        error(prefix + ".timeout", "a positive number", timeout)
+        server_warnings, server_errors = _validate_mcp_server_entries(
+            data["mcp_servers"], path)
+        warnings.extend(server_warnings)
+        errors.extend(server_errors)
     return warnings, errors
 
 
@@ -10588,14 +10883,115 @@ def load_config(root):
     """Read and validate <root>/.nexvora.json if present.
 
     Unknown keys warn. Malformed values raise ToolError before any
-    provider or MCP startup can begin.
+    provider or MCP startup can begin. MCP servers from a project
+    .mcp.json are merged in (issue #66; see load_merged_mcp_servers)
+    with environment variables expanded, so the returned config is
+    the effective server list.
     """
     _, data, warnings, errors = _read_config_file(root)
     for warning in warnings:
         print("warning: %s" % warning, file=sys.stderr)
     if errors:
         raise ToolError("invalid config:\n" + "\n".join(errors))
-    return {k: v for k, v in data.items() if k in CONFIG_KEYS}
+    config = {k: v for k, v in data.items() if k in CONFIG_KEYS}
+    servers, _sources, mcp_warnings, mcp_errors = \
+        load_merged_mcp_servers(root)
+    for warning in mcp_warnings:
+        print("warning: %s" % warning, file=sys.stderr)
+    for error in mcp_errors:
+        # A broken shared file must not brick the session; it is
+        # ignored here and reported by `nexvora config validate`.
+        print("warning: .mcp.json ignored: %s" % error, file=sys.stderr)
+    if servers:
+        config["mcp_servers"] = {
+            name: _expand_mcp_server_config(cfg)
+            for name, cfg in servers.items()}
+    return config
+
+
+def _read_mcp_project_file(root):
+    """Read <root>/.mcp.json if present (issue #66).
+
+    Returns (path, servers, warnings, errors). The ecosystem format
+    is {"mcpServers": {...}} with the same per-server shape as
+    "mcp_servers" in .nexvora.json; "mcp_servers" is accepted as an
+    alias key, with "mcpServers" winning when both are present. On
+    any error the servers are empty — the caller decides whether a
+    broken shared file fails or is ignored.
+    """
+    p = Path(root) / ".mcp.json"
+    if not p.is_file():
+        return p, {}, [], []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        return p, {}, [], ["%s: expected valid JSON: %s" % (p, e)]
+    except OSError as e:
+        return p, {}, [], ["%s: expected a readable JSON object: %s" % (p, e)]
+    if not isinstance(data, dict):
+        return p, {}, [], ["%s: expected a JSON object at the top level, "
+                           "got %s" % (p, _config_value_summary(data))]
+    warnings = []
+    unknown = sorted(set(data) - {"mcpServers", "mcp_servers"})
+    if unknown:
+        warnings.append("%s: unknown top-level key(s): %s"
+                        % (p, ", ".join(unknown)))
+    if "mcpServers" in data:
+        servers = data["mcpServers"]
+        key = "mcpServers"
+    else:
+        servers = data.get("mcp_servers", {})
+        key = "mcp_servers"
+    server_warnings, errors = _validate_mcp_server_entries(
+        servers, p, key)
+    warnings.extend(server_warnings)
+    if errors:
+        return p, {}, warnings, errors
+    return p, servers, warnings, errors
+
+
+def load_merged_mcp_servers(root):
+    """Merged MCP server entries from .mcp.json and .nexvora.json.
+
+    Returns (servers, sources, warnings, errors): servers maps name
+    to the raw (unexpanded) entry, sources maps name to the file it
+    came from (".mcp.json" or ".nexvora.json"). Precedence: a name
+    declared in .nexvora.json wins over the same name in .mcp.json —
+    the main config is the explicit override, the shared project
+    file is the default. A malformed .mcp.json contributes no
+    servers; its errors are returned for the caller to report.
+    """
+    _, main_data, _main_warnings, _main_errors = _read_config_file(root)
+    _path, file_servers, warnings, errors = _read_mcp_project_file(root)
+    servers = dict(file_servers)
+    sources = {name: ".mcp.json" for name in file_servers}
+    main_servers = (main_data or {}).get("mcp_servers") or {}
+    for name, entry in main_servers.items():
+        servers[name] = entry
+        sources[name] = ".nexvora.json"
+    return servers, sources, warnings, errors
+
+
+def _expand_mcp_server_config(cfg):
+    """Expand $VAR / ${VAR} in one server entry (issue #66).
+
+    Applies to the command, the URL, header values and env values —
+    the fields a shared .mcp.json uses to reference the machine's
+    environment. Unset variables are left as-is (expandvars never
+    invents a value), so a missing variable surfaces as the server's
+    own startup error, not a silent empty string.
+    """
+    expanded = dict(cfg)
+    if isinstance(cfg.get("command"), list):
+        expanded["command"] = [os.path.expandvars(item)
+                               for item in cfg["command"]]
+    if isinstance(cfg.get("url"), str):
+        expanded["url"] = os.path.expandvars(cfg["url"])
+    for key in ("headers", "env"):
+        if isinstance(cfg.get(key), dict):
+            expanded[key] = {k: os.path.expandvars(v)
+                             for k, v in cfg[key].items()}
+    return expanded
 
 
 # --------------------------------------------------------------------------
@@ -10682,14 +11078,16 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
     """
     checks = []
     path, config, warnings, errors = _read_config_file(ctx.root)
-    if errors:
+    _mcp_path, _mcp_servers, mcp_warnings, mcp_errors = \
+        _read_mcp_project_file(ctx.root)
+    if mcp_errors or errors:
         checks.append({"name": "Config", "status": "fail",
-                       "detail": "; ".join(errors),
-                       "fix": "fix .nexvora.json — `nexvora config validate` "
-                              "shows the same errors"})
-    elif warnings:
+                       "detail": "; ".join(mcp_errors + errors),
+                       "fix": "fix the config file — `nexvora config "
+                              "validate` shows the same errors"})
+    elif warnings or mcp_warnings:
         checks.append({"name": "Config", "status": "warn",
-                       "detail": "; ".join(warnings),
+                       "detail": "; ".join(warnings + mcp_warnings),
                        "fix": "remove the unknown keys from .nexvora.json"})
     elif path.is_file():
         checks.append({"name": "Config", "status": "pass",
@@ -10744,7 +11142,9 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
             checks.append({"name": "Endpoint", "status": status,
                            "detail": detail, "fix": fix})
 
-    mcp_config = (config or {}).get("mcp_servers") or {}
+    # Merged servers (issue #66): .mcp.json entries count too, and
+    # .nexvora.json wins a name clash — the same list main() starts.
+    mcp_config, _mcp_sources, _w, _e = load_merged_mcp_servers(ctx.root)
     if not mcp_config:
         checks.append({"name": "MCP servers", "status": "pass",
                        "detail": "no MCP servers configured", "fix": None})
@@ -10753,7 +11153,11 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
         if mcp_servers is None:
             # The `nexvora doctor` path: connect here, report, shut down.
             live = connect_mcp_servers(
-                config, print_fn=lambda *a: None, results=results,
+                {**(config or {}),
+                 "mcp_servers": {
+                     name: _expand_mcp_server_config(cfg)
+                     for name, cfg in mcp_config.items()}},
+                print_fn=lambda *a: None, results=results,
                 no_network=bool(getattr(ctx, "no_network", False)),
                 shell_env_allowlist=getattr(ctx, "shell_env_allowlist",
                                             None))
@@ -10788,8 +11192,9 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                                                           r["detail"])
                                               for r in failed),
                            "fix": "check each server's command or url in "
-                                  ".nexvora.json; a server that fails to "
-                                  "start is reported at startup and skipped"})
+                                  ".nexvora.json or .mcp.json; a server that "
+                                  "fails to start is reported at startup and "
+                                  "skipped"})
         elif skipped:
             checks.append({"name": "MCP servers", "status": "skip",
                            "detail": "; ".join("%s: %s" % (r["name"],
@@ -10869,6 +11274,7 @@ def run_doctor_command(cwd, print_fn=print):
 REPL_COMMANDS = [
     ("/help", "list all REPL commands with one-line descriptions"),
     ("/doctor", "show provider, model and setup diagnostics"),
+    ("/mcp", "list MCP servers and their connection status"),
     ("/clear", "forget the conversation (memory file and skills re-applied)"),
     ("/model [name]", "show the current model (local presets also list "
                       "discovered models), or switch to a named model"),
@@ -10988,6 +11394,42 @@ class ReplSession:
         self.token_budget_warn_threshold = token_budget_warn_threshold
 
 
+def format_mcp_status(ctx):
+    """One line per configured MCP server and its connection status.
+
+    A connected server reports its tool/resource/prompt counts; a
+    configured server that is not in ctx.mcp_servers failed to start
+    (or was skipped) — the startup warnings said why. Servers come
+    from the merged .mcp.json + .nexvora.json view (issue #66), so a
+    server added to either file shows up here.
+    """
+    servers, sources, _warnings, errors = load_merged_mcp_servers(ctx.root)
+    lines = []
+    for error in errors:
+        lines.append("warning: .mcp.json ignored: %s" % error)
+    if not servers:
+        lines.append("No MCP servers configured (add one with "
+                     "`nexvora mcp add <name> ...`).")
+        return "\n".join(lines)
+    live = {s.name: s for s in getattr(ctx, "mcp_servers", None) or []}
+    for name in sorted(servers):
+        cfg = servers[name]
+        transport = _describe_mcp_server(cfg)
+        if name in live:
+            server = live[name]
+            detail = "%d tool(s)" % len(getattr(server, "tools", []) or [])
+            if getattr(server, "resources", None):
+                detail += ", %d resource(s)" % len(server.resources)
+            if getattr(server, "prompts", None):
+                detail += ", %d prompt(s)" % len(server.prompts)
+            lines.append("- %s: connected, %s (%s; %s)"
+                         % (name, detail, transport, sources[name]))
+        else:
+            lines.append("- %s: not connected (%s; %s)"
+                         % (name, transport, sources[name]))
+    return "\n".join(lines)
+
+
 def handle_repl_command(line, session, input_fn=None):
     """Handle one slash command from the interactive REPL.
 
@@ -11060,6 +11502,9 @@ def handle_repl_command(line, session, input_fn=None):
                 ctx, provider=provider,
                 mcp_servers=getattr(ctx, "mcp_servers", None))):
             print(check_line)
+        return True
+    if line == "/mcp":
+        print(format_mcp_status(ctx))
         return True
     if line == "/skills":
         if ctx.skills:
@@ -11348,18 +11793,26 @@ def run_rewind(ctx, session_name, checkpoint_arg, input_fn=None,
 
 
 def validate_config(root):
-    """Validate .nexvora.json without starting a session."""
+    """Validate .nexvora.json (and a project .mcp.json, when present)
+    without starting a session."""
     p, _, warnings, errors = _read_config_file(root)
+    mcp_path, _servers, mcp_warnings, mcp_errors = \
+        _read_mcp_project_file(root)
+    warnings = warnings + mcp_warnings
+    errors = errors + mcp_errors
     for warning in warnings:
         print("warning: %s" % warning, file=sys.stderr)
     if errors:
         for error in errors:
             print("error: %s" % error, file=sys.stderr)
         return 2
-    if not p.is_file():
+    if not p.is_file() and not mcp_path.is_file():
         print("No config file found at %s; defaults are valid." % p)
     else:
-        print("Config is valid: %s" % p)
+        if p.is_file():
+            print("Config is valid: %s" % p)
+        if mcp_path.is_file():
+            print("Project MCP file is valid: %s" % mcp_path)
     return 0
 
 
@@ -11417,23 +11870,99 @@ def _build_doctor_parser():
     return doctor_ap
 
 
+def _add_mcp_add_options(parser):
+    """Options shared by `nexvora mcp add` in both its parsers."""
+    parser.add_argument("name", help="MCP server name")
+    parser.add_argument("--url", default=None, metavar="URL",
+                        help="remote server URL instead of a stdio command")
+    parser.add_argument("--transport", default=None,
+                        choices=("streamable-http", "sse"),
+                        help="remote transport (default: streamable-http)")
+    parser.add_argument("--env", action="append", default=[],
+                        metavar="KEY=VALUE",
+                        help="environment variable for a stdio server "
+                             "(repeatable)")
+    parser.add_argument("--header", action="append", default=[],
+                        dest="headers", metavar="Name: value",
+                        help="HTTP header for a remote server (repeatable)")
+    parser.add_argument("--timeout", type=float, default=None,
+                        metavar="SECONDS",
+                        help="per-call timeout in seconds")
+    parser.add_argument("--main-config", action="store_true",
+                        help="write to .nexvora.json instead of .mcp.json")
+    parser.add_argument("--force", action="store_true",
+                        help="replace an existing entry with the same name")
+    parser.add_argument("--cwd", default=".",
+                        help="project root (default: current directory)")
+    return parser
+
+
+def _build_mcp_add_parser():
+    """Standalone `nexvora mcp add` parser (no command positional).
+
+    main() splits the server command off at `--` before parsing, so
+    add options can come before or after the name; this parser handles
+    the head. The subparser in _build_mcp_parser covers the same
+    options for --help and for the --cwd-first form.
+    """
+    add_ap = argparse.ArgumentParser(
+        prog="nexvora mcp add",
+        description="Add an MCP server to the project .mcp.json "
+                    "(--main-config writes to .nexvora.json instead). "
+                    "Give a stdio command after --, or --url for a "
+                    "remote server.")
+    add_ap.set_defaults(action="add")
+    return _add_mcp_add_options(add_ap)
+
+
 def _build_mcp_parser():
     mcp_ap = argparse.ArgumentParser(
         prog="nexvora mcp",
-        description="Log in to (or out of) a remote MCP server that "
-                    "uses OAuth. Login runs the authorisation-code "
-                    "flow in your browser and stores the token in "
+        description="Manage MCP servers: add, list, inspect and remove "
+                    "server entries, or log in to (or out of) a remote "
+                    "server that uses OAuth. Added servers go to the "
+                    "project .mcp.json by default (see `nexvora mcp "
+                    "add --help`); login stores its token in "
                     "~/.nexvora/credentials.json (never in project "
                     "config); logout removes the stored token.")
-    mcp_ap.add_argument("action", choices=("login", "logout"),
-                        help="login or logout")
-    mcp_ap.add_argument("server",
-                        help="MCP server name from .nexvora.json")
     mcp_ap.add_argument("--cwd", default=".",
                         help="project root (default: current directory)")
-    mcp_ap.add_argument("--no-browser", action="store_true",
-                        help="print the authorisation URL instead of "
-                             "opening a browser (login only)")
+    sub = mcp_ap.add_subparsers(dest="action", metavar="COMMAND")
+    add_ap = sub.add_parser(
+        "add",
+        help="add an MCP server to .mcp.json (--main-config: .nexvora.json)")
+    _add_mcp_add_options(add_ap)
+    add_ap.add_argument("command", nargs=argparse.REMAINDER,
+                        help="server command after --, e.g. "
+                             "-- npx -y some-mcp-server")
+    list_ap = sub.add_parser("list", help="list configured MCP servers")
+    list_ap.add_argument("--json", action="store_true",
+                         help="print the merged servers as JSON")
+    list_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    get_ap = sub.add_parser("get", help="show one MCP server's entry")
+    get_ap.add_argument("name", help="MCP server name")
+    get_ap.add_argument("--cwd", default=".",
+                        help="project root (default: current directory)")
+    remove_ap = sub.add_parser("remove", help="remove an MCP server")
+    remove_ap.add_argument("name", help="MCP server name")
+    remove_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    login_ap = sub.add_parser(
+        "login", help="OAuth login for a remote MCP server")
+    login_ap.add_argument("server",
+                          help="MCP server name from .nexvora.json")
+    login_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    login_ap.add_argument("--no-browser", action="store_true",
+                          help="print the authorisation URL instead of "
+                               "opening a browser (login only)")
+    logout_ap = sub.add_parser(
+        "logout", help="remove a remote MCP server's stored OAuth token")
+    logout_ap.add_argument("server",
+                           help="MCP server name from .nexvora.json")
+    logout_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
     return mcp_ap
 
 
@@ -12267,10 +12796,27 @@ def main(argv=None):
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)
     if args[:1] == ["mcp"]:
-        mcp_ns = _build_mcp_parser().parse_args(args[1:])
-        return run_mcp_auth_command(
-            mcp_ns.action, mcp_ns.server, cwd=mcp_ns.cwd,
-            open_browser=(lambda url: None) if mcp_ns.no_browser else None)
+        rest = args[1:]
+        if rest[:1] == ["add"]:
+            # `mcp add` takes the server command after `--`; split it
+            # off before argparse sees it, so add options can come
+            # before or after the name (REMAINDER would otherwise
+            # swallow an option placed after the name into the
+            # command). Without `--` the subparser's REMAINDER still
+            # takes the command, and run_mcp_command refuses any add
+            # flag it swallowed.
+            if "--" in rest:
+                sep = rest.index("--")
+                command, head = rest[sep + 1:], rest[:sep]
+            else:
+                command, head = None, rest
+            add_ns = _build_mcp_add_parser().parse_args(head[1:])
+            return run_mcp_command(add_ns, command=command)
+        if not rest:
+            _build_mcp_parser().print_help()
+            return 2
+        mcp_ns = _build_mcp_parser().parse_args(rest)
+        return run_mcp_command(mcp_ns)
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)

@@ -5413,6 +5413,294 @@ class TestMcpOAuth(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+class TestMcpManagement(unittest.TestCase):
+    """MCP server management (issue #66): `mcp add/list/remove/get`,
+    project .mcp.json loading with precedence vs .nexvora.json,
+    environment-variable expansion, and /mcp in the REPL."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-mgmt-")
+        self.out = []
+        self.ctx = la.Context(self.tmp, input_fn=lambda prompt: "y",
+                              print_fn=self.out.append)
+        self.servers = []
+
+    def tearDown(self):
+        for srv in self.servers:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        del la.DYNAMIC_TOOLS[:]
+        la.MCP_DISPATCH.clear()
+        la.MCP_RESOURCE_DISPATCH.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fake(self):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_mcp_server.py")
+
+    def _mcp(self, *argv):
+        """Run `nexvora mcp ... --cwd <tmp>` and capture stdout."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["mcp"] + list(argv) + ["--cwd", self.tmp])
+        return rc, out.getvalue()
+
+    def _mcp_add(self, *argv):
+        """Run `nexvora mcp add ... --cwd <tmp>`; --cwd goes before
+        the server command so the add parser sees it (anything after
+        `--` is the server command)."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["mcp", "add", "--cwd", self.tmp] + list(argv))
+        return rc, out.getvalue()
+
+    def _write(self, name, data):
+        Path(self.tmp, name).write_text(json.dumps(data), encoding="utf-8")
+
+    def _read_mcp_json(self):
+        return json.loads(Path(self.tmp, ".mcp.json").read_text(
+            encoding="utf-8"))
+
+    def test_add_list_remove_round_trip(self):
+        rc, out = self._mcp_add("docs", "--", "npx", "-y",
+                                "some-mcp-server")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added to .mcp.json", out)
+        self.assertEqual(self._read_mcp_json(), {
+            "mcpServers": {"docs": {"command": ["npx", "-y",
+                                                "some-mcp-server"]}}})
+        rc, out = self._mcp("list")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("- docs (.mcp.json): stdio: npx -y some-mcp-server",
+                      out)
+        rc, out = self._mcp("get", "docs")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MCP 'docs' (.mcp.json):", out)
+        self.assertIn("some-mcp-server", out)
+        rc, out = self._mcp("remove", "docs")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("removed from .mcp.json", out)
+        self.assertEqual(self._read_mcp_json(), {"mcpServers": {}})
+        rc, out = self._mcp("list")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("No MCP servers configured", out)
+
+    def test_add_remote_server_with_options(self):
+        rc, out = self._mcp_add(
+            "remote", "--url", "https://mcp.example.com/mcp",
+            "--transport", "sse", "--header", "X-Api-Key: sekrit",
+            "--env", "FOO=bar", "--timeout", "30")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._read_mcp_json(), {
+            "mcpServers": {"remote": {
+                "url": "https://mcp.example.com/mcp",
+                "transport": "sse",
+                "headers": {"X-Api-Key": "sekrit"},
+                "env": {"FOO": "bar"}, "timeout": 30.0}}})
+        rc, out = self._mcp("list")
+        self.assertIn("- remote (.mcp.json): remote "
+                      "https://mcp.example.com/mcp (sse)", out)
+
+    def test_add_refuses_duplicate_without_force(self):
+        self.assertEqual(self._mcp_add("docs", "--", "npx", "-y", "a")[0], 0)
+        rc, out = self._mcp_add("docs", "--", "npx", "-y", "b")
+        self.assertEqual(rc, 2)
+        self.assertIn("already exists in .mcp.json", out)
+        self.assertEqual(self._read_mcp_json()["mcpServers"]["docs"],
+                         {"command": ["npx", "-y", "a"]})
+        rc, out = self._mcp_add("docs", "--force", "--", "npx", "-y", "b")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._read_mcp_json()["mcpServers"]["docs"],
+                         {"command": ["npx", "-y", "b"]})
+
+    def test_add_to_main_config_and_remove_from_both(self):
+        rc, out = self._mcp_add("main", "--main-config", "--",
+                                "npx", "-y", "main-server")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added to .nexvora.json", out)
+        self.assertEqual(json.loads(
+            Path(self.tmp, ".nexvora.json").read_text(encoding="utf-8")),
+            {"mcp_servers": {"main": {"command": ["npx", "-y",
+                                                  "main-server"]}}})
+        rc, out = self._mcp("list")
+        self.assertIn("- main (.nexvora.json): stdio: npx -y main-server",
+                      out)
+        rc, out = self._mcp("remove", "main")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("removed from .nexvora.json", out)
+
+    def test_add_validates_before_writing(self):
+        rc, out = self._mcp_add("bad", "--url", "ftp://example.com/x")
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".mcp.json")))
+        rc, out = self._mcp_add("bad", "--env", "NOEQUALS", "--", "true")
+        self.assertEqual(rc, 2)
+        self.assertIn("KEY=VALUE", out)
+        rc, out = self._mcp_add("bad")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs a server command", out)
+        rc, out = self._mcp_add("bad", "--url", "https://example.com/mcp",
+                                "--", "true")
+        self.assertEqual(rc, 2)
+        self.assertIn("not both", out)
+
+    def test_unknown_server_errors(self):
+        rc, out = self._mcp("get", "nope")
+        self.assertEqual(rc, 2)
+        self.assertIn("no MCP server named 'nope'", out)
+        rc, out = self._mcp("remove", "nope")
+        self.assertEqual(rc, 2)
+        self.assertIn("no MCP server named 'nope'", out)
+
+    def test_list_json(self):
+        self._mcp_add("docs", "--", "npx", "-y", "some-mcp-server")
+        rc, out = self._mcp("list", "--json")
+        self.assertEqual(rc, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data["servers"]["docs"],
+                         {"command": ["npx", "-y", "some-mcp-server"]})
+        self.assertEqual(data["sources"]["docs"], ".mcp.json")
+
+    def test_mcp_json_precedence(self):
+        # Same name in both files: .nexvora.json wins; each file's
+        # unique names still load.
+        self._write(".mcp.json", {"mcpServers": {
+            "shared": {"command": ["file-version"]},
+            "file-only": {"command": ["from-file"]}}})
+        self._write(".nexvora.json", {"mcp_servers": {
+            "shared": {"command": ["main-version"]},
+            "main-only": {"command": ["from-main"]}}})
+        servers, sources, warnings, errors = la.load_merged_mcp_servers(
+            self.tmp)
+        self.assertEqual(errors, [])
+        self.assertEqual(servers["shared"], {"command": ["main-version"]})
+        self.assertEqual(servers["file-only"], {"command": ["from-file"]})
+        self.assertEqual(servers["main-only"], {"command": ["from-main"]})
+        self.assertEqual(sources["shared"], ".nexvora.json")
+        self.assertEqual(sources["file-only"], ".mcp.json")
+        config = la.load_config(self.tmp)
+        self.assertEqual(config["mcp_servers"]["shared"],
+                         {"command": ["main-version"]})
+        # The merged servers connect (issue #66: .mcp.json is loaded).
+        self.servers = la.connect_mcp_servers(
+            {"mcp_servers": {"file-only": {"command": [sys.executable,
+                                                       self._fake()]}}},
+            print_fn=lambda *a: None)
+        self.assertEqual(len(self.servers), 1)
+
+    def test_mcp_json_alias_key(self):
+        self._write(".mcp.json", {"mcp_servers": {
+            "alias": {"command": ["echo", "hi"]}}})
+        servers, sources, _w, errors = la.load_merged_mcp_servers(self.tmp)
+        self.assertEqual(errors, [])
+        self.assertIn("alias", servers)
+        self.assertEqual(sources["alias"], ".mcp.json")
+
+    def test_env_var_expansion(self):
+        self._write(".mcp.json", {"mcpServers": {
+            "exp": {"command": ["$NEXVORA_MCP_TEST_BIN", "${NEXVORA_MCP_TEST_ARG}",
+                                "$NEXVORA_MCP_TEST_MISSING_XYZ"],
+                    "env": {"KEY": "$NEXVORA_MCP_TEST_BIN"}}}})
+        with patch.dict(os.environ, {"NEXVORA_MCP_TEST_BIN": "/bin/echo",
+                                     "NEXVORA_MCP_TEST_ARG": "--flag"}):
+            config = la.load_config(self.tmp)
+        entry = config["mcp_servers"]["exp"]
+        self.assertEqual(entry["command"],
+                         ["/bin/echo", "--flag",
+                          "$NEXVORA_MCP_TEST_MISSING_XYZ"])
+        self.assertEqual(entry["env"], {"KEY": "/bin/echo"})
+        # The raw file is untouched — expansion happens at load time.
+        self.assertIn("$NEXVORA_MCP_TEST_BIN",
+                      self._read_mcp_json()["mcpServers"]["exp"]["command"][0])
+
+    def test_env_var_expansion_in_url(self):
+        self._write(".mcp.json", {"mcpServers": {
+            "remote": {"url": "https://${NEXVORA_MCP_TEST_HOST}/mcp"}}})
+        with patch.dict(os.environ,
+                        {"NEXVORA_MCP_TEST_HOST": "example.test"}):
+            config = la.load_config(self.tmp)
+        self.assertEqual(config["mcp_servers"]["remote"]["url"],
+                         "https://example.test/mcp")
+
+    def test_malformed_mcp_json_is_ignored_but_validate_fails(self):
+        self._write(".nexvora.json", {"mcp_servers": {
+            "main": {"command": ["echo", "hi"]}}})
+        Path(self.tmp, ".mcp.json").write_text("{not json", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            config = la.load_config(self.tmp)
+        self.assertEqual(config["mcp_servers"],
+                         {"main": {"command": ["echo", "hi"]}})
+        self.assertIn(".mcp.json ignored", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(la.validate_config(self.tmp), 2)
+        # A structurally invalid entry is reported the same way.
+        Path(self.tmp, ".mcp.json").write_text(json.dumps(
+            {"mcpServers": {"bad": {"command": ["x"],
+                                    "url": "https://example.com/mcp"}}}),
+            encoding="utf-8")
+        _p, _s, _w, errors = la._read_mcp_project_file(self.tmp)
+        self.assertTrue(any("mutually exclusive" in e for e in errors))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(la.validate_config(self.tmp), 2)
+
+    def test_validate_config_reports_mcp_json(self):
+        self._write(".mcp.json", {"mcpServers": {
+            "ok": {"command": ["echo", "hi"]}}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(la.validate_config(self.tmp), 0)
+        self.assertIn("Project MCP file is valid", out.getvalue())
+
+    def test_repl_mcp_command_shows_status(self):
+        self._write(".nexvora.json", {"mcp_servers": {
+            "fake": {"command": [sys.executable, self._fake()]},
+            "down": {"command": ["/nonexistent/binary-xyz"]}}})
+        self.servers = la.connect_mcp_servers(
+            la.load_config(self.tmp), print_fn=lambda *a: None)
+        self.assertEqual(len(self.servers), 1)
+        self.ctx.mcp_servers = self.servers
+        session = la.ReplSession(None, self.ctx, [], "system", {},
+                                 max_steps=5)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/mcp", session)
+        self.assertTrue(result)
+        text = out.getvalue()
+        self.assertIn("- fake: connected,", text)
+        self.assertIn("tool(s)", text)
+        self.assertIn("- down: not connected", text)
+        self.assertIn(".nexvora.json", text)
+        # /help lists the new command.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            la.handle_repl_command("/help", session)
+        self.assertIn("/mcp", out.getvalue())
+
+    def test_repl_mcp_command_with_no_servers(self):
+        session = la.ReplSession(None, self.ctx, [], "system", {},
+                                 max_steps=5)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = la.handle_repl_command("/mcp", session)
+        self.assertTrue(result)
+        self.assertIn("No MCP servers configured", out.getvalue())
+
+    def test_doctor_sees_mcp_json_servers(self):
+        self._write(".mcp.json", {"mcpServers": {
+            "fake": {"command": [sys.executable, self._fake()]}}})
+        self._write(".nexvora.json", {"provider": "ollama"})
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-x"}):
+            provider = la.make_provider("ollama")
+            checks = la.run_doctor_checks(self.ctx, provider=provider,
+                                          check_endpoint=False)
+        by_name = {c["name"]: c for c in checks}
+        self.assertEqual(by_name["MCP servers"]["status"], "pass")
+        self.assertIn("fake", by_name["MCP servers"]["detail"])
+
+
 class TestLifecycleHooks(unittest.TestCase):
     """Lifecycle hooks (issue #71): Pre/PostToolUse, UserPromptSubmit,
     Stop and SessionStart."""

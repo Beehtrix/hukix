@@ -16,6 +16,25 @@
   in the usage dict, session totals and exports) from the providers'
   `cache_read_input_tokens` / `cachedContentTokenCount` fields when
   reported. 11 new selftests (647 total).
+- MCP server management commands and a project `.mcp.json` (fixes
+  #66). `nexvora mcp add/list/remove/get` manages server entries
+  from the CLI instead of hand-editing config: `mcp add <name> --
+  <command...>` (or `--url` for a remote server, with `--transport`,
+  `--header`, `--env` and `--timeout`) writes to a shareable project
+  `.mcp.json` in the ecosystem `{"mcpServers": {...}}` format
+  (`--main-config` writes to `.nexvora.json` instead; `--force`
+  replaces a duplicate), `mcp list` shows every server with the file
+  it came from, `mcp get` shows one entry, and `mcp remove` deletes
+  it from whichever file defines it. Both files load at startup with
+  documented precedence — a name in `.nexvora.json` wins over the
+  same name in `.mcp.json` — and `$VAR` / `${VAR}` expand in server
+  commands, URLs, headers and env values when the servers load (an
+  unset variable is left as-is). `/mcp` in the REPL lists each
+  server's connection status with tool/resource/prompt counts, and a
+  malformed `.mcp.json` is warned about and ignored at startup while
+  `nexvora config validate` and `nexvora doctor` report its errors.
+  16 new selftests drive the add→list→remove round-trip, precedence
+  and env expansion (663 total).
 - MCP resources and prompts support (fixes #65). A connected MCP
   server's resources are listed and read through
   `mcp__<server>__list_resources` and `mcp__<server>__read_resource`

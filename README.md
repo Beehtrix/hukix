@@ -4,6 +4,9 @@
 
 # Hukix
 
+
+[![Sponsor Hukix](https://img.shields.io/badge/Sponsor-Hukix-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rootsiemen)
+
 **One prompt in — a complete, working, SEO-ready website or app out.**
 
 Hukix is a terminal coding agent (Claude Code-style) built around one

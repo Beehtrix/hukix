@@ -866,7 +866,8 @@ class Context:
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
                  shell_env_allowlist=None, no_network=False,
-                 interactive=False, small_model=None):
+                 interactive=False, small_model=None,
+                 fallback_providers=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -920,6 +921,10 @@ class Context:
         # outside the definition's allowed tools — enforcement lives in
         # the dispatcher, not in the prompt text alone.
         self.agent = None
+        # Ordered fallback providers (issue #15): tried in order when the
+        # primary provider fails with a fallbackable error. Sub-agents
+        # get none — a child failing fast is the existing behaviour.
+        self.fallback_providers = list(fallback_providers or [])
         # --system-prompt / --append-system-prompt overrides (None = default);
         # composed by build_system_prompt, preserved across /clear.
         self.system_prompt = system_prompt
@@ -7684,6 +7689,60 @@ def make_provider(provider_name=None, model=None):
         "for a local model with no key")
 
 
+# Failure classes that may fall back to the next configured model
+# (issue #15). Auth errors never fall back or retry: a bad key will not
+# fix itself on another model. Context-overflow is handled separately —
+# compact and retry once (see agent_turn). Backoff on rate-limit /
+# transient 5xx already happens inside _http_json before this point.
+_FALLBACKABLE_ERROR_KINDS = {"rate-limit", "model-not-found", "network",
+                             "unknown"}
+
+
+def _parse_fallback_models(entries, provider):
+    """Parse fallback_models config entries into (provider_name, model) pairs.
+
+    Each entry is "provider:model" or a bare model name (same provider as
+    the current one). Unparseable entries are dropped.
+    """
+    current = getattr(provider, "name", None) or ""
+    chain = []
+    for entry in entries or []:
+        entry = (entry or "").strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            name, _, model = entry.partition(":")
+            name, model = name.strip().lower(), model.strip()
+        else:
+            name, model = current, entry
+        if name and model:
+            chain.append((name, model))
+    return chain
+
+
+def _fallback_providers(entries, provider, warn_fn=None):
+    """Build the fallback provider chain from config entries (issue #15).
+
+    Entries that cannot be constructed (e.g. a missing API key) are
+    skipped with a visible warning instead of breaking startup.
+    """
+    chain = []
+    for name, model in _parse_fallback_models(entries, provider):
+        try:
+            chain.append(make_provider(name, model))
+        except ToolError as e:
+            if warn_fn is not None:
+                warn_fn("fallback model %s:%s skipped: %s"
+                        % (name, model, e))
+    return chain
+
+
+def _provider_label(provider):
+    """Short "provider/model" label for visible fallback logging."""
+    return "%s/%s" % (getattr(provider, "name", "?"),
+                      getattr(provider, "model", "?"))
+
+
 # --------------------------------------------------------------------------
 # Agent loop
 # --------------------------------------------------------------------------
@@ -7965,6 +8024,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     context-overflow (ProviderError kind "context-overflow"), which
     compacts the conversation and retries the call once instead of
     ending the turn at a dead end; that retry is not a stop.
+    Fallbackable failures (issue #15) switch to the next provider on
+    ``ctx.fallback_providers`` in order, logging the switch visibly;
+    auth errors never fall back.
 
     ``max_budget_usd`` (issue #41) is a hard spending cap for the
     session: when the estimated spend accumulated on
@@ -8044,13 +8106,15 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             snapshot(messages, user_text)
         # Issue #89: the model never sees a secret from the prompt or a
         # tool result -- the configured provider key included, even when it
-        # came from a connector rather than the environment.
-        _provider_key = getattr(provider, "api_key", None)
+        # came from a connector rather than the environment. The list grows
+        # when a fallback provider takes over mid-turn (issue #15).
+        _provider_keys = [getattr(provider, "api_key", None)]
         messages.append({"role": "user",
-                         "content": _redact_secrets(user_text, [_provider_key])})
+                         "content": _redact_secrets(user_text, _provider_keys)})
         warned_80 = False
         budget = _context_budget(provider)
         overflow_retried = False
+        fallback_index = 0
         if os.environ.get("NEXVORA_DEBUG"):
             print("context budget: %d tokens" % budget, file=sys.stderr)
         # Issue #40: stream-json turn_start, before the provider loop.
@@ -8137,6 +8201,27 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     ctx.print_fn("(context overflow — compacted the conversation "
                                  "and retrying; /compact shrinks it any time)")
                     continue
+                if e.kind in _FALLBACKABLE_ERROR_KINDS:
+                    chain = list(getattr(ctx, "fallback_providers", None) or [])
+                    if fallback_index < len(chain):
+                        nxt = chain[fallback_index]
+                        fallback_index += 1
+                        # Never switch models silently (issue #15): the
+                        # switch is printed, and the turn retries the step
+                        # on the next provider in the configured chain.
+                        # Auth errors never reach here — a bad key will not
+                        # fix itself on another model. A fallback continue
+                        # records no terminal result (issue #57): _record
+                        # stays the only exit path.
+                        ctx.print_fn("(provider %s failed: %s — falling back "
+                                     "to %s)"
+                                     % (_provider_label(provider), e.kind,
+                                        _provider_label(nxt)))
+                        provider = nxt
+                        ctx.provider = nxt
+                        budget = _context_budget(provider)
+                        _provider_keys.append(getattr(nxt, "api_key", None))
+                        continue
                 raise
             u = resp.get("usage") or {}
             usage_in += u.get("input", 0)
@@ -8198,12 +8283,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                     # it; tell the model exactly what was wrong and requery.
                     malformed.append(tc)
                     result = _redact_secrets(
-                        _malformed_call_message(tc), [_provider_key])
+                        _malformed_call_message(tc), _provider_keys)
                     debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
                 else:
                     ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
                     result = run_tool(ctx, tc["name"], tc["args"])
-                    result = _redact_secrets(result, [_provider_key])
+                    result = _redact_secrets(result, _provider_keys)
                     result = _bound_tool_output(ctx, tc["name"], result)
                 _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
                                   "id": tc["id"], "content": result})
@@ -8295,7 +8380,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold"}
+               "token_budget_warn_threshold", "fallback_models"}
 
 MEMORY_FILES = ("NEXVORA.md", "AGENTS.md", "CLAUDE.md")
 
@@ -10061,6 +10146,20 @@ def validate_config_data(data, path=".nexvora.json"):
         value = data["small_model"]
         if not isinstance(value, str) or not value.strip():
             error("small_model", "a non-empty string", value)
+    if "fallback_models" in data:
+        value = data["fallback_models"]
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) or not item.strip()
+                for item in value):
+            error("fallback_models", "an array of non-empty strings", value)
+        else:
+            for item in value:
+                if ":" in item:
+                    name = item.split(":", 1)[0].strip().lower()
+                    if name not in CONFIG_PROVIDERS:
+                        error("fallback_models",
+                              "entries like \"provider:model\" with a known "
+                              "provider, or a bare model name", item)
     for key in ("max_steps", "shell_timeout", "max_tool_output_chars"):
         if key in data:
             value = data[key]
@@ -12174,6 +12273,12 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+    # Fallback chain (issue #15): ordered models tried when the primary
+    # provider fails with a rate-limit, network, model-not-found or other
+    # transient error. Unconstructible entries warn and are skipped.
+    ctx.fallback_providers = _fallback_providers(
+        cfg.get("fallback_models"), provider,
+        warn_fn=lambda msg: print("warning: %s" % msg, file=sys.stderr))
 
     commands = load_commands(ctx.root)
     ctx.skills = load_skills(ctx.root)

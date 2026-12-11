@@ -130,6 +130,7 @@ file with `nexvora config validate`.
 | `provider` | string, one of the `--provider` choices | auto-detected from the API keys present | Model provider for the project. The `--provider` flag overrides it. |
 | `model` | non-empty string | provider default | Model name for the project. The `--model` flag overrides it. |
 | `small_model` | non-empty string | the main model | Cheap model for compaction summaries and sub-agent turns. The `--small-model` flag overrides it. |
+| `fallback_models` | array of strings | `[]` | Ordered fallback models tried in order when the primary provider fails with a rate-limit, network, model-not-found or other transient error; auth errors never fall back, and every switch is printed. Each entry is `"provider:model"` or a bare model name (same provider as the primary). Entries that cannot be constructed (e.g. a missing API key) warn and are skipped. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |

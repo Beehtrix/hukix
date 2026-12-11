@@ -27,6 +27,8 @@ nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.
 nexvora mcp list                              # list configured MCP servers and where each is defined
 nexvora plugins validate ./my-plugin          # check a plugin bundle folder (nexvora plugins list shows installed plugins)
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
+nexvora sessions rename draft final           # rename a saved session (refuses an existing name; see below)
+nexvora sessions delete old-run               # delete one saved session (see below)
 nexvora skills install https://github.com/me/my-skills  # clone a skill pack into ~/.nexvora/skills/ (--project for this project)
 nexvora skills list                           # list installed skill packs and their source URLs (update / remove manage them)
 ```
@@ -104,6 +106,8 @@ interactive session.
 | `nexvora plugins validate <path>` | — | Check a plugin bundle folder (see Plugin bundles below): manifest, and the structure of its `commands/`, `agents/`, `skills/` and `hooks/` entries. Exit 0 with a summary of the namespaced entries when valid; exit 2 listing every structural error otherwise. |
 | `nexvora plugins list` | `--cwd PATH` (default `.`) | List the plugins a session in this project would load — from `~/.nexvora/plugins/` and `<cwd>/.nexvora/plugins/`, project bundles overriding user-level ones of the same name — with version, source, description and entry counts. Exit 0, even when none are installed. |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
+| `nexvora sessions delete <name>` | — | Delete exactly the named saved session's file; other sessions are untouched. Exit 2 with an error when no such session exists or the name is invalid. See Session delete and rename below. |
+| `nexvora sessions rename <old> <new>` | — | Rename a saved session so `--resume <new>` finds it. Exit 2 when `<old>` is missing, when `<new>` already names a session (nothing is overwritten), or when either name is invalid. See Session delete and rename below. |
 
 
 ## Plugin bundles
@@ -181,6 +185,8 @@ session itself.
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
 | `/sessions` | List saved sessions with name, last-updated time, message count and model used. |
 | `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
+| `/sessions delete <name>` | Delete one saved session (same as `nexvora sessions delete`). |
+| `/sessions rename <old> <new>` | Rename a saved session; refuses an existing `<new>` (same as `nexvora sessions rename`). |
 | `/mcp__<server>__<prompt> [args]` | Run a connected MCP server's prompt (listed by `/help`); arguments fill the prompt's declared arguments in order, or by `name=value`. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
@@ -348,6 +354,23 @@ command that reopens it. Exit 0 whether or not anything matched.
 `/sessions search <query>` is the REPL equivalent; bare `/sessions`
 lists every saved session with its last-updated time, message count
 and model instead of searching.
+
+## Session delete and rename
+
+`nexvora sessions delete <name>` removes the file for that one saved
+session and nothing else. A missing session is an error (exit 2), not
+a traceback.
+
+`nexvora sessions rename <old> <new>` moves a saved session to a new
+name, so `--resume <new>` reopens it. It refuses (exit 2) to overwrite
+an existing session named `<new>`, and a missing `<old>` is an error.
+
+Both commands accept only plain names made of letters, digits, `_`,
+`-` and `.`, not starting with a dot. A name containing a path
+separator or `..` is rejected with an error, so these commands can
+never touch a file outside `~/.nexvora/sessions/`. The REPL forms
+`/sessions delete <name>` and `/sessions rename <old> <new>` behave
+the same way.
 
 ## Skill packs
 

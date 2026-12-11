@@ -218,6 +218,7 @@ file with `nexvora config validate`.
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
 | `shell_timeout` | positive integer (seconds) | `300` | Shell command timeout in seconds. The `--shell-timeout` flag overrides it. |
+| `shell_session_idle_timeout` | positive integer (seconds) | `900` | How long a persistent `shell_session` may sit idle before it is reaped. Sessions are always reaped when the agent session ends. |
 | `max_tool_output_chars` | positive integer | `8000` | Max characters of a tool result kept in the transcript; longer output is spilled to a file and only its head and tail reach the model. |
 | `auto_yes` | boolean | `false` | Auto-approve shell commands. The `--yes` flag has the same effect. |
 | `allow_shell` | array of non-empty strings | `[]` | Shell command prefixes that are pre-approved without asking. |
@@ -265,6 +266,7 @@ also listed per provider in docs/providers.md.
 | `NEXVORA_CREDENTIALS_FILE` | `~/.nexvora/credentials.json` | Where MCP OAuth tokens are stored (see `nexvora mcp login`). |
 | `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
+| `SHELL` | `/bin/sh` | Interactive shell started by `shell_session` when no command is given. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
 | `NEXVORA_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |

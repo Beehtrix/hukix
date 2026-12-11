@@ -101,6 +101,28 @@ write a slash command. A skill the model never loads is a dead file;
 a command nobody types is the same. Pick the one whose trigger
 actually fires.
 
+## Installing a pack from a git URL
+
+A repository of skills (and custom commands) can be installed as a
+pack instead of copying files by hand:
+
+```bash
+nexvora skills install https://github.com/me/my-skills          # into ~/.nexvora/skills/my-skills
+nexvora skills install https://github.com/me/my-skills --project  # into this project's .nexvora/skills/
+nexvora skills list            # installed packs and their source URLs
+nexvora skills update my-skills  # git pull --ff-only, then re-validate
+nexvora skills remove my-skills
+```
+
+The pack name is the URL's last component (`--name NAME` overrides
+it), an existing pack is only replaced with `--force`, and a
+repository containing no `SKILL.md` and no `commands/*.md` files is
+rejected without installing anything. Inside the pack, `<skill>/SKILL.md`,
+`skills/<skill>/SKILL.md`, `.nexvora/skills/<skill>/SKILL.md`, a
+root `SKILL.md`, and `commands/<name>.md` layouts are all
+discovered by the loaders, with the usual project-over-user
+precedence.
+
 ## Testing a skill locally
 
 A skill is ready when it loads, it fires, and it changes what the

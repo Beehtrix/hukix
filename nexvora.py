@@ -11366,6 +11366,64 @@ def run_session_search(query, limit=SEARCH_DEFAULT_LIMIT):
     return 0
 
 
+# Session names accepted by delete/rename (issue #279). Names are plain
+# file stems: no separators and no leading dot, so "../x" or ".." can
+# never address a file outside ~/.nexvora/sessions.
+SESSION_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def _session_file_for(name):
+    """Path of the saved session `name`; ValueError for an unsafe name."""
+    if not isinstance(name, str) or not SESSION_NAME_RE.fullmatch(name):
+        raise ValueError("invalid session name %r (use letters, digits, "
+                         "'_', '-' and '.'; no path separators)" % (name,))
+    return _session_dir() / (name + ".json")
+
+
+def delete_session(name):
+    """`nexvora sessions delete <name>` / REPL `/sessions delete <name>`.
+
+    Removes exactly that session's file. Returns 0 on success, 2 when
+    the name is unsafe or no such saved session exists.
+    """
+    try:
+        path = _session_file_for(name)
+    except ValueError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if not path.is_file():
+        print("error: no saved session named %s" % name, file=sys.stderr)
+        return 2
+    path.unlink()
+    print("Deleted session %s" % name)
+    return 0
+
+
+def rename_session(old, new):
+    """`nexvora sessions rename <old> <new>` / REPL `/sessions rename`.
+
+    Moves the saved session file. Refuses (exit 2) when `old` is
+    missing, when `new` already names a session, or when either name is
+    unsafe; nothing is overwritten.
+    """
+    try:
+        src = _session_file_for(old)
+        dst = _session_file_for(new)
+    except ValueError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if not src.is_file():
+        print("error: no saved session named %s" % old, file=sys.stderr)
+        return 2
+    if dst.exists():
+        print("error: a saved session named %s already exists" % new,
+              file=sys.stderr)
+        return 2
+    src.rename(dst)
+    print("Renamed session %s to %s" % (old, new))
+    return 0
+
+
 def latest_session_for_root(root):
     """(name, messages) of the newest session saved for root, or None.
 
@@ -13687,7 +13745,8 @@ REPL_COMMANDS = [
     ("/resume [name]", "resume a saved session (default name: last)"),
     ("/export [name]", "export a session transcript to Markdown (default: current session)"),
     ("/sessions", "list saved sessions (or /sessions search <query> to "
-                  "search message text)"),
+                  "search message text; /sessions delete <name>; "
+                  "/sessions rename <old> <new>)"),
     ("/exit", "save the session and quit (also /quit)"),
 ]
 
@@ -14137,8 +14196,16 @@ def handle_repl_command(line, session, input_fn=None):
             if query:
                 run_session_search(query)
                 return True
+        parts = rest.split()
+        if parts and parts[0] == "delete" and len(parts) == 2:
+            delete_session(parts[1])
+            return True
+        if parts and parts[0] == "rename" and len(parts) == 3:
+            rename_session(parts[1], parts[2])
+            return True
         if rest:
-            print("Usage: /sessions [search <query>]")
+            print("Usage: /sessions [search <query>] (also: "
+                  "/sessions delete <name> | /sessions rename <old> <new>)")
             return True
         sessions = list_saved_sessions()
         if not sessions:
@@ -14293,6 +14360,25 @@ def _build_search_parser():
                                 "(default: %d)"
                                 % SEARCH_DEFAULT_LIMIT)
     return search_ap
+
+
+def _build_delete_parser():
+    delete_ap = argparse.ArgumentParser(
+        prog="nexvora sessions delete",
+        description="Delete one saved session. Only that session's "
+                    "file is removed.")
+    delete_ap.add_argument("name", help="saved session name")
+    return delete_ap
+
+
+def _build_rename_parser():
+    rename_ap = argparse.ArgumentParser(
+        prog="nexvora sessions rename",
+        description="Rename a saved session so --resume <new> finds it. "
+                    "Refuses to overwrite an existing session name.")
+    rename_ap.add_argument("old", help="current saved session name")
+    rename_ap.add_argument("new", help="new saved session name")
+    return rename_ap
 
 
 def _build_validate_parser():
@@ -15431,6 +15517,12 @@ def main(argv=None):
             search_ap.error("--limit must be at least 1")
         return run_session_search(" ".join(search_ns.query),
                                   limit=search_ns.limit)
+    if args[:2] == ["sessions", "delete"]:
+        delete_ns = _build_delete_parser().parse_args(args[2:])
+        return delete_session(delete_ns.name)
+    if args[:2] == ["sessions", "rename"]:
+        rename_ns = _build_rename_parser().parse_args(args[2:])
+        return rename_session(rename_ns.old, rename_ns.new)
     if args[:2] == ["config", "validate"]:
         validate_ns = _build_validate_parser().parse_args(args[2:])
         return validate_config(validate_ns.cwd)

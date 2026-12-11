@@ -3165,6 +3165,135 @@ class TestSessionSearch(unittest.TestCase):
         self.assertIn("1 messages", text)  # unrelated has 1 message
 
 
+class TestSessionDeleteRename(unittest.TestCase):
+    # Issue #279: `sessions delete` / `sessions rename` (CLI and REPL).
+    # Only the named session file changes; collisions, missing names
+    # and traversal attempts are clean errors, never overwrites.
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        la.save_session("bakery", [
+            {"role": "user", "content": "Bakery menu draft"}])
+        la.save_session("deploy", [
+            {"role": "user", "content": "Fix the deploy pipeline"}])
+        self.sessions_dir = Path(self.tmp) / ".nexvora" / "sessions"
+
+    def tearDown(self):
+        if self._old_home is not None:
+            os.environ["HOME"] = self._old_home
+        else:
+            os.environ.pop("HOME", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = la.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_delete_removes_only_named_session(self):
+        rc, out, _ = self._run_cli(["sessions", "delete", "bakery"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Deleted session bakery", out)
+        self.assertFalse((self.sessions_dir / "bakery.json").exists())
+        self.assertTrue((self.sessions_dir / "deploy.json").exists())
+        self.assertIsNone(la.load_session_data("bakery"))
+        self.assertIsNotNone(la.load_session_data("deploy"))
+
+    def test_cli_delete_missing_is_clean_error(self):
+        rc, out, err = self._run_cli(["sessions", "delete", "nope"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no saved session named nope", err)
+        self.assertTrue((self.sessions_dir / "bakery.json").exists())
+
+    def test_cli_rename_moves_session_and_resume_finds_it(self):
+        rc, out, _ = self._run_cli(
+            ["sessions", "rename", "bakery", "bakery-final"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Renamed session bakery to bakery-final", out)
+        self.assertFalse((self.sessions_dir / "bakery.json").exists())
+        self.assertIsNone(la.load_session_data("bakery"))
+        data = la.load_session_data("bakery-final")
+        self.assertIsNotNone(data)
+        self.assertEqual(data["messages"][0]["content"],
+                         "Bakery menu draft")
+
+    def test_cli_rename_refuses_existing_name(self):
+        before = (self.sessions_dir / "deploy.json").read_text(
+            encoding="utf-8")
+        rc, out, err = self._run_cli(
+            ["sessions", "rename", "bakery", "deploy"])
+        self.assertEqual(rc, 2)
+        self.assertIn("a saved session named deploy already exists", err)
+        self.assertTrue((self.sessions_dir / "bakery.json").exists())
+        self.assertEqual((self.sessions_dir / "deploy.json").read_text(
+            encoding="utf-8"), before)
+
+    def test_cli_rename_missing_source_is_clean_error(self):
+        rc, out, err = self._run_cli(
+            ["sessions", "rename", "ghost", "fresh"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no saved session named ghost", err)
+        self.assertFalse((self.sessions_dir / "fresh.json").exists())
+
+    def test_traversal_names_are_rejected(self):
+        escape = Path(self.tmp) / ".nexvora" / "escape.json"
+        rc, out, err = self._run_cli(
+            ["sessions", "delete", "../bakery"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid session name", err)
+        rc, out, err = self._run_cli(
+            ["sessions", "rename", "bakery", "../escape"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid session name", err)
+        self.assertTrue((self.sessions_dir / "bakery.json").exists())
+        self.assertFalse(escape.exists())
+
+    def test_repl_delete_and_rename(self):
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, ctx, [],
+                                 la.build_system_prompt(ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command(
+                "/sessions rename bakery menu", session))
+            self.assertTrue(la.handle_repl_command(
+                "/sessions delete deploy", session))
+        self.assertIsNotNone(la.load_session_data("menu"))
+        self.assertIsNone(la.load_session_data("bakery"))
+        self.assertIsNone(la.load_session_data("deploy"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command(
+                "/sessions delete menu extra", session))
+        self.assertIn("Usage: /sessions [search <query>]", out.getvalue())
+        self.assertIsNotNone(la.load_session_data("menu"))
+
+    def test_resume_flag_finds_renamed_session(self):
+        # The --resume code path (not just load_session_data) must find
+        # the session under its new name. --rewind needs no provider.
+        rc, out, err = self._run_cli(
+            ["sessions", "rename", "bakery", "menu"])
+        self.assertEqual(rc, 0)
+        rc, out, err = self._run_cli(
+            ["--resume", "menu", "--rewind", "1"])
+        self.assertEqual(rc, 0)
+        self.assertIn("No conversation checkpoints in session 'menu'", out)
+        self.assertNotIn("no saved session named", err)
+        rc, out, err = self._run_cli(
+            ["--resume", "bakery", "--rewind", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("no saved session named 'bakery'", out + err)
+
+
 class TestSessionPicker(unittest.TestCase):
     # Issue #38: /sessions lists saved sessions; /resume confirms
     # before discarding unsaved changes and restores the resumed

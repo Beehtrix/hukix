@@ -1613,6 +1613,29 @@ class TestReplCommands(unittest.TestCase):
                     # /exit must save the session before ending it
                     self.assertIn("last", saved)
 
+    def test_copy_emits_exact_osc52_of_last_response(self):
+        self.messages.append({"role": "user", "content": "more"})
+        self.messages.append({"role": "assistant", "content": "Hello, world"})
+        result, out = self._run("/copy")
+        self.assertTrue(result)
+        self.assertIn("\x1b]52;c;SGVsbG8sIHdvcmxk\x07", out)
+
+    def test_copy_code_emits_last_fenced_block_only(self):
+        self.messages.append({"role": "assistant", "content":
+                              "one\n```py\nprint(1)\n```\ntext\n"
+                              "```sh\nls -l\n```\n"})
+        result, out = self._run("/copy code")
+        self.assertTrue(result)
+        self.assertIn("\x1b]52;c;%s\x07" % base64.b64encode(
+            b"ls -l").decode(), out)
+        self.assertEqual(out.count("\x1b]52;"), 1)
+
+    def test_copy_code_without_block_emits_no_escape(self):
+        result, out = self._run("/copy code")
+        self.assertTrue(result)
+        self.assertNotIn("\x1b]52;", out)
+        self.assertIn("No fenced code block", out)
+
     def test_clear_resets_and_reapplies_memory(self):
         self.assertNotIn("Test memory fact", self.session.system)
         (self.root / "NEXVORA.md").write_text(

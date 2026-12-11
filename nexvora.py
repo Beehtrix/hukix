@@ -13732,6 +13732,8 @@ REPL_COMMANDS = [
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
     ("/diff", "show everything this session has changed"),
+    ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
+                     "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context, keeping a structured state block (task, files, decisions, errors, todos)"),
     ("/skills", "list skills and their source"),
@@ -13880,6 +13882,35 @@ def format_mcp_status(ctx):
             lines.append("- %s: not connected (%s; %s)"
                          % (name, transport, sources[name]))
     return "\n".join(lines)
+
+
+def osc52_copy_sequence(text):
+    """OSC 52 escape asking the terminal to put `text` on the clipboard.
+
+    `c` selects the system clipboard; the payload is the UTF-8 bytes in
+    base64 and BEL ends the sequence. Works over SSH with no tools.
+    """
+    payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return "\x1b]52;c;%s\x07" % payload
+
+
+def last_assistant_text(messages):
+    """Plain text of the most recent assistant message with any text."""
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            text = _message_text(message)
+            if text.strip():
+                return text
+    return ""
+
+
+FENCED_BLOCK_RE = re.compile(r"^```[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
+
+
+def last_fenced_block(text):
+    """Body of the last fenced code block in `text` ('' when there is none)."""
+    blocks = FENCED_BLOCK_RE.findall(text)
+    return blocks[-1].rstrip("\n") if blocks else ""
 
 
 def handle_repl_command(line, session, input_fn=None):
@@ -14042,6 +14073,25 @@ def handle_repl_command(line, session, input_fn=None):
                   % (len(session.messages), saved_messages, saved_tokens))
         else:
             print("Nothing to compact yet.")
+        return True
+    if line == "/copy" or line.startswith("/copy "):
+        arg = line[len("/copy"):].strip()
+        if arg not in ("", "code"):
+            print("error: /copy takes no argument, or `code` for the last code block")
+            return True
+        text = last_assistant_text(session.messages)
+        if not text:
+            print("Nothing to copy yet: no assistant response in this session.")
+            return True
+        if arg == "code":
+            text = last_fenced_block(text)
+            if not text:
+                print("No fenced code block in the last response.")
+                return True
+        sys.stdout.write(osc52_copy_sequence(text))
+        sys.stdout.flush()
+        print("Copied %d characters to the clipboard (OSC 52; your terminal "
+              "must allow it)." % len(text))
         return True
     if line == "/clear":
         session.messages.clear()

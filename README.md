@@ -148,9 +148,17 @@ explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
 mistakes; two worked examples (`release-notes`, `test-writing`) ship
 in the repo. Sub-agent definitions are the same idea for reusable
-agent roles: Markdown files with frontmatter (`name`, `description`,
-tool restrictions) in `.hukix/agents/*.md`, or `~/.hukix/agents/*.md`
-for every project (legacy `.nexvora/agents/` also works). The main
+agent roles. Three built-in roles ship with the agent — `explore`
+(read-only search that reports back with file:line findings), `plan`
+(read-only, produces a numbered step plan) and `general` (full
+tools) — so the common delegations need no setup; explore and plan
+physically cannot write, because the dispatcher refuses every write
+tool for them. Your own roles are Markdown files with frontmatter
+(`name`, `description`, tool restrictions) in `.hukix/agents/*.md`,
+or `~/.hukix/agents/*.md` for every project (legacy
+`.nexvora/agents/` also works), and a file named `explore.md`,
+`plan.md` or `general.md` overrides the built-in of the same name.
+The main
 agent delegates to one by name with `spawn_agent` (`agent` argument),
 and the REPL can force one turn to run as one with `@name`
 (`@reviewer review the auth module`); its tool restrictions are
@@ -348,7 +356,8 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 663 tests, no network or API key —                                     # a scripted mock provider drives the
+python3 -m unittest tests.selftest   # 671 tests, no network or API key —
+                                     # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
 

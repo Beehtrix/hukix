@@ -4365,6 +4365,258 @@ class TestGemini(unittest.TestCase):
         self.assertEqual(prov.model, "gemini-3-flash-preview")
 
 
+class TestPromptCaching(unittest.TestCase):
+    # Issue #28: Anthropic cache_control breakpoints, Gemini explicit
+    # context caching with a plain fallback, and cached-vs-uncached
+    # input tokens in the per-turn usage output.
+
+    def test_anthropic_chat_marks_system_tools_and_history(self):
+        p = la.AnthropicProvider("k", "m")
+        msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "working",
+             "tool_calls": [{"id": "t1", "name": "read_file",
+                             "args": {"path": "a.py"}}]},
+            {"role": "tool", "tool_call_id": "t1", "name": "read_file",
+             "content": "body"},
+        ]
+        seen = {}
+
+        def fake_http(url, payload, headers, **kwargs):
+            seen["payload"] = payload
+            return {"content": [{"type": "text", "text": "done"}],
+                    "usage": {"input_tokens": 1000, "output_tokens": 50,
+                              "cache_read_input_tokens": 800,
+                              "cache_creation_input_tokens": 200}}
+
+        with patch.object(la, "_http_json", side_effect=fake_http):
+            out = p.chat("sys", msgs)
+        payload = seen["payload"]
+        self.assertEqual(payload["system"],
+                         [{"type": "text", "text": "sys",
+                           "cache_control": {"type": "ephemeral"}}])
+        tools = payload["tools"]
+        self.assertTrue(tools)
+        self.assertTrue(all("cache_control" not in t for t in tools[:-1]))
+        self.assertEqual(tools[-1]["cache_control"],
+                         {"type": "ephemeral"})
+        last = payload["messages"][-1]
+        self.assertIsInstance(last["content"], list)
+        self.assertEqual(last["content"][-1]["cache_control"],
+                         {"type": "ephemeral"})
+        self.assertEqual(last["content"][-1]["type"], "tool_result")
+        # The caller's messages are untouched (copies carry the markers).
+        self.assertEqual(msgs[2]["content"], "body")
+        self.assertEqual(out["usage"],
+                         {"input": 1000, "output": 50,
+                          "cached_input": 800,
+                          "cache_creation_input": 200})
+
+    def test_anthropic_chat_empty_messages_still_caches_system_and_tools(self):
+        p = la.AnthropicProvider("k", "m")
+        seen = {}
+
+        def fake_http(url, payload, headers, **kwargs):
+            seen["payload"] = payload
+            return {"content": [], "usage": {"input_tokens": 10,
+                                             "output_tokens": 0}}
+
+        with patch.object(la, "_http_json", side_effect=fake_http):
+            p.chat("sys", [])
+        self.assertEqual(seen["payload"]["messages"], [])
+        self.assertEqual(seen["payload"]["system"][0]["cache_control"],
+                         {"type": "ephemeral"})
+        self.assertEqual(
+            seen["payload"]["tools"][-1]["cache_control"],
+            {"type": "ephemeral"})
+
+    def test_anthropic_chat_without_cache_fields_omits_cache_keys(self):
+        p = la.AnthropicProvider("k", "m")
+        with patch.object(
+                la, "_http_json",
+                return_value={"content": [{"type": "text", "text": "hi"}],
+                              "usage": {"input_tokens": 10,
+                                        "output_tokens": 5}}):
+            out = p.chat("sys", [])
+        self.assertEqual(out["usage"], {"input": 10, "output": 5})
+
+    def test_anthropic_stream_reports_cached_tokens(self):
+        p = la.AnthropicProvider("k", "m")
+        events = [
+            {"type": "message_start",
+             "message": {"usage": {"input_tokens": 11,
+                                   "cache_read_input_tokens": 9,
+                                   "cache_creation_input_tokens": 2}}},
+            {"type": "content_block_start",
+             "content_block": {"type": "text"}},
+            {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "Hi"}},
+            {"type": "content_block_stop"},
+            {"type": "message_delta", "usage": {"output_tokens": 7}},
+        ]
+        out = p._parse_stream(events, lambda t: None)
+        self.assertEqual(out["usage"],
+                         {"input": 11, "output": 7, "cached_input": 9,
+                          "cache_creation_input": 2})
+
+    def _gemini_fixture(self):
+        return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 5000,
+                                  "candidatesTokenCount": 10,
+                                  "cachedContentTokenCount": 4000}}
+
+    def test_gemini_creates_cache_once_and_reuses_it(self):
+        p = la.GeminiProvider("k", "gemini-3-flash-preview")
+        calls = []
+
+        def fake_http(url, payload, headers, **kwargs):
+            calls.append((url, payload))
+            if url.endswith("/cachedContents"):
+                return {"name": "cachedContents/abc123"}
+            return self._gemini_fixture()
+
+        system = "x" * 20000  # over the 4096-token cache minimum
+        with patch.object(la, "_http_json", side_effect=fake_http):
+            out1 = p.chat(system, [{"role": "user", "content": "hi"}])
+            out2 = p.chat(system, [{"role": "user", "content": "hi again"}])
+        creates = [c for c in calls if c[0].endswith("/cachedContents")]
+        self.assertEqual(len(creates), 1)
+        create_payload = creates[0][1]
+        self.assertEqual(create_payload["model"],
+                         "models/gemini-3-flash-preview")
+        self.assertEqual(create_payload["systemInstruction"],
+                         {"parts": [{"text": system}]})
+        self.assertIn("function_declarations",
+                      create_payload["tools"][0])
+        self.assertEqual(create_payload["ttl"], "3600s")
+        generates = [c for c in calls if ":generateContent" in c[0]]
+        self.assertEqual(len(generates), 2)
+        for _, payload in generates:
+            # A cachedContent request must not also set
+            # system_instruction or tools — both live in the cache.
+            self.assertEqual(payload["cachedContent"],
+                             "cachedContents/abc123")
+            self.assertNotIn("system_instruction", payload)
+            self.assertNotIn("tools", payload)
+            self.assertEqual(payload["contents"][0]["role"], "user")
+        self.assertEqual(out1["usage"], {"input": 5000, "output": 10,
+                                         "cached_input": 4000})
+        self.assertEqual(out2["usage"], {"input": 5000, "output": 10,
+                                         "cached_input": 4000})
+
+    def test_gemini_cache_create_failure_falls_back_plain(self):
+        p = la.GeminiProvider("k", "gemini-3-flash-preview")
+        calls = []
+
+        def fake_http(url, payload, headers, **kwargs):
+            calls.append((url, payload))
+            if url.endswith("/cachedContents"):
+                raise la.ProviderError("unknown", "explicit caching "
+                                                  "unsupported here")
+            return self._gemini_fixture()
+
+        system = "x" * 20000
+        with patch.object(la, "_http_json", side_effect=fake_http):
+            out = p.chat(system, [{"role": "user", "content": "hi"}])
+            # The turn still succeeds, and no second create is attempted.
+            p.chat(system, [{"role": "user", "content": "hi again"}])
+        creates = [c for c in calls if c[0].endswith("/cachedContents")]
+        self.assertEqual(len(creates), 1)
+        generates = [c for c in calls if ":generateContent" in c[0]]
+        self.assertEqual(len(generates), 2)
+        for _, payload in generates:
+            self.assertNotIn("cachedContent", payload)
+            self.assertIn("system_instruction", payload)
+            self.assertIn("tools", payload)
+        self.assertEqual(out["text"], "ok")
+
+    def test_gemini_small_prefix_skips_cache(self):
+        p = la.GeminiProvider("k", "gemini-3-flash-preview")
+        calls = []
+
+        def fake_http(url, payload, headers, **kwargs):
+            calls.append(url)
+            return self._gemini_fixture()
+
+        with patch.object(la, "TOOL_SPECS", []), \
+                patch.object(la, "DYNAMIC_TOOLS", []), \
+                patch.object(la, "_http_json", side_effect=fake_http):
+            p.chat("hi", [{"role": "user", "content": "hi"}])
+        self.assertEqual(len(calls), 1)
+        self.assertIn(":generateContent", calls[0])
+
+    def test_gemini_unsupported_model_skips_cache(self):
+        p = la.GeminiProvider("k", "gemini-4-carbon")
+        calls = []
+
+        def fake_http(url, payload, headers, **kwargs):
+            calls.append(url)
+            return self._gemini_fixture()
+
+        with patch.object(la, "_http_json", side_effect=fake_http):
+            p.chat("x" * 20000, [{"role": "user", "content": "hi"}])
+        self.assertEqual(len(calls), 1)
+        self.assertIn(":generateContent", calls[0])
+
+    def test_gemini_parse_reports_cached_tokens(self):
+        data = {"candidates": [{"content": {"parts": [{"text": "done"}]}}],
+                "usageMetadata": {"promptTokenCount": 10,
+                                  "candidatesTokenCount": 5,
+                                  "cachedContentTokenCount": 8}}
+        out = la.GeminiProvider(
+            "k", "gemini-3-flash-preview")._parse(data)
+        self.assertEqual(out["usage"], {"input": 10, "output": 5,
+                                        "cached_input": 8})
+
+    def test_agent_turn_reports_cached_tokens(self):
+        tmp = tempfile.mkdtemp(prefix="nexvora-cache-")
+        try:
+            shown = []
+            ctx = la.Context(tmp, print_fn=shown.append)
+            provider = la.FakeProvider(
+                [{"text": "done",
+                  "usage": {"input": 100, "output": 5,
+                            "cached_input": 80}}])
+            stats = {}
+            la.agent_turn(provider, ctx, [], "hi", system="sys",
+                          stats=stats)
+            line = " ".join(shown)
+            self.assertIn("[tokens: 100 in (80 cached) / 5 out]", line)
+            self.assertEqual(stats["usage"], {"input": 100, "output": 5,
+                                              "cached_input": 80})
+            self.assertEqual(ctx.usage_cached_input, 80)
+            self.assertEqual(ctx.last_turn_result.usage,
+                             {"input": 100, "output": 5, "total": 105,
+                              "cached_input": 80})
+            # Without cached tokens the line keeps its old shape.
+            shown.clear()
+            ctx2 = la.Context(tmp, print_fn=shown.append)
+            provider2 = la.FakeProvider(
+                [{"text": "done",
+                  "usage": {"input": 100, "output": 5}}])
+            la.agent_turn(provider2, ctx2, [], "hi", system="sys")
+            self.assertIn("[tokens: 100 in / 5 out]", " ".join(shown))
+            self.assertNotIn("cached", " ".join(shown))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_session_save_and_restore_keeps_cached_usage(self):
+        tmp = tempfile.mkdtemp(prefix="nexvora-cache-")
+        try:
+            la.save_session("cached", [{"role": "user", "content": "hi"}],
+                            root=tmp, provider="mock", model="mock-model",
+                            usage={"input": 7, "output": 3,
+                                   "cached_input": 5})
+            data = la.load_session_data("cached")
+            self.assertEqual(data["usage"], {"input": 7, "output": 3,
+                                             "cached_input": 5})
+            ctx = la.Context(tmp, print_fn=lambda *a: None)
+            la.restore_session_checkpoints(ctx, data)
+            self.assertEqual(ctx.usage_cached_input, 5)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestMcp(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="nexvora-mcp-")

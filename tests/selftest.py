@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -11568,6 +11569,159 @@ class TestAutoMemory(unittest.TestCase):
         result = la.run_tool(self.ctx, "remember", {"fact": "a fact"})
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
+
+class TestLspTool(unittest.TestCase):
+    # Issue #20: definition / references / diagnostics from a Python
+    # language server. A fake server (tests/fake_lsp_server.py) speaks
+    # framed LSP JSON-RPC and answers from a fixture project with a
+    # known cross-file reference, so no real pyright/jedi is needed.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "helper.py").write_text(
+            'def greet(name):\n    return "hello " + name\n',
+            encoding="utf-8")
+        (self.root / "main.py").write_text(
+            "from helper import greet\n"
+            "\n"
+            'print(greet("a"))\n'
+            'print(greet("b"))\n'
+            "print(undefined_name_xyz)\n",
+            encoding="utf-8")
+        self.marker = self.root / "lsp-marker.log"
+        fake = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "fake_lsp_server.py")
+        env = patch.dict(os.environ, {
+            "NEXVORA_LSP_PYTHON": "%s %s" % (shlex.quote(sys.executable),
+                                             shlex.quote(fake)),
+            "FAKE_LSP_MARKER": str(self.marker),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.ctx = la.Context(self.root, print_fn=lambda *a: None)
+        self.addCleanup(la.close_lsp_clients, self.ctx)
+
+    def _marker_events(self):
+        if not self.marker.exists():
+            return []
+        return self.marker.read_text(encoding="utf-8").splitlines()
+
+    def test_definition_resolves_cross_file(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "definition", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("helper.py:1:5", result)
+        self.assertIn("def greet(name):", result)
+
+    def test_references_lists_call_sites(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "references", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("main.py:3:7", result)
+        self.assertIn("main.py:4:7", result)
+        self.assertIn("(2)", result)
+
+    def test_diagnostics_reports_published_errors(self):
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "diagnostics", "path": "main.py"})
+        self.assertIn("main.py:5:7: error:", result)
+        self.assertIn("undefined_name_xyz", result)
+        clean = la.run_tool(self.ctx, "lsp", {
+            "action": "diagnostics", "path": "helper.py"})
+        self.assertEqual(clean, "no diagnostics for helper.py")
+
+    def test_missing_server_override_names_what_to_install(self):
+        with patch.dict(os.environ, {
+                "NEXVORA_LSP_PYTHON": "definitely-not-a-server-xyz"}):
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "diagnostics", "path": "main.py"})
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("pip install pyright", result)
+        self.assertIn("jedi-language-server", result)
+        self.assertEqual(self.ctx.lsp_clients, {})
+
+    def test_no_server_on_path_names_what_to_install(self):
+        with patch.dict(os.environ, {"PATH": ""}):
+            os.environ.pop("NEXVORA_LSP_PYTHON", None)
+            with self.assertRaises(la.ToolError) as caught:
+                la._lsp_server_command()
+        self.assertIn("pyright-langserver", str(caught.exception))
+        self.assertIn("pip install pyright", str(caught.exception))
+        self.assertIn("pip install jedi-language-server",
+                      str(caught.exception))
+
+    def test_discovery_prefers_pyright_then_jedi(self):
+        with patch.dict(os.environ):
+            os.environ.pop("NEXVORA_LSP_PYTHON", None)
+            found = {"pyright-langserver": "/bin/pyright-langserver",
+                     "jedi-language-server": "/bin/jedi-language-server"}
+            with patch.object(la.shutil, "which",
+                              side_effect=lambda name: found.get(name)):
+                self.assertEqual(la._lsp_server_command(),
+                                 ["/bin/pyright-langserver", "--stdio"])
+            found.pop("pyright-langserver")
+            with patch.object(la.shutil, "which",
+                              side_effect=lambda name: found.get(name)):
+                self.assertEqual(la._lsp_server_command(),
+                                 ["/bin/jedi-language-server"])
+
+    def test_lazy_start_reuse_and_shutdown_with_session(self):
+        # Nothing runs before the first lsp call.
+        self.assertEqual(self.ctx.lsp_clients, {})
+        self.assertEqual(self._marker_events(), [])
+        la.run_tool(self.ctx, "lsp", {"action": "definition",
+                                      "path": "main.py", "line": 3,
+                                      "character": 7})
+        la.run_tool(self.ctx, "lsp", {"action": "references",
+                                      "path": "main.py", "line": 3,
+                                      "character": 7})
+        # One server for the project, reused across calls.
+        self.assertEqual(self._marker_events(), ["started"])
+        client = self.ctx.lsp_clients[str(self.ctx.root)]
+        la.finish_background_tasks(self.ctx)
+        self.assertEqual(self.ctx.lsp_clients, {})
+        self.assertIsNotNone(client.proc.poll())
+        self.assertEqual(self._marker_events(),
+                         ["started", "shutdown", "exit"])
+
+    def test_validation_errors_never_start_a_server(self):
+        (self.root / "notes.txt").write_text("hi\n", encoding="utf-8")
+        for args in ({"action": "hover", "path": "main.py"},
+                     {"action": "definition", "path": "main.py"},
+                     {"action": "definition", "path": "main.py",
+                      "line": 0, "character": 1},
+                     {"action": "diagnostics", "path": "notes.txt"},
+                     {"action": "diagnostics", "path": "../outside.py"},
+                     {"action": "diagnostics", "path": "missing.py"}):
+            result = la.run_tool(self.ctx, "lsp", args)
+            self.assertTrue(result.startswith("error:"), (args, result))
+        self.assertEqual(self.ctx.lsp_clients, {})
+        self.assertEqual(self._marker_events(), [])
+
+    def test_hung_server_times_out_instead_of_hanging(self):
+        with patch.dict(os.environ, {"FAKE_LSP_HANG": "1"}), \
+                patch.object(la, "LSP_REQUEST_TIMEOUT", 0.5):
+            started = time.monotonic()
+            result = la.run_tool(self.ctx, "lsp", {
+                "action": "definition", "path": "main.py",
+                "line": 3, "character": 7})
+            elapsed = time.monotonic() - started
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("timed out", result)
+        self.assertLess(elapsed, 10)
+        # The hung client is evicted, so the next call starts fresh.
+        self.assertEqual(self.ctx.lsp_clients, {})
+
+    def test_lsp_is_read_only_and_works_in_plan_mode(self):
+        self.assertIn("lsp", la.READ_ONLY_TOOLS)
+        self.assertNotIn("lsp", la.WRITE_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "lsp", {
+            "action": "definition", "path": "main.py",
+            "line": 3, "character": 7})
+        self.assertIn("helper.py:1:5", result)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

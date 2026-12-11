@@ -403,6 +403,29 @@ TOOL_SPECS = [
         "required": ["pattern"],
     },
     {
+        "name": "lsp",
+        "description": ("Ask a Python language server (pyright or jedi-language-server, "
+                        "started lazily on first use and shut down with the session) "
+                        "about a Python file: action 'definition' or 'references' "
+                        "for the symbol at path/line/character (1-based), or "
+                        "'diagnostics' for the errors and warnings the server "
+                        "reports for path. Returns file:line:column locations with "
+                        "the source line, or severity/message diagnostics, capped "
+                        "at 100. Needs a server installed (pip install pyright or "
+                        "pip install jedi-language-server; override the command "
+                        "with NEXVORA_LSP_PYTHON) — without one it returns a clear "
+                        "error naming what to install instead of guessing. Prefer "
+                        "this over grep for cross-file definitions and references."),
+        "properties": {
+            "action": {"type": "string", "enum": ["definition", "references", "diagnostics"],
+                       "description": "What to ask the language server"},
+            "path": {"type": "string", "description": "Python file relative to the project root"},
+            "line": {"type": "integer", "description": "1-based line of the symbol (definition/references)"},
+            "character": {"type": "integer", "description": "1-based column of the symbol (definition/references)"},
+        },
+        "required": ["action", "path"],
+    },
+    {
         "name": "run_shell",
         "description": "Run a shell command in the project root and return its combined output. The user approves each command unless auto-approve is on, a permission rule in .nexvora/permissions.json allows it, or it is allowlisted in config (deny rules always win). Answer 'e' at the prompt to edit the command before it runs. Use for tests, builds, git and inspection — not for editing files (use write_file/edit_file). Pass run_in_background true for a long command (dev server, build, test watcher) so it starts at once and returns a task id instead of blocking the turn; read its output later with task_output and stop it with task_stop. Secret-looking environment variables (API keys, tokens, passwords) are scrubbed from the command's environment unless the user allowlisted them by name; in --no-network mode the command runs with outbound network blocked where the platform supports it, and is refused where it cannot be blocked.",
         "properties": {
@@ -956,6 +979,12 @@ class Context:
         # still running when the session ends.
         self.background_tasks = {}
         self._bg_task_seq = 0
+        # Language servers (issue #20): one lazily started LspClient per
+        # project root, keyed by str(root). Empty until the first lsp
+        # tool call; close_lsp_clients (via finish_background_tasks,
+        # i.e. session end) shuts them down.
+        self.lsp_clients = {}
+        self._lsp_lock = threading.Lock()
         # Session token usage (issue #55): accumulated across turns by
         # agent_turn and saved with the session so exports can report
         # totals. Restored on resume by restore_session_checkpoints.
@@ -2324,6 +2353,526 @@ def tool_search_code(ctx, pattern, glob=None, path="."):
 
 
 # --------------------------------------------------------------------------
+# LSP tool (issue #20): definitions, references and diagnostics from a
+# Python language server (pyright or jedi-language-server) over stdio.
+#
+# The server is a fallible external dependency, like an MCP server: it
+# is started lazily on the first lsp call for a project (cached on the
+# context, keyed by project root), every wait is bounded so a hung
+# server never hangs the agent loop, and every failure — no server
+# installed, a crash, a timeout, a server error — comes back as a tool
+# error naming the problem. close_lsp_clients shuts the servers down
+# with the session (finish_background_tasks calls it; an atexit hook
+# registered at start is the backstop). The command can be overridden
+# with NEXVORA_LSP_PYTHON (a command line, e.g. "pyright-langserver
+# --stdio"); otherwise pyright-langserver, then jedi-language-server,
+# is looked up on PATH.
+# --------------------------------------------------------------------------
+
+LSP_REQUEST_TIMEOUT = 30     # seconds for initialize / definition / references
+LSP_DIAGNOSTICS_TIMEOUT = 10  # seconds to wait for publishDiagnostics
+LSP_MAX_RESULTS = 100        # locations / diagnostics per result
+LSP_INSTALL_HINT = ("install one with 'pip install pyright' or "
+                    "'pip install jedi-language-server', or point "
+                    "NEXVORA_LSP_PYTHON at a language-server command")
+
+
+def _lsp_server_command():
+    """Argv for the Python language server, or ToolError naming what
+    to install when none is available."""
+    override = os.environ.get("NEXVORA_LSP_PYTHON", "").strip()
+    if override:
+        try:
+            argv = shlex.split(override)
+        except ValueError as e:
+            raise ToolError("NEXVORA_LSP_PYTHON is not a valid command "
+                            "line (%s): %r" % (e, override))
+        if not argv or shutil.which(argv[0]) is None:
+            raise ToolError(
+                "no Python language server: NEXVORA_LSP_PYTHON=%r but "
+                "%r was not found — %s"
+                % (override, argv[0] if argv else "", LSP_INSTALL_HINT))
+        return argv
+    pyright = shutil.which("pyright-langserver")
+    if pyright:
+        return [pyright, "--stdio"]
+    jedi = shutil.which("jedi-language-server")
+    if jedi:
+        return [jedi]
+    raise ToolError(
+        "no Python language server found on PATH (looked for "
+        "pyright-langserver, then jedi-language-server) — %s"
+        % LSP_INSTALL_HINT)
+
+
+def _lsp_uri(path):
+    return Path(path).as_uri()
+
+
+def _lsp_path_from_uri(uri):
+    parsed = urllib.parse.urlparse(uri or "")
+    if parsed.scheme != "file":
+        return None
+    return Path(urllib.parse.unquote(parsed.path))
+
+
+class LspClient:
+    """One language server process speaking LSP over stdio.
+
+    Content-Length framed JSON-RPC. A background reader thread routes
+    responses to the waiting request, stores publishDiagnostics
+    notifications, and answers server-to-client requests (e.g.
+    workspace/configuration) with nulls, so a server that asks never
+    stalls waiting for a reply nobody sends. Requests wait at most
+    LSP_REQUEST_TIMEOUT; a timeout or a closed connection marks the
+    client dead so the caller evicts it and the next call starts a
+    fresh server instead of reusing a broken one.
+    """
+
+    def __init__(self, root, command, env, no_network=False):
+        self.root = Path(root)
+        self.command = list(command)
+        self.dead = False
+        self._closed = False
+        self._next_id = 0
+        self._pending = {}       # request id -> queue for its response
+        self._open_docs = {}     # uri -> (text, version)
+        self._diagnostics = {}   # uri -> [diagnostic, ...] as published
+        self._diag_waited = set()  # uris already given a full wait
+        self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._diag_cond = threading.Condition()
+        argv = list(command)
+        if no_network:
+            prefix = _no_network_prefix()
+            if not prefix:
+                raise ToolError(
+                    "--no-network is on, but outbound network access "
+                    "cannot be blocked on this platform (%s); the "
+                    "language server was NOT started" % sys.platform)
+            argv = prefix + argv
+        fd, self._stderr_path = tempfile.mkstemp(
+            prefix="nexvora-lsp-", suffix="-stderr.log")
+        self._stderr = os.fdopen(fd, "wb")
+        kwargs = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+                  "stderr": self._stderr, "cwd": str(self.root),
+                  "env": env}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            self.proc = subprocess.Popen(argv, **kwargs)
+        except OSError as e:
+            self._stderr.close()
+            raise ToolError("could not start Python language server "
+                            "%r: %s — %s" % (argv[0], e, LSP_INSTALL_HINT))
+        self._reader = threading.Thread(target=self._read_loop,
+                                        daemon=True)
+        self._reader.start()
+        try:
+            self._request("initialize", {
+                "processId": os.getpid(),
+                "rootUri": _lsp_uri(self.root),
+                "workspaceFolders": [{"uri": _lsp_uri(self.root),
+                                      "name": self.root.name}],
+                "capabilities": {"textDocument": {
+                    "publishDiagnostics": {"relatedInformation": False},
+                    "definition": {"linkSupport": False},
+                    "references": {},
+                    "synchronization": {"didSave": False},
+                }},
+                "clientInfo": {"name": "nexvora", "version": VERSION},
+            }, label="initialize")
+            self._notify("initialized", {})
+        except Exception:
+            self.close()
+            raise
+
+    # -- wire -------------------------------------------------------
+
+    def _send(self, payload):
+        body = json.dumps(payload).encode("utf-8")
+        frame = (b"Content-Length: %d\r\n\r\n" % len(body)) + body
+        with self._write_lock:
+            try:
+                self.proc.stdin.write(frame)
+                self.proc.stdin.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                self.dead = True
+                raise ToolError("Python language server (%s) closed "
+                                "the connection" % self.command[0])
+
+    def _notify(self, method, params):
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _request(self, method, params, timeout=None, label=None):
+        with self._state_lock:
+            self._next_id += 1
+            rid = self._next_id
+            slot = queue.Queue(maxsize=1)
+            self._pending[rid] = slot
+        try:
+            self._send({"jsonrpc": "2.0", "id": rid, "method": method,
+                        "params": params})
+        except Exception:
+            with self._state_lock:
+                self._pending.pop(rid, None)
+            raise
+        limit = LSP_REQUEST_TIMEOUT if timeout is None else timeout
+        try:
+            msg = slot.get(timeout=limit)
+        except queue.Empty:
+            with self._state_lock:
+                self._pending.pop(rid, None)
+            # A server that cannot answer in time is not trusted with
+            # the next question either; eviction starts a fresh one.
+            self.dead = True
+            raise ToolError(
+                "Python language server (%s) timed out after %ds "
+                "waiting for %s" % (self.command[0], limit,
+                                    label or method))
+        if msg is None:  # EOF: the reader woke every waiter
+            raise ToolError("Python language server (%s) closed the "
+                            "connection" % self.command[0])
+        if "error" in msg:
+            err = msg.get("error") or {}
+            raise ToolError("Python language server error on %s: %s"
+                            % (label or method,
+                               err.get("message") or err))
+        return msg.get("result")
+
+    def _read_loop(self):
+        stream = self.proc.stdout
+        try:
+            while True:
+                headers = {}
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        return
+                    line = line.strip()
+                    if not line:
+                        break
+                    name, _, value = line.partition(b":")
+                    headers[name.strip().lower()] = value.strip()
+                length = int(headers.get(b"content-length") or 0)
+                if length <= 0:
+                    continue
+                body = stream.read(length)
+                if not body or len(body) < length:
+                    return
+                try:
+                    msg = json.loads(body.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    continue  # tolerate stray output on stdout
+                if isinstance(msg, dict):
+                    self._route(msg)
+        except Exception:
+            pass
+        finally:
+            self.dead = True
+            with self._state_lock:
+                pending = list(self._pending.values())
+                self._pending.clear()
+            for slot in pending:
+                slot.put(None)
+            with self._diag_cond:
+                self._diag_cond.notify_all()
+
+    def _route(self, msg):
+        method = msg.get("method")
+        if method and "id" in msg:
+            # Server-to-client request: answer so the server is never
+            # left waiting. workspace/configuration expects one entry
+            # per requested item; everything else gets null.
+            if method == "workspace/configuration":
+                items = (msg.get("params") or {}).get("items") or []
+                result = [None] * len(items)
+            else:
+                result = None
+            try:
+                self._send({"jsonrpc": "2.0", "id": msg["id"],
+                            "result": result})
+            except ToolError:
+                pass
+            return
+        if method == "textDocument/publishDiagnostics":
+            params = msg.get("params") or {}
+            with self._diag_cond:
+                self._diagnostics[params.get("uri", "")] = \
+                    params.get("diagnostics") or []
+                self._diag_cond.notify_all()
+            return
+        if method:
+            return  # other notifications need no answer
+        with self._state_lock:
+            slot = self._pending.pop(msg.get("id"), None)
+        if slot is not None:
+            slot.put(msg)
+
+    # -- documents ----------------------------------------------------
+
+    def _ensure_open(self, path):
+        """didOpen `path` (re-opening when it changed on disk, so the
+        server always answers about the current text). Returns
+        (uri, freshly_opened)."""
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        uri = _lsp_uri(path)
+        known = self._open_docs.get(uri)
+        if known is not None and known[0] == text:
+            return uri, False
+        if known is not None:
+            self._notify("textDocument/didClose",
+                         {"textDocument": {"uri": uri}})
+            with self._diag_cond:
+                self._diagnostics.pop(uri, None)
+                self._diag_waited.discard(uri)
+            version = known[1] + 1
+        else:
+            version = 1
+        self._open_docs[uri] = (text, version)
+        self._notify("textDocument/didOpen", {"textDocument": {
+            "uri": uri, "languageId": "python",
+            "version": version, "text": text}})
+        return uri, True
+
+    def request_at(self, method, path, line, character):
+        """definition/references for a 1-based line/character."""
+        uri, _fresh = self._ensure_open(path)
+        params = {"textDocument": {"uri": uri},
+                  "position": {"line": line - 1,
+                               "character": character - 1}}
+        if method == "textDocument/references":
+            params["context"] = {"includeDeclaration": True}
+        return self._request(method, params,
+                             label=method.rsplit("/", 1)[-1])
+
+    def diagnostics(self, path):
+        """Published diagnostics for `path`, or None when the server
+        published none within the bounded wait. The wait happens once
+        per open; later calls return what was published (or None)
+        without waiting again."""
+        uri, fresh = self._ensure_open(path)
+        with self._diag_cond:
+            if uri not in self._diagnostics and (
+                    fresh or uri not in self._diag_waited):
+                self._diag_waited.add(uri)
+                deadline = time.monotonic() + LSP_DIAGNOSTICS_TIMEOUT
+                while uri not in self._diagnostics and not self.dead:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._diag_cond.wait(timeout=remaining)
+            result = self._diagnostics.get(uri)
+        return None if result is None else list(result)
+
+    # -- shutdown -------------------------------------------------------
+
+    def close(self):
+        """shutdown + exit, escalating to SIGTERM/SIGKILL of the whole
+        process group when the server does not leave. Idempotent and
+        never raises, so session teardown and atexit can both call it."""
+        if self._closed:
+            return
+        self._closed = True
+        proc = getattr(self, "proc", None)
+        try:
+            if proc is not None and proc.poll() is None:
+                if not self.dead:
+                    try:
+                        self._request("shutdown", {}, timeout=2,
+                                      label="shutdown")
+                        self._notify("exit", {})
+                    except Exception:
+                        pass
+                try:
+                    # A dead (crashed/timed-out) server gets only a
+                    # grace moment before the group is terminated.
+                    proc.wait(timeout=0.2 if self.dead else 2)
+                except subprocess.TimeoutExpired:
+                    _bg_kill(proc)
+        except Exception:
+            pass
+        for stream in (getattr(proc, "stdin", None),
+                       getattr(proc, "stdout", None)):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+        try:
+            self._stderr.close()
+            os.unlink(self._stderr_path)
+        except Exception:
+            pass
+
+
+def _get_lsp_client(ctx):
+    """The project's language server, started on first use. Cached on
+    the context keyed by project root; a dead client is replaced."""
+    clients = getattr(ctx, "lsp_clients", None)
+    if clients is None:
+        clients = ctx.lsp_clients = {}
+        ctx._lsp_lock = threading.Lock()
+    with ctx._lsp_lock:
+        client = clients.get(str(ctx.root))
+        if client is not None and (client.dead
+                                   or client.proc.poll() is not None):
+            clients.pop(str(ctx.root), None)
+            client.close()
+            client = None
+        if client is None:
+            client = LspClient(ctx.root, _lsp_server_command(),
+                               _child_env(ctx),
+                               no_network=_ctx_no_network(ctx))
+            clients[str(ctx.root)] = client
+            # Backstop for exit paths that never reach
+            # finish_background_tasks; close() is idempotent.
+            import atexit
+            atexit.register(client.close)
+        return client
+
+
+def close_lsp_clients(ctx):
+    """Shut down every language server this context started. Called
+    from finish_background_tasks, i.e. at session end."""
+    clients = getattr(ctx, "lsp_clients", None) or {}
+    for client in list(clients.values()):
+        client.close()
+    clients.clear()
+
+
+def _lsp_display_path(ctx, path):
+    try:
+        return Path(path).relative_to(ctx.root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _lsp_snippet(path, line, cache):
+    """The stripped source line at 1-based `line`, or ''."""
+    if path not in cache:
+        try:
+            cache[path] = Path(path).read_text(
+                encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            cache[path] = []
+    lines = cache[path]
+    if 1 <= line <= len(lines):
+        return lines[line - 1].strip()[:160]
+    return ""
+
+
+def _format_lsp_locations(ctx, result, action, path, line, character):
+    if isinstance(result, dict):
+        result = [result]
+    locations = []
+    for loc in result or []:
+        if not isinstance(loc, dict):
+            continue
+        uri = loc.get("uri") or loc.get("targetUri")
+        rng = (loc.get("range") or loc.get("targetSelectionRange")
+               or loc.get("targetRange") or {})
+        start = rng.get("start") or {}
+        target = _lsp_path_from_uri(uri)
+        if target is None:
+            continue
+        locations.append((target, int(start.get("line") or 0) + 1,
+                          int(start.get("character") or 0) + 1))
+    where = "%s:%d:%d" % (_lsp_display_path(ctx, path), line, character)
+    if not locations:
+        return "no %s found at %s" % (action, where)
+    cache = {}
+    lines = ["%s for %s (%d):" % (action, where, len(locations))]
+    for target, lno, col in locations[:LSP_MAX_RESULTS]:
+        entry = "%s:%d:%d" % (_lsp_display_path(ctx, target), lno, col)
+        snippet = _lsp_snippet(target, lno, cache)
+        if snippet:
+            entry += ": " + snippet
+        lines.append(entry)
+    if len(locations) > LSP_MAX_RESULTS:
+        lines.append("... and %d more (capped at %d)"
+                     % (len(locations) - LSP_MAX_RESULTS, LSP_MAX_RESULTS))
+    return "\n".join(lines)
+
+
+_LSP_SEVERITIES = {1: "error", 2: "warning", 3: "information", 4: "hint"}
+
+
+def _format_lsp_diagnostics(ctx, path, diagnostics):
+    display = _lsp_display_path(ctx, path)
+    if diagnostics is None:
+        return ("no diagnostics published for %s within %ds (the "
+                "server may still be analysing, or reports none)"
+                % (display, LSP_DIAGNOSTICS_TIMEOUT))
+    if not diagnostics:
+        return "no diagnostics for %s" % display
+
+    def sort_key(diag):
+        start = (diag.get("range") or {}).get("start") or {}
+        return (start.get("line") or 0, start.get("character") or 0,
+                diag.get("severity") or 0)
+
+    lines = ["diagnostics for %s (%d):" % (display, len(diagnostics))]
+    for diag in sorted(diagnostics, key=sort_key)[:LSP_MAX_RESULTS]:
+        start = (diag.get("range") or {}).get("start") or {}
+        entry = "%s:%d:%d: %s: %s" % (
+            display, int(start.get("line") or 0) + 1,
+            int(start.get("character") or 0) + 1,
+            _LSP_SEVERITIES.get(diag.get("severity"), "error"),
+            " ".join(str(diag.get("message") or "").split()))
+        extras = [str(diag[k]) for k in ("source", "code")
+                  if diag.get(k) not in (None, "")]
+        if extras:
+            entry += " (%s)" % ", ".join(extras)
+        lines.append(entry)
+    if len(diagnostics) > LSP_MAX_RESULTS:
+        lines.append("... and %d more (capped at %d)"
+                     % (len(diagnostics) - LSP_MAX_RESULTS,
+                        LSP_MAX_RESULTS))
+    return "\n".join(lines)
+
+
+def tool_lsp(ctx, action, path, line=None, character=None):
+    if action not in ("definition", "references", "diagnostics"):
+        raise ToolError("lsp action must be 'definition', 'references' "
+                        "or 'diagnostics', not %r" % (action,))
+    target = _resolve(ctx, path)
+    if not target.is_file():
+        raise ToolError("no such file: %s" % path)
+    if target.suffix != ".py":
+        raise ToolError("lsp only supports Python files for now: %s"
+                        % path)
+    if action != "diagnostics":
+        for name, value in (("line", line), ("character", character)):
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or value < 1:
+                raise ToolError("lsp %s needs a 1-based integer %s"
+                                % (action, name))
+    client = _get_lsp_client(ctx)
+    try:
+        if action == "diagnostics":
+            return _format_lsp_diagnostics(
+                ctx, target, client.diagnostics(target))
+        result = client.request_at("textDocument/" + action, target,
+                                   line, character)
+        return _format_lsp_locations(ctx, result, action, target,
+                                     line, character)
+    except ToolError:
+        if client.dead:
+            # Never reuse a crashed/timed-out server: evict it so the
+            # next call starts fresh. A plain server error (bad
+            # position, ...) keeps the healthy client.
+            with ctx._lsp_lock:
+                if ctx.lsp_clients.get(str(ctx.root)) is client:
+                    ctx.lsp_clients.pop(str(ctx.root), None)
+            client.close()
+        raise
+
+
+# --------------------------------------------------------------------------
 # Scaffold templates — the one-prompt app builder's starting points.
 # {{NAME}} / {{NAME_SLUG}} are replaced with the project name. Deliberately
 # minimal but complete: every template runs as-is after its install step.
@@ -3544,7 +4093,10 @@ def finish_background_tasks(ctx, messages=None):
     task's final output. When `messages` is given, the summary is
     appended to the session transcript as an assistant message, so the
     work is preserved; otherwise the tasks are just stopped. Returns
-    the summary text (\"\" when there were no tasks)."""
+    the summary text (\"\" when there were no tasks). Language servers
+    started by the lsp tool shut down here too (issue #20): this is
+    the session-end path every run mode goes through."""
+    close_lsp_clients(ctx)
     if not ctx.background_tasks:
         return ""
     lines = ["[background tasks finished at session end]"]
@@ -4642,6 +5194,7 @@ TOOL_FUNCS = {
     "list_files": tool_list_files,
     "grep": tool_grep,
     "search_code": tool_search_code,
+    "lsp": tool_lsp,
     "run_shell": tool_run_shell,
     "task_output": tool_task_output,
     "task_stop": tool_task_stop,
@@ -4678,7 +5231,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
     "read_file", "read_many_files", "view_image", "list_files", "grep",
-    "search_code", "task_output", "read_url", "web_search", "site_info",
+    "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
 })
 
@@ -8314,6 +8867,8 @@ def _describe_call(name, args):
         return "grep %r" % args.get("pattern", "")
     if name == "search_code":
         return "search_code %r" % args.get("pattern", "")
+    if name == "lsp":
+        return "lsp %s %s" % (args.get("action", ""), args.get("path", ""))
     if name == "loophalt_scan":
         return "loophalt scan %s" % args.get("path", ".")
     if name == "list_files":

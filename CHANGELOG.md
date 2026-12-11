@@ -46,6 +46,23 @@
   the real loaders, discovery/precedence, collision namespacing and
   the validate error cases (692 total).
 
+- LSP tool (fixes #20). The new read-only `lsp` tool asks a Python
+  language server — pyright (`pyright-langserver --stdio`) or
+  jedi-language-server, whichever is on PATH, or the command in
+  `NEXVORA_LSP_PYTHON` — for the definition or references of the
+  symbol at a 1-based line/column, or a file's published diagnostics,
+  returning `file:line:column` locations with the source line (capped
+  at 100). The server starts lazily on the first call for a project,
+  is reused for the session, and shuts down with it; with no server
+  installed the tool returns a clear error naming what to install
+  (`pip install pyright` / `pip install jedi-language-server`), and a
+  hung or crashed server times out as a tool error instead of hanging
+  the agent loop. 10 new selftests drive a fake LSP server
+  (`tests/fake_lsp_server.py`) against a fixture project with a known
+  cross-file reference, covering lazy start/reuse/shutdown, the
+  missing-server error, discovery order and the hang timeout
+  (702 total).
+
 - Built-in sub-agent roles: explore, plan and general (fixes #61).
   The three roles ship with the agent and appear in the sub-agents
   catalogue (and `/agents`, labelled `built-in`) alongside user

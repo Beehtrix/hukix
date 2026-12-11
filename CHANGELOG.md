@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Persistent shell sessions: `shell_session` + `write_stdin`
+  (fixes #18). Every `run_shell` call used to start a fresh process,
+  so the agent could not drive interactive programs. `shell_session`
+  now opens a process once and keeps it alive across calls — a
+  Python REPL, a database console, a debugger, a dev server that
+  asks questions — defaulting to an interactive shell whose cwd and
+  environment persist between inputs; `write_stdin` sends input
+  verbatim (a line, a bare newline, or Ctrl+C to interrupt the
+  running program without killing the session; empty input polls)
+  and returns the output produced since the last read, settling when
+  output goes quiet. On POSIX the process runs on a pseudo-terminal
+  claimed as its controlling terminal, so prompts, echo and SIGINT
+  behave exactly as they do for a human; where no PTY is available
+  it falls back to pipes and Ctrl+C becomes an interrupt signal.
+  Opening a session is approved exactly like a `run_shell` command
+  (the approval flow is now shared), permission deny rules for
+  `run_shell` are checked against the open command and each input
+  line, and plan mode blocks both tools. Sessions idle longer than
+  `shell_session_idle_timeout` (default 900s) are reaped lazily, and
+  `finish_background_tasks` always reaps whatever is left at
+  session end, summarising it into the transcript. 11 new selftests
+  drive a real Python REPL end to end (state across writes, Ctrl+C
+  interrupting a sleep, cwd/env persistence, idle and session-end
+  reaping) (713 total).
+
 - Skill packs from a git URL (fixes #68). `nexvora skills install
   <git-url>` clones a repository into `~/.nexvora/skills/<pack>`
   (or the project's `.nexvora/skills/<pack>` with `--project`),

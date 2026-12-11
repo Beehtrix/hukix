@@ -174,6 +174,7 @@ How you work:
 - Security is part of the job, not an afterthought: after you create or significantly change code, run loophalt_scan on the changed files or the project. Fix every critical/high finding you introduced, then re-scan to prove it is gone. If loophalt_scan is unavailable, say so plainly instead of claiming the code was scanned.
 - SEO is also part of the job whenever you build or change a website: every page ships with a unique <title> and meta description written for the page's real search intent, Open Graph tags, a canonical URL, semantic HTML (one <h1>, ordered headings, alt text on images), and valid structured data (JSON-LD) where it fits. Keep sitemap.xml and robots.txt present and current. Build for speed: no blocking junk, sized images, minimal dependencies. After a web build, run site_check on the generated output the way you run loophalt_scan on code: fix every finding you introduced, then re-check to prove it is gone. When the user asks you to review or improve an existing site's SEO, start with site_info, then check: titles/descriptions, heading structure, internal linking, sitemap/robots, schema, mobile viewport, and page weight — and fix what you find in the code, not just report it.
 - Shell commands need the user's approval unless they started the session with auto-approve on. Prefer read-only commands for inspection.
+- For interactive programs (a REPL, a database console, a debugger, a dev server that asks questions), open a persistent session with shell_session and drive it with write_stdin instead of repeated run_shell calls; cwd and environment persist in a shell session, and Ctrl+C (\u0003) interrupts the program without killing the session.
 - Permission rules in .nexvora/permissions.json can auto-allow or deny tools by name with an optional argument glob (deny wins over allow; "ask" is the fallback). Plan mode still blocks writes regardless of rules.
 - Skills from ~/.nexvora/skills/ and the project's .nexvora/skills/ are listed in your instructions with one-line descriptions. Project skills override user-level skills of the same name. When a task matches a skill's description, load it with use_skill and follow the instructions it returns. Plugin bundles in ~/.nexvora/plugins/ and the project's .nexvora/plugins/ contribute commands, skills, sub-agents and hooks namespaced "<plugin>:<name>" (e.g. the skill "my-plugin:review"); use the full namespaced name exactly as listed.
 - Sub-agents are listed in your instructions with one-line descriptions: the built-in explore (read-only search), plan (read-only, produces a step plan) and general (full tools) roles, plus any definitions from .hukix/agents/*.md (project) and ~/.hukix/agents/*.md (user-level), which override a built-in of the same name. When a task matches a sub-agent's description, delegate it with spawn_agent and pass that sub-agent's name in the agent argument; its tool restrictions are enforced by the dispatcher, so a child that tries a tool outside its definition gets an error instead of running it. The user can also force one in the REPL with @name. When parallel children would edit the same files, pass isolation 'worktree' (spawn_agent or spawn_agents) so each child works in its own temporary git worktree on a scratch branch; its changes come back as a patch for you to apply, or are discarded with on_complete 'discard', and the worktree is removed afterwards.
@@ -450,6 +451,50 @@ TOOL_SPECS = [
             "task_id": {"type": "string", "description": "Background task id from run_shell, e.g. 'bg-1'"},
         },
         "required": ["task_id"],
+    },
+    {
+        "name": "shell_session",
+        "description": ("Open, list or close a persistent shell session that stays alive across "
+                        "calls, for interactive programs run_shell cannot drive: a Python REPL, "
+                        "a database console, a debugger, a dev server that asks questions. "
+                        "action 'open' (default) starts command (default: an interactive shell, "
+                        "so cwd and environment persist between inputs) on a pseudo-terminal "
+                        "where available and returns a session id like 'sh-1' plus its first "
+                        "output; opening is approved exactly like a run_shell command. "
+                        "action 'list' shows open sessions; action 'close' with session_id "
+                        "stops one and returns its final output. Sessions are reaped after "
+                        "sitting idle (shell_session_idle_timeout, default 900s) and always "
+                        "when the agent session ends."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["open", "list", "close"], "description": "What to do (default 'open')"},
+                "command": {"type": "string", "description": "For 'open': the interactive program to start, e.g. 'python3 -i' or 'sqlite3 app.db'. Omit for an interactive shell"},
+                "session_id": {"type": "string", "description": "For 'close': the session id from 'open', e.g. 'sh-1'"},
+                "wait_seconds": {"type": "number", "description": "For 'open': how long to wait for first output to settle (default 2, max 60)"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "write_stdin",
+        "description": ("Send input to a persistent shell session opened with shell_session and "
+                        "return the output produced since the last read. Input is sent verbatim: "
+                        "include the trailing newline to submit a line, send a bare newline to "
+                        "answer a prompt, or send the Ctrl+C character (\\u0003) to interrupt "
+                        "the running program without killing the session. Empty input polls for "
+                        "new output. The call returns when output settles, the process exits, or "
+                        "wait_seconds runs out; a command still running silently returns early, "
+                        "so poll with empty input for more output."),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Session id from shell_session, e.g. 'sh-1'"},
+                "input": {"type": "string", "description": "Text to send verbatim, including any trailing newline; empty polls for output"},
+                "wait_seconds": {"type": "number", "description": "How long to wait for output to settle (default 5, max 60)"},
+            },
+            "required": ["session_id"],
+        },
     },
     {
         "name": "scaffold_project",
@@ -896,7 +941,8 @@ class Context:
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, small_model=None,
-                 fallback_providers=None):
+                 fallback_providers=None,
+                 shell_session_idle_timeout=900):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -985,6 +1031,13 @@ class Context:
         # i.e. session end) shuts them down.
         self.lsp_clients = {}
         self._lsp_lock = threading.Lock()
+        # Persistent shell sessions (issue #18): shell_session stores
+        # the live process + output buffer here, keyed by session id
+        # ("sh-1", ...). Idle sessions are reaped lazily; whatever is
+        # left is reaped by finish_background_tasks at session end.
+        self.shell_sessions = {}
+        self._shell_session_seq = 0
+        self.shell_session_idle_timeout = shell_session_idle_timeout
         # Session token usage (issue #55): accumulated across turns by
         # agent_turn and saved with the session so exports can report
         # totals. Restored on resume by restore_session_checkpoints.
@@ -3813,8 +3866,10 @@ _PERMISSIONS_FILENAME = "permissions.json"
 def _permission_arg_string(name, args):
     """Canonical string a rule's "args" glob is matched against."""
     args = args or {}
-    if name == "run_shell":
+    if name in ("run_shell", "shell_session"):
         return str(args.get("command", ""))
+    if name == "write_stdin":
+        return str(args.get("input", ""))
     if name == "move_file":
         return str(args.get("src", ""))
     if "path" in args:
@@ -3902,34 +3957,11 @@ def check_permission(ctx, name, args):
 # and the environment scrub limiting what an approved command can do.
 # Do not "fix" run_shell by routing it through _resolve.
 def tool_run_shell(ctx, command, run_in_background=False):
-    allowed = _shell_allowlisted(command, ctx.allow_shell)
-    if not ctx.auto_yes and not allowed:
-        ctx.print_fn("[shell] %s" % command)
-        try:
-            answer = ctx.input_fn("Allow this command? [y/N/e] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer in ("e", "edit"):
-            # Edit the command at the prompt, then run the edited
-            # version (re-checked against the deny rules first).
-            try:
-                edited = ctx.input_fn(
-                    "Edited command (empty cancels): ").strip()
-            except EOFError:
-                edited = ""
-            if not edited:
-                return "user declined to run this command"
-            if check_permission(ctx, "run_shell",
-                                {"command": edited}) == "deny":
-                return ("denied by permission rule in "
-                        ".nexvora/permissions.json: run_shell is not "
-                        "allowed here")
-            command = edited
-            allowed = _shell_allowlisted(command, ctx.allow_shell)
-        elif answer not in ("y", "yes"):
-            return "user declined to run this command"
-    if allowed and not ctx.auto_yes:
-        ctx.print_fn("[shell · allowlisted] %s" % command)
+    # Approval (including the edit-at-the-prompt flow) is shared with
+    # shell_session via _approve_shell_command (issue #18).
+    command, _allowed, error = _approve_shell_command(ctx, command)
+    if command is None:
+        return error
     if run_in_background:
         return _bg_start(ctx, command)
     argv, use_shell = _shell_invocation(ctx, command)
@@ -4097,8 +4129,15 @@ def finish_background_tasks(ctx, messages=None):
     started by the lsp tool shut down here too (issue #20): this is
     the session-end path every run mode goes through."""
     close_lsp_clients(ctx)
+    session_lines = finish_shell_sessions(ctx)
     if not ctx.background_tasks:
-        return ""
+        if not session_lines:
+            return ""
+        lines = ["[background tasks finished at session end]"] + session_lines
+        summary = "\n".join(lines)
+        if messages is not None:
+            messages.append({"role": "assistant", "content": summary})
+        return summary
     lines = ["[background tasks finished at session end]"]
     for task_id in sorted(ctx.background_tasks,
                           key=lambda t: int(t.split("-")[1])):
@@ -4119,10 +4158,414 @@ def finish_background_tasks(ctx, messages=None):
         except OSError:
             pass
         task["output_read"] = True
+    lines += session_lines
     summary = "\n".join(lines)
     if messages is not None and len(lines) > 1:
         messages.append({"role": "assistant", "content": summary})
     return summary if len(lines) > 1 else ""
+
+
+# --------------------------------------------------------------------------
+# Persistent shell sessions (issue #18)
+#
+# run_shell starts a fresh process per call, so the agent cannot drive
+# interactive programs: a Python REPL, a database console, a debugger,
+# or a dev server that asks questions. shell_session opens a process
+# once and keeps it alive across calls (cwd and environment persist in
+# a shell session); write_stdin sends input — a line, a bare newline,
+# or Ctrl+C ("\u0003") — and returns the output produced since the
+# last read. On POSIX the process runs on a pseudo-terminal, so REPLs
+# behave exactly as they do for a human (prompt, echo, line editing,
+# SIGINT from Ctrl+C); where no PTY is available (Windows) it falls
+# back to pipes, and Ctrl+C is translated to an interrupt signal.
+# Sessions idle longer than ctx.shell_session_idle_timeout are reaped
+# lazily on the next session tool call, and finish_background_tasks
+# (session end, child-agent end) always reaps whatever is left, so a
+# session process never outlives the agent session that opened it.
+# Opening a session is approved exactly like a run_shell command —
+# that approval covers the session; permission deny rules for
+# run_shell are also checked against the open command and against
+# each line sent with write_stdin.
+# --------------------------------------------------------------------------
+
+SHELL_SESSION_QUIET_SECONDS = 0.25
+SHELL_SESSION_MAX_WAIT = 60.0
+SHELL_SESSION_BUFFER_LIMIT = 262144
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def _strip_ansi(text):
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _shell_session_wait(wait_seconds, default):
+    try:
+        wait = float(default if wait_seconds is None else wait_seconds)
+    except (TypeError, ValueError):
+        raise ToolError("wait_seconds must be a number")
+    return max(0.0, min(wait, SHELL_SESSION_MAX_WAIT))
+
+
+def _approve_shell_command(ctx, command):
+    """The run_shell approval prompt, shared with shell_session.
+
+    Returns (command, allowed, error): command is None when the user
+    declined (error says why, in the same words run_shell has always
+    returned); allowed is True when the command is allowlisted.
+    """
+    allowed = _shell_allowlisted(command, ctx.allow_shell)
+    if not ctx.auto_yes and not allowed:
+        ctx.print_fn("[shell] %s" % command)
+        try:
+            answer = ctx.input_fn("Allow this command? [y/N/e] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer in ("e", "edit"):
+            try:
+                edited = ctx.input_fn(
+                    "Edited command (empty cancels): ").strip()
+            except EOFError:
+                edited = ""
+            if not edited:
+                return None, False, "user declined to run this command"
+            if check_permission(ctx, "run_shell",
+                                {"command": edited}) == "deny":
+                return None, False, (
+                    "denied by permission rule in "
+                    ".nexvora/permissions.json: run_shell is not "
+                    "allowed here")
+            command = edited
+            allowed = _shell_allowlisted(command, ctx.allow_shell)
+        elif answer not in ("y", "yes"):
+            return None, False, "user declined to run this command"
+    if allowed and not ctx.auto_yes:
+        ctx.print_fn("[shell · allowlisted] %s" % command)
+    return command, allowed, None
+
+
+def _session_reader(session):
+    """Drain the session's output into its buffer (reader thread)."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    fd = session["read_fd"]
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            break
+        text = decoder.decode(chunk)
+        with session["cond"]:
+            session["buffer"] += text
+            if len(session["buffer"]) > SHELL_SESSION_BUFFER_LIMIT:
+                drop = len(session["buffer"]) - SHELL_SESSION_BUFFER_LIMIT
+                session["buffer"] = session["buffer"][drop:]
+                session["read_offset"] = max(
+                    0, session["read_offset"] - drop)
+            session["last_output_at"] = time.monotonic()
+            session["cond"].notify_all()
+    with session["cond"]:
+        session["buffer"] += decoder.decode(b"", final=True)
+        session["eof"] = True
+        session["cond"].notify_all()
+
+
+def _session_collect(session, wait_seconds):
+    """Wait for output to settle, then return the unread chunk.
+
+    Settles when the process exits, when no new output has arrived
+    for SHELL_SESSION_QUIET_SECONDS, or when wait_seconds runs out —
+    whichever comes first. wait_seconds=0 returns whatever is already
+    buffered. The returned chunk is everything since the last read.
+    """
+    start = time.monotonic()
+    deadline = start + wait_seconds
+    with session["cond"]:
+        start_len = len(session["buffer"])
+        while wait_seconds > 0:
+            if session["eof"] or session["proc"].poll() is not None:
+                # Give the reader a moment to drain the final bytes.
+                session["cond"].wait(timeout=0.05)
+                break
+            now = time.monotonic()
+            if len(session["buffer"]) > start_len:
+                # Output is flowing: settle once it goes quiet. A
+                # command still running silently (a long compile)
+                # returns here too — poll with empty input for more.
+                quiet_for = now - session["last_output_at"]
+                if quiet_for >= SHELL_SESSION_QUIET_SECONDS and \
+                        now >= session["collect_after"]:
+                    break
+            elif now - start >= min(wait_seconds, 1.0):
+                # Nothing at all yet (slow start, or a command with
+                # no output): do not block the whole wait on silence.
+                break
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            session["cond"].wait(timeout=min(
+                remaining, SHELL_SESSION_QUIET_SECONDS))
+        chunk = session["buffer"][session["read_offset"]:]
+        session["read_offset"] = len(session["buffer"])
+    return _strip_ansi(chunk)
+
+
+def _session_status(session):
+    proc = session["proc"]
+    if proc.poll() is None:
+        return "running"
+    return "exited (exit code %s)" % proc.returncode
+
+
+def _session_close(ctx, session, kill=True):
+    """Reap one session: kill if asked, close fds, drop the record."""
+    proc = session["proc"]
+    if kill and proc.poll() is None:
+        _bg_kill(proc)
+    for key in ("master_fd", "read_fd"):
+        fd = session.get(key)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            session[key] = None
+    if session.get("stdin") is not None:
+        try:
+            session["stdin"].close()
+        except (OSError, ValueError):
+            pass
+        session["stdin"] = None
+    reader = session.get("reader")
+    if reader is not None and reader.is_alive():
+        reader.join(timeout=2)
+    ctx.shell_sessions.pop(session["id"], None)
+
+
+def _reap_idle_shell_sessions(ctx):
+    """Close sessions idle past the timeout; returns their ids."""
+    timeout = getattr(ctx, "shell_session_idle_timeout", 900)
+    if not timeout or timeout <= 0:
+        return []
+    now = time.monotonic()
+    reaped = []
+    for session in list(getattr(ctx, "shell_sessions", {}).values()):
+        if now - session["last_activity_at"] > timeout:
+            _session_close(ctx, session)
+            reaped.append(session["id"])
+    return reaped
+
+
+def finish_shell_sessions(ctx):
+    """Reap every shell session; summary lines for finish_* callers."""
+    sessions = getattr(ctx, "shell_sessions", {})
+    if not sessions:
+        return []
+    lines = []
+    for session_id in sorted(sessions,
+                             key=lambda s: int(s.split("-")[1])):
+        session = sessions[session_id]
+        status = _session_status(session)
+        tail = _strip_ansi(
+            session["buffer"][session["read_offset"]:])[-2000:]
+        _session_close(ctx, session)
+        lines.append("- %s (%s): shell session %s, reaped at session end"
+                     % (session_id, session["command"], status))
+        if tail.strip():
+            lines.append("  final output:\n%s" % tail)
+    return lines
+
+
+def _open_shell_session(ctx, command, wait_seconds):
+    if command is None or (isinstance(command, str)
+                           and not command.strip()):
+        shell = os.environ.get("SHELL") or "/bin/sh"
+        command = "%s -i" % shlex.quote(shell)
+    if not isinstance(command, str):
+        raise ToolError("shell_session command must be a string")
+    if check_permission(ctx, "run_shell", {"command": command}) == "deny":
+        return ("denied by permission rule in .nexvora/permissions.json: "
+                "run_shell is not allowed here")
+    command, _allowed, error = _approve_shell_command(ctx, command)
+    if command is None:
+        return error
+    argv, use_shell = _shell_invocation(ctx, command)
+    master_fd = None
+    read_fd = None
+    stdin_pipe = None
+    try:
+        import pty
+        master_fd, slave_fd = pty.openpty()
+    except (ImportError, OSError):
+        master_fd = slave_fd = None
+    kwargs = {"shell": use_shell, "cwd": str(ctx.root),
+              "env": _child_env(ctx)}
+    if master_fd is not None:
+        def _become_controlling():
+            # New session + claim the PTY as controlling terminal, so
+            # the line discipline delivers SIGINT for Ctrl+C and the
+            # shell gets job control — exactly like a human's
+            # terminal. stdin (fd 0) is the PTY slave at this point.
+            os.setsid()
+            try:
+                import fcntl
+                import termios
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            except (ImportError, OSError):
+                pass
+        kwargs.update({"stdin": slave_fd, "stdout": slave_fd,
+                       "stderr": slave_fd, "close_fds": True,
+                       "preexec_fn": _become_controlling})
+    else:
+        kwargs.update({"stdin": subprocess.PIPE,
+                       "stdout": subprocess.PIPE,
+                       "stderr": subprocess.STDOUT})
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except Exception:
+        if master_fd is not None:
+            os.close(master_fd)
+            os.close(slave_fd)
+        raise
+    if master_fd is not None:
+        os.close(slave_fd)
+        read_fd = master_fd
+    else:
+        stdin_pipe = proc.stdin
+        read_fd = proc.stdout.fileno()
+    ctx._shell_session_seq += 1
+    session_id = "sh-%d" % ctx._shell_session_seq
+    now = time.monotonic()
+    session = {
+        "id": session_id, "command": command, "proc": proc,
+        "master_fd": master_fd, "read_fd": read_fd,
+        "stdin": stdin_pipe, "buffer": "", "read_offset": 0,
+        "eof": False, "cond": threading.Condition(),
+        "last_output_at": now, "last_activity_at": now,
+        "collect_after": now + SHELL_SESSION_QUIET_SECONDS,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    reader = threading.Thread(target=_session_reader, args=(session,),
+                              name="nexvora-%s" % session_id, daemon=True)
+    session["reader"] = reader
+    ctx.shell_sessions[session_id] = session
+    reader.start()
+    ctx.print_fn("[shell · session %s] %s" % (session_id, command))
+    chunk = _session_collect(
+        session, _shell_session_wait(wait_seconds, 2.0))
+    return _truncate(
+        "opened shell session %s: %s (%s)\n"
+        "Send input with write_stdin (session_id %s); close it with "
+        "shell_session action 'close'. It is reaped when idle for %ss "
+        "and always at session end.\noutput:\n%s"
+        % (session_id, command, _session_status(session), session_id,
+           ctx.shell_session_idle_timeout, chunk or "(no output yet)"))
+
+
+def tool_shell_session(ctx, action="open", command=None, session_id=None,
+                       wait_seconds=None):
+    """Open, list or close persistent shell sessions (issue #18)."""
+    _reap_idle_shell_sessions(ctx)
+    action = str(action or "open").strip().lower()
+    if action == "open":
+        return _open_shell_session(ctx, command, wait_seconds)
+    if action == "list":
+        if not ctx.shell_sessions:
+            return "no shell sessions open"
+        lines = []
+        for sid in sorted(ctx.shell_sessions,
+                          key=lambda s: int(s.split("-")[1])):
+            session = ctx.shell_sessions[sid]
+            lines.append("- %s: %s (%s, started %s)"
+                         % (sid, session["command"],
+                            _session_status(session),
+                            session["started_at"]))
+        return "\n".join(lines)
+    if action == "close":
+        session = ctx.shell_sessions.get(session_id)
+        if session is None:
+            raise ToolError(
+                "no shell session %r (open one with shell_session, "
+                "list them with action 'list')" % (session_id,))
+        chunk = _session_collect(session, 0)
+        status = _session_status(session)
+        _session_close(ctx, session)
+        return _truncate(
+            "closed shell session %s (%s); it was %s\nfinal output:\n%s"
+            % (session_id, session["command"], status,
+               chunk or "(no new output)"))
+    raise ToolError(
+        "shell_session action must be 'open', 'list' or 'close' "
+        "(got %r)" % (action,))
+
+
+def tool_write_stdin(ctx, session_id, input="", wait_seconds=None):
+    """Send input to a shell session and return its new output (#18)."""
+    _reap_idle_shell_sessions(ctx)
+    session = ctx.shell_sessions.get(session_id)
+    if session is None:
+        raise ToolError(
+            "no shell session %r — it may have been closed or reaped "
+            "after sitting idle; open a new one with shell_session"
+            % (session_id,))
+    if input is None:
+        input = ""
+    if not isinstance(input, str):
+        raise ToolError("write_stdin input must be a string")
+    for line in input.splitlines():
+        if line.strip() and check_permission(
+                ctx, "run_shell", {"command": line}) == "deny":
+            return ("denied by permission rule in "
+                    ".nexvora/permissions.json: run_shell is not "
+                    "allowed here")
+    session["last_activity_at"] = time.monotonic()
+    if session["proc"].poll() is not None:
+        chunk = _session_collect(session, 0)
+        return _truncate(
+            "shell session %s (%s) has %s; input not sent\noutput:\n%s"
+            % (session_id, session["command"], _session_status(session),
+               chunk or "(no new output)"))
+    if input:
+        data = input.encode("utf-8", "replace")
+        try:
+            if session["master_fd"] is not None:
+                os.write(session["master_fd"], data)
+            elif b"\x03" in data:
+                # No PTY: a Ctrl+C byte in a pipe is just a byte, so
+                # translate it to a real interrupt signal.
+                rest = data.replace(b"\x03", b"")
+                if rest:
+                    session["stdin"].write(rest)
+                    session["stdin"].flush()
+                session["proc"].send_signal(
+                    getattr(signal, "CTRL_C_EVENT", signal.SIGINT))
+            else:
+                session["stdin"].write(data)
+                session["stdin"].flush()
+        except (OSError, ValueError) as e:
+            chunk = _session_collect(session, 0)
+            return _truncate(
+                "shell session %s (%s) is %s; could not send input "
+                "(%s)\noutput:\n%s"
+                % (session_id, session["command"],
+                   _session_status(session), e,
+                   chunk or "(no new output)"))
+        with session["cond"]:
+            session["collect_after"] = (
+                time.monotonic() + SHELL_SESSION_QUIET_SECONDS)
+    chunk = _session_collect(
+        session, _shell_session_wait(wait_seconds, 5.0))
+    session["last_activity_at"] = time.monotonic()
+    return _truncate(
+        "shell session %s (%s): %s\noutput:\n%s"
+        % (session_id, session["command"], _session_status(session),
+           chunk or "(no new output)"))
 
 
 # --------------------------------------------------------------------------
@@ -5198,6 +5641,8 @@ TOOL_FUNCS = {
     "run_shell": tool_run_shell,
     "task_output": tool_task_output,
     "task_stop": tool_task_stop,
+    "shell_session": tool_shell_session,
+    "write_stdin": tool_write_stdin,
     "scaffold_project": tool_scaffold_project,
     "read_url": tool_read_url,
     "web_search": tool_web_search,
@@ -5218,7 +5663,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
-               "run_shell",
+               "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation"}
 
@@ -9503,6 +9948,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 
 
 CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout", "auto_yes",
+               "shell_session_idle_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
@@ -12219,7 +12665,8 @@ def validate_config_data(data, path=".nexvora.json"):
                         error("fallback_models",
                               "entries like \"provider:model\" with a known "
                               "provider, or a bare model name", item)
-    for key in ("max_steps", "shell_timeout", "max_tool_output_chars"):
+    for key in ("max_steps", "shell_timeout", "max_tool_output_chars",
+                "shell_session_idle_timeout"):
         if key in data:
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -14581,6 +15028,8 @@ def main(argv=None):
                   scanner=ns.scanner,
                   print_fn=_machine_lines.append if machine_mode else None,
                   shell_timeout=ns.shell_timeout or int(cfg.get("shell_timeout") or 300),
+                  shell_session_idle_timeout=int(
+                      cfg.get("shell_session_idle_timeout") or 900),
                   plan_mode=bool(ns.plan),
                   allow_shell=cfg.get("allow_shell") or [],
                   hooks=cfg.get("hooks") or {},

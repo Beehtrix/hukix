@@ -1009,6 +1009,171 @@ class TestBackgroundShell(unittest.TestCase):
         self.assertIn("no background task", out)
 
 
+class TestShellSessions(unittest.TestCase):
+    """shell_session + write_stdin persistent sessions (#18)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda s: None)
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def _open_python(self):
+        out = la.run_tool(self.ctx, "shell_session",
+                          {"command": "%s -i" % sys.executable})
+        self.assertIn("opened shell session sh-1", out)
+        return out
+
+    def test_python_repl_state_persists_across_writes(self):
+        self._open_python()
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "x = 40\n"})
+        self.assertIn("running", out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "x + 2\n"})
+        self.assertIn("42", out)
+        # Output is incremental: the earlier result is not repeated
+        # beyond the echoed input line itself.
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "x + 3\n"})
+        self.assertIn("43", out)
+
+    def test_ctrl_c_interrupts_without_killing_session(self):
+        self._open_python()
+        la.run_tool(self.ctx, "write_stdin",
+                    {"session_id": "sh-1",
+                     "input": "import time; time.sleep(30)\n",
+                     "wait_seconds": 1})
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "\x03",
+                           "wait_seconds": 5})
+        self.assertIn("KeyboardInterrupt", out)
+        self.assertIn("running", out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "6 * 7\n"})
+        self.assertIn("42", out)
+
+    def test_shell_session_preserves_cwd_and_env(self):
+        with patch.dict(os.environ, {"SHELL": "/bin/sh"}):
+            out = la.run_tool(self.ctx, "shell_session", {})
+        self.assertIn("opened shell session sh-1", out)
+        la.run_tool(self.ctx, "write_stdin",
+                    {"session_id": "sh-1",
+                     "input": "mkdir -p sub && cd sub\n"})
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1",
+                           "input": "export MARKER=hello42; pwd\n"})
+        self.assertIn(str(self.root / "sub"), out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1",
+                           "input": "echo again-$MARKER\n"})
+        self.assertIn("again-hello42", out)
+
+    def test_bare_newline_and_poll(self):
+        self._open_python()
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "\n"})
+        self.assertIn("running", out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "",
+                           "wait_seconds": 0})
+        self.assertIn("shell session sh-1", out)
+
+    def test_list_close_and_exited_session(self):
+        self._open_python()
+        out = la.run_tool(self.ctx, "shell_session", {"action": "list"})
+        self.assertIn("- sh-1:", out)
+        self.assertIn("running", out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "exit()\n",
+                           "wait_seconds": 5})
+        self.assertIn("exited (exit code 0)", out)
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "1 + 1\n"})
+        self.assertIn("input not sent", out)
+        out = la.run_tool(self.ctx, "shell_session",
+                          {"action": "close", "session_id": "sh-1"})
+        self.assertIn("closed shell session sh-1", out)
+        self.assertEqual(self.ctx.shell_sessions, {})
+        out = la.run_tool(self.ctx, "shell_session", {"action": "list"})
+        self.assertIn("no shell sessions open", out)
+
+    def test_unknown_session_and_bad_action(self):
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-99", "input": "hi\n"})
+        self.assertIn("no shell session 'sh-99'", out)
+        out = la.run_tool(self.ctx, "shell_session",
+                          {"action": "close", "session_id": "sh-99"})
+        self.assertIn("no shell session 'sh-99'", out)
+        out = la.run_tool(self.ctx, "shell_session",
+                          {"action": "restart"})
+        self.assertIn("action must be 'open', 'list' or 'close'", out)
+
+    def test_idle_session_is_reaped(self):
+        self.ctx.shell_session_idle_timeout = 0.05
+        self._open_python()
+        proc = self.ctx.shell_sessions["sh-1"]["proc"]
+        time.sleep(0.1)
+        out = la.run_tool(self.ctx, "shell_session", {"action": "list"})
+        self.assertIn("no shell sessions open", out)
+        self.assertIsNotNone(proc.poll())
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1", "input": "1\n"})
+        self.assertIn("reaped", out)
+
+    def test_finish_reaps_sessions_into_transcript(self):
+        self._open_python()
+        proc = self.ctx.shell_sessions["sh-1"]["proc"]
+        messages = []
+        summary = la.finish_background_tasks(self.ctx, messages)
+        self.assertIsNotNone(proc.poll())
+        self.assertEqual(self.ctx.shell_sessions, {})
+        self.assertIn("sh-1", summary)
+        self.assertIn("reaped at session end", summary)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("sh-1", messages[0]["content"])
+
+    def test_open_needs_approval_like_run_shell(self):
+        ctx = la.Context(self.root, auto_yes=False,
+                         input_fn=lambda prompt: "n",
+                         print_fn=lambda s: None)
+        out = la.run_tool(ctx, "shell_session",
+                          {"command": "%s -i" % sys.executable})
+        self.assertIn("user declined", out)
+        self.assertEqual(ctx.shell_sessions, {})
+
+    def test_plan_mode_blocks_session_tools(self):
+        self.ctx.plan_mode = True
+        for name, args in (("shell_session", {}),
+                           ("write_stdin", {"session_id": "sh-1",
+                                            "input": "hi\n"})):
+            out = la.run_tool(self.ctx, name, args)
+            self.assertIn("plan mode is ON", out)
+        self.assertIn("shell_session", la.WRITE_TOOLS)
+        self.assertIn("write_stdin", la.WRITE_TOOLS)
+
+    def test_permission_deny_rule_applies_to_open_and_input(self):
+        rules = self.root / ".nexvora" / "permissions.json"
+        rules.parent.mkdir(parents=True)
+        rules.write_text(json.dumps({"rules": [
+            {"tool": "run_shell", "action": "deny",
+             "args": "rm *"}]}), encoding="utf-8")
+        out = la.run_tool(self.ctx, "shell_session",
+                          {"command": "rm -rf build"})
+        self.assertIn("denied by permission rule", out)
+        self.assertEqual(self.ctx.shell_sessions, {})
+        with patch.dict(os.environ, {"SHELL": "/bin/sh"}):
+            la.run_tool(self.ctx, "shell_session", {})
+        out = la.run_tool(self.ctx, "write_stdin",
+                          {"session_id": "sh-1",
+                           "input": "rm -rf build\n"})
+        self.assertIn("denied by permission rule", out)
+
+
 class TestServeSite(unittest.TestCase):
     """serve_site previews a built site on a free port (#95)."""
 

@@ -164,7 +164,20 @@ and the REPL can force one turn to run as one with `@name`
 (`@reviewer review the auth module`); its tool restrictions are
 enforced by the dispatcher. `/agents` lists the loaded definitions.
 See [docs/agents.md](docs/agents.md); a read-only `reviewer` example
-ships in the repo's own `.hukix/agents/`. Project memory is hierarchical: a user-level file
+ships in the repo's own `.hukix/agents/`. A **plugin bundle** packages
+any mix of those extensions in one installable folder: a `plugin.json`
+manifest (`name`, `version`, `description`) plus optional `commands/`,
+`agents/`, `skills/` and `hooks/` folders (hooks in `hooks/hooks.json`,
+the same name-to-command mapping as `.nexvora.json`). Drop the folder in
+the project's `.nexvora/plugins/` or in `~/.nexvora/plugins/` for every
+project (a project plugin overrides a user-level one of the same name);
+contained extensions register through the same loaders as their
+standalone equivalents, namespaced `<plugin>:<name>` — `/demo:review`,
+the skill `demo:checklist`, `@demo:reviewer` — so they never collide
+with standalone entries, and plugin hooks run after the configured hook
+for the same event. `nexvora plugins validate <folder>` checks a bundle
+and reports structural errors; `nexvora plugins list` shows what a
+session would load. Project memory is hierarchical: a user-level file
 (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
@@ -356,7 +369,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 681 tests, no network or API key —
+python3 -m unittest tests.selftest   # 692 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

@@ -499,13 +499,14 @@ TOOL_SPECS = [
     {
         "name": "scaffold_project",
         "description": ("Start a new website/app from a built-in template: 'html' (static site), "
+                        "'portfolio', 'blog', 'dashboard', 'docs' (static, SEO-ready), "
                         "'flask', 'fastapi', 'express', 'nextjs'. Writes a complete runnable "
                         "project skeleton into a new directory. Use this FIRST when the user asks "
                         "for a new website or app, then customise the files."),
         "input_schema": {
             "type": "object",
             "properties": {
-                "template": {"type": "string", "enum": ["html", "flask", "fastapi", "express", "nextjs"]},
+                "template": {"type": "string", "enum": ["html", "portfolio", "blog", "dashboard", "docs", "flask", "fastapi", "express", "nextjs"]},
                 "name": {"type": "string", "description": "Project name, e.g. 'Sunrise Bakery'"},
                 "directory": {"type": "string", "description": "Target directory (default: slug of the name)"},
             },
@@ -3094,8 +3095,323 @@ export default function RootLayout({ children }) {
     }
 
 
+def _seo_head(title, description, canonical="/", og_type="website", css="styles.css"):
+    """Shared <head> for the static site templates (issue #93): the same
+    SEO-ready conventions as _t_html — unique title/meta per page, Open
+    Graph, canonical and JSON-LD — so every new template passes
+    site_check exactly like the html one does."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s</title>
+<meta name="description" content="%s">
+<meta property="og:title" content="%s">
+<meta property="og:description" content="%s">
+<meta property="og:type" content="%s">
+<link rel="canonical" href="%s">
+<link rel="stylesheet" href="%s">
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "WebSite", "name": "{{NAME}}"}
+</script>
+</head>
+""" % (title, description, title, description, og_type, canonical, css)
+
+
+def _sitemap(paths):
+    urls = "\n".join("  <url><loc>%s</loc></url>" % pth for pth in paths)
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + urls + "\n</urlset>\n")
+
+
+_ROBOTS = "User-agent: *\nAllow: /\nSitemap: /sitemap.xml\n"
+
+_SITE_CSS = """* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; color: #1c2430; background: #fbfaf7; line-height: 1.6; }
+a { color: #14532d; }
+.wrap { max-width: 960px; margin: 0 auto; padding: 2rem 1.5rem; }
+nav.top { display: flex; gap: 1.25rem; align-items: center; padding: 1rem 1.5rem; border-bottom: 1px solid #e3ded2; }
+nav.top .brand { font-weight: 700; color: #1c2430; text-decoration: none; margin-right: auto; }
+footer { border-top: 1px solid #e3ded2; color: #5b6472; }
+"""
+
+
+def _t_portfolio(name):
+    index = _seo_head(
+        "{{NAME}} — Portfolio",
+        "{{NAME}} is a product designer and front-end developer building fast, accessible websites for small teams.",
+        "/", "profile") + """<body>
+<nav class="top"><a class="brand" href="index.html">{{NAME}}</a><a href="#work">Work</a><a href="#about">About</a><a href="#contact">Contact</a></nav>
+<main class="wrap">
+  <section>
+    <h1>Hi, I am {{NAME}} — I design and build websites that load fast and read clearly.</h1>
+    <p>I help small teams ship marketing sites, product pages and design systems without a six-month redesign. Recent work includes a bakery chain's online ordering pages and a documentation site for an open-source tool.</p>
+    <p><a href="#work">See selected work</a> or <a href="#contact">start a project</a>.</p>
+  </section>
+  <section id="work">
+    <h2>Selected work</h2>
+    <article><h3>Sunrise Bakery — online ordering</h3><p>Rebuilt the ordering flow for a three-store bakery: menu pages that render in under a second on shop-floor tablets, and a checkout that cut abandoned orders by a third in the first month.</p></article>
+    <article><h3>Fieldnotes — product documentation</h3><p>Designed and built a documentation site with task-based navigation and full-text search, so support tickets about basic setup dropped from daily to rare.</p></article>
+    <article><h3>Harbour Legal — client intake</h3><p>A calm, accessible intake site for a small law firm: plain-language service pages, a short enquiry form, and page weights kept under 200 KB for clients on slow connections.</p></article>
+  </section>
+  <section id="about">
+    <h2>About</h2>
+    <p>Ten years across agency and in-house roles, most recently leading front-end for a retail platform. I work in semantic HTML, modern CSS and a little JavaScript — no framework unless the project earns one.</p>
+  </section>
+  <section id="contact">
+    <h2>Contact</h2>
+    <p>Booking new projects for next quarter. Write to <a href="mailto:hello@example.com">hello@example.com</a> with a sentence about what you are building and when it needs to launch.</p>
+  </section>
+</main>
+<footer class="wrap"><small>&copy; {{NAME}}</small></footer>
+<script src="script.js"></script>
+</body>
+</html>
+"""
+    return {
+        "index.html": index,
+        "styles.css": _SITE_CSS + "h1 { font-size: 2.2rem; line-height: 1.25; }\narticle { border-top: 1px solid #e3ded2; padding: 1rem 0; }\n",
+        "script.js": "console.log('{{NAME}} portfolio loaded');\n",
+        "sitemap.xml": _sitemap(["/"]),
+        "robots.txt": _ROBOTS,
+        "README.md": "# {{NAME}}\n\nPortfolio site scaffolded by Nexvora. Serve it with any static host, or `python3 -m http.server`. Replace the project write-ups in `index.html` with real case studies and swap the contact address for your own.\n",
+    }
+
+
+def _t_blog(name):
+    def post(title, desc, canonical, heading, body_html):
+        return _seo_head(title, desc, canonical, "article", "../styles.css") + """<body>
+<nav class="top"><a class="brand" href="../index.html">{{NAME}}</a><a href="../index.html">All posts</a><a href="../about.html">About</a></nav>
+<main class="wrap">
+<article>
+<h1>%s</h1>
+%s
+</article>
+<p><a href="../index.html">Back to all posts</a></p>
+</main>
+<footer class="wrap"><small>&copy; {{NAME}}</small></footer>
+</body>
+</html>
+""" % (heading, body_html)
+
+    index = _seo_head(
+        "{{NAME}} — Blog",
+        "Notes from {{NAME}} on building for the web: performance budgets, accessible forms and shipping small sites well.",
+        "/", "website") + """<body>
+<nav class="top"><a class="brand" href="index.html">{{NAME}}</a><a href="index.html">Posts</a><a href="about.html">About</a></nav>
+<main class="wrap">
+<h1>{{NAME}}</h1>
+<p>Short, practical notes on building websites that stay fast and usable after launch day.</p>
+<section>
+<h2>Latest posts</h2>
+<article><h3><a href="posts/performance-budgets.html">Performance budgets that survive contact with reality</a></h3><p>A budget nobody checks is a wish. Here is the two-number budget I put on every project, and the build step that enforces it.</p></article>
+<article><h3><a href="posts/accessible-forms.html">Accessible forms without the framework</a></h3><p>Labels, error summaries and focus management with plain HTML — the form patterns that pass audits and help everyone finish checkout.</p></article>
+</section>
+</main>
+<footer class="wrap"><small>&copy; {{NAME}}</small></footer>
+<script src="script.js"></script>
+</body>
+</html>
+"""
+    about = _seo_head(
+        "About — {{NAME}}",
+        "About {{NAME}}: who writes this blog, what it covers, and how to get in touch.",
+        "/about.html") + """<body>
+<nav class="top"><a class="brand" href="index.html">{{NAME}}</a><a href="index.html">Posts</a><a href="about.html">About</a></nav>
+<main class="wrap">
+<h1>About {{NAME}}</h1>
+<p>{{NAME}} is written by a front-end developer who has spent a decade keeping small websites fast. Posts here are the notes I wish someone had handed me before my first production launch.</p>
+<p>Questions or corrections: <a href="mailto:hello@example.com">hello@example.com</a>.</p>
+</main>
+<footer class="wrap"><small>&copy; {{NAME}}</small></footer>
+</body>
+</html>
+"""
+    return {
+        "index.html": index,
+        "about.html": about,
+        "posts/performance-budgets.html": post(
+            "Performance budgets that survive contact with reality — {{NAME}}",
+            "Set a two-number performance budget and enforce it in the build, so a site stays fast after launch.",
+            "/posts/performance-budgets.html",
+            "Performance budgets that survive contact with reality",
+            "<p>Every slow site I have inherited started fast. The budget eroded one hero image and one analytics script at a time, because nothing pushed back.</p><p>The fix that works is small: cap total page weight and the number of requests, and check both in the build. When a change breaks the budget, the build fails with the numbers attached, and the conversation happens before launch instead of after the complaints.</p><p>Start generous — a budget the team can meet today — and tighten it quarterly. A budget that is met is a habit; a budget that is aspirational is wallpaper.</p>"),
+        "posts/accessible-forms.html": post(
+            "Accessible forms without the framework — {{NAME}}",
+            "Labels, error summaries and focus management in plain HTML: form patterns that pass audits and help everyone finish.",
+            "/posts/accessible-forms.html",
+            "Accessible forms without the framework",
+            "<p>Most form accessibility failures are not exotic. A placeholder standing in for a label, an error announced only by colour, focus left stranded after a failed submit.</p><p>Plain HTML fixes all three: a real label tied to every field, an error summary at the top that links to each problem, and focus moved to that summary when validation fails. None of it needs a framework — it needs the patterns written down once and reused.</p><p>Test with a keyboard alone before you test with anything else. If the form works there, it works almost everywhere.</p>"),
+        "styles.css": _SITE_CSS + "article { border-top: 1px solid #e3ded2; padding: 1rem 0; }\n",
+        "script.js": "console.log('{{NAME}} blog loaded');\n",
+        "sitemap.xml": _sitemap(["/", "/about.html", "/posts/performance-budgets.html", "/posts/accessible-forms.html"]),
+        "robots.txt": _ROBOTS,
+        "README.md": "# {{NAME}}\n\nBlog scaffolded by Nexvora. Add a post by copying a file in `posts/`, linking it from `index.html`, and adding it to `sitemap.xml`. Serve with any static host or `python3 -m http.server`.\n",
+    }
+
+
+def _t_dashboard(name):
+    index = _seo_head(
+        "{{NAME}} — Dashboard",
+        "The {{NAME}} operations dashboard: orders, revenue and fulfilment at a glance, updated from the sample data in script.js.",
+        "/") + """<body>
+<div class="layout">
+<aside class="sidebar">
+  <p class="brand">{{NAME}}</p>
+  <nav>
+    <a href="index.html" aria-current="page">Overview</a>
+    <a href="#orders">Orders</a>
+    <a href="#revenue">Revenue</a>
+    <a href="#activity">Activity</a>
+  </nav>
+</aside>
+<main class="content">
+<h1>Operations overview</h1>
+<section class="cards" aria-label="Key numbers">
+  <div class="card"><h2>Orders today</h2><p class="num">128</p><p>Up 12% on yesterday</p></div>
+  <div class="card"><h2>Revenue today</h2><p class="num">$4,860</p><p>Average order $38</p></div>
+  <div class="card"><h2>Awaiting fulfilment</h2><p class="num">17</p><p>Oldest waiting 3 hours</p></div>
+</section>
+<section id="revenue">
+  <h2>Revenue this week</h2>
+  <canvas id="revenue-chart" width="640" height="240" role="img" aria-label="Bar chart of daily revenue for the last seven days, peaking on Saturday"></canvas>
+  <p class="note">Sample data lives in <code>script.js</code> — replace it with a fetch to your API and the chart redraws itself.</p>
+</section>
+<section id="orders">
+  <h2>Latest orders</h2>
+  <table>
+    <thead><tr><th>Order</th><th>Customer</th><th>Total</th><th>Status</th></tr></thead>
+    <tbody>
+      <tr><td>#1042</td><td>Amara Chen</td><td>$64</td><td>Shipped</td></tr>
+      <tr><td>#1041</td><td>Jonas Weber</td><td>$38</td><td>Packing</td></tr>
+      <tr><td>#1040</td><td>Priya Nair</td><td>$92</td><td>Delivered</td></tr>
+    </tbody>
+  </table>
+</section>
+<section id="activity">
+  <h2>Recent activity</h2>
+  <ul>
+    <li>09:41 — Order #1042 shipped from the north warehouse.</li>
+    <li>09:15 — Stock for the ceramic mug set fell below 20 units.</li>
+    <li>08:52 — Weekly sales report generated and emailed to the team.</li>
+  </ul>
+</section>
+</main>
+</div>
+<script src="script.js"></script>
+</body>
+</html>
+"""
+    css = _SITE_CSS + """.layout { display: flex; min-height: 100vh; }
+.sidebar { width: 220px; flex: none; background: #14201b; color: #f6f1e7; padding: 1.5rem 1rem; }
+.sidebar .brand { font-weight: 700; margin: 0 0 1.5rem; }
+.sidebar nav a { display: block; color: #f6f1e7; text-decoration: none; padding: .4rem 0; }
+.content { flex: 1; padding: 2rem; max-width: 980px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; }
+.card { border: 1px solid #e3ded2; border-radius: 12px; padding: 1rem; background: #fff; }
+.card .num { font-size: 1.8rem; font-weight: 700; margin: .25rem 0; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .5rem .75rem; border-bottom: 1px solid #e3ded2; }
+.note { color: #5b6472; }
+"""
+    js = """// Sample weekly revenue — replace with a fetch to your API.
+const revenue = [
+  { day: "Mon", value: 3200 }, { day: "Tue", value: 3600 },
+  { day: "Wed", value: 3400 }, { day: "Thu", value: 4100 },
+  { day: "Fri", value: 4700 }, { day: "Sat", value: 5600 },
+  { day: "Sun", value: 4860 },
+];
+const canvas = document.getElementById("revenue-chart");
+if (canvas) {
+  const ctx = canvas.getContext("2d");
+  const max = Math.max(...revenue.map((d) => d.value));
+  const barW = canvas.width / revenue.length;
+  revenue.forEach((d, i) => {
+    const h = (d.value / max) * (canvas.height - 30);
+    ctx.fillStyle = "#14532d";
+    ctx.fillRect(i * barW + 8, canvas.height - 20 - h, barW - 16, h);
+    ctx.fillStyle = "#1c2430";
+    ctx.fillText(d.day, i * barW + 10, canvas.height - 6);
+  });
+}
+console.log("{{NAME}} dashboard loaded");
+"""
+    return {
+        "index.html": index,
+        "styles.css": css,
+        "script.js": js,
+        "sitemap.xml": _sitemap(["/"]),
+        "robots.txt": _ROBOTS,
+        "README.md": "# {{NAME}}\n\nAdmin dashboard scaffolded by Nexvora: sidebar layout, stat cards, a canvas revenue chart and an orders table, all fed by sample data in `script.js`. Serve with any static host or `python3 -m http.server`, then wire the data to your API.\n",
+    }
+
+
+def _t_docs(name):
+    def page(title, desc, canonical, heading, body_html):
+        return _seo_head(title, desc, canonical) + """<body>
+<div class="layout">
+<aside class="sidebar">
+  <p class="brand"><a href="index.html">{{NAME}}</a></p>
+  <nav>
+    <a href="index.html">Overview</a>
+    <a href="getting-started.html">Getting started</a>
+    <a href="configuration.html">Configuration</a>
+    <a href="faq.html">FAQ</a>
+  </nav>
+</aside>
+<main class="content">
+<h1>%s</h1>
+%s
+</main>
+</div>
+<footer class="wrap"><small>&copy; {{NAME}}</small></footer>
+<script src="script.js"></script>
+</body>
+</html>
+""" % (heading, body_html)
+
+    return {
+        "index.html": page(
+            "{{NAME}} documentation",
+            "Documentation for {{NAME}}: install it, configure it, and find answers to common questions.",
+            "/", "{{NAME}} documentation",
+            "<p>{{NAME}} helps small teams publish and maintain a website without a build pipeline. This documentation covers installation, day-to-day configuration and the questions new users ask most.</p><p>New here? Start with <a href=\"getting-started.html\">Getting started</a> — you will have a page live in about five minutes.</p>"),
+        "getting-started.html": page(
+            "Getting started — {{NAME}} documentation",
+            "Install {{NAME}}, create your first page and publish it, in about five minutes.",
+            "/getting-started.html", "Getting started",
+            "<h2>Install</h2><p>Download the latest release and unpack it anywhere on your machine. {{NAME}} is a single folder with no dependencies to install.</p><h2>Your first page</h2><p>Copy the example page, change the heading and the paragraphs, and open it in a browser. When it reads well, upload the folder to any static host — that is the whole publish step.</p><p>Next, read <a href=\"configuration.html\">Configuration</a> to set your site name and navigation.</p>"),
+        "configuration.html": page(
+            "Configuration — {{NAME}} documentation",
+            "Configure {{NAME}}: site name, navigation links and the page template, with an annotated example.",
+            "/configuration.html", "Configuration",
+            "<h2>Site name and navigation</h2><p>The site name and the navigation links live at the top of every page. Edit them once in the template and rebuild, or edit the pages directly — both are supported, and the template is the safer habit.</p><h2>Page template</h2><p>Every page shares one template: a title, a one-sentence description for search results, and the body. Keep descriptions unique per page; search engines and readers both use them to decide whether to click.</p><p>Stuck on a setting? The <a href=\"faq.html\">FAQ</a> covers the common ones.</p>"),
+        "faq.html": page(
+            "FAQ — {{NAME}} documentation",
+            "Answers to common {{NAME}} questions: hosting, custom domains, and updating pages safely.",
+            "/faq.html", "Frequently asked questions",
+            "<h2>Where can I host my site?</h2><p>Any static host works — the output is plain HTML, CSS and JavaScript with no server code. If a host can serve a folder of files, it can serve {{NAME}}.</p><h2>How do I use my own domain?</h2><p>Point the domain at your host following their instructions, then set the canonical address in the template so search results show the right URL.</p><h2>How do I update a page safely?</h2><p>Edit the page, open it locally to proofread, then upload. Keep a copy of the previous version until the new one is confirmed live.</p>"),
+        "styles.css": _SITE_CSS + """.layout { display: flex; align-items: flex-start; }
+.sidebar { width: 220px; flex: none; padding: 1.5rem 1rem; border-right: 1px solid #e3ded2; position: sticky; top: 0; }
+.sidebar .brand a { font-weight: 700; color: #1c2430; text-decoration: none; }
+.sidebar nav a { display: block; padding: .35rem 0; }
+.content { flex: 1; padding: 2rem; max-width: 760px; }
+""",
+        "script.js": "console.log('{{NAME}} docs loaded');\n",
+        "sitemap.xml": _sitemap(["/", "/getting-started.html", "/configuration.html", "/faq.html"]),
+        "robots.txt": _ROBOTS,
+        "README.md": "# {{NAME}}\n\nDocumentation site scaffolded by Nexvora: sidebar navigation with overview, getting-started, configuration and FAQ pages. Add a page by copying one, linking it from every sidebar, and adding it to `sitemap.xml`. Serve with any static host or `python3 -m http.server`.\n",
+    }
+
+
 TEMPLATES = {
     "html": _t_html,
+    "portfolio": _t_portfolio,
+    "blog": _t_blog,
+    "dashboard": _t_dashboard,
+    "docs": _t_docs,
     "flask": _t_flask,
     "fastapi": _t_fastapi,
     "express": _t_express,

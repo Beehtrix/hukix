@@ -209,8 +209,9 @@ a `.vsix`; settings and the command list are in
 ## What it does on a build
 
 1. **Plans** — a visible todo list (`todo_write`) before any file is touched
-2. **Scaffolds** — deterministic templates (plain HTML, Flask, FastAPI,
-   Express, Next.js); the HTML scaffold ships SEO-ready: unique
+2. **Scaffolds** — deterministic templates (plain HTML, portfolio,
+   blog, dashboard, docs, Flask, FastAPI, Express, Next.js); the
+   static scaffolds ship SEO-ready: unique
    title/meta per page, Open Graph, canonical, JSON-LD, sitemap.xml,
    robots.txt
 3. **Writes + builds** — runs the real build/tests; failures are parsed
@@ -234,7 +235,7 @@ a `.vsix`; settings and the command list are in
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `shell_session` / `write_stdin` | Persistent interactive session that stays alive across calls — a Python REPL, a database console, a debugger, a dev server that asks questions. `shell_session` opens (default: an interactive shell, so cwd and environment persist), lists or closes a session; `write_stdin` sends input verbatim (a line, a bare newline, or Ctrl+C to interrupt without killing the session; empty input polls) and returns the output since the last read. Opening is approved like a `run_shell` command; sessions are reaped after sitting idle (`shell_session_idle_timeout`, default 900s) and always when the agent session ends |
-| `scaffold_project` | Deterministic project templates (html/flask/fastapi/express/nextjs) |
+| `scaffold_project` | Deterministic project templates (html/portfolio/blog/dashboard/docs/flask/fastapi/express/nextjs) |
 | `read_url` | Fetch a web page as clean text |
 | `web_search` | Search the web via the Yep Search API (Ahrefs index); key from `YEP_API_KEY`, otherwise falls back to keyless DuckDuckGo Lite |
 | `site_info` | Profile any site: title/meta/OG, tech stack, headings, sitemap, robots, contacts |
@@ -371,7 +372,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 713 tests, no network or API key —
+python3 -m unittest tests.selftest   # 720 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

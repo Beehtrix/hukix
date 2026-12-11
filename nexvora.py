@@ -12898,6 +12898,115 @@ def format_session_diff(ctx, max_lines=MAX_SESSION_DIFF_LINES):
     return "\n".join(out)
 
 
+
+# --------------------------------------------------------------------------
+# /commit — draft a commit message from the session diff (issue #281)
+# --------------------------------------------------------------------------
+
+_COMMIT_SYSTEM = """You write git commit messages. Given a session diff, reply
+with ONLY a conventional commit message: a subject line like
+"feat: add export button" (type: feat, fix, docs, refactor, test or chore;
+imperative mood; at most 72 characters), then optionally a blank line and a
+short body explaining why. No code fences, no commentary."""
+
+
+def _unrelated_dirty_files(root, session_paths):
+    """Dirty paths in the working tree that the session did not touch."""
+    status = _git(root, ["status", "--porcelain=v1",
+                         "--untracked-files=all"])
+    unrelated = []
+    for line in status.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip().strip('"')
+        # Renames read "old -> new"; either side being a session path
+        # makes the entry the session's own.
+        sides = [side.strip().strip('"') for side in path.split(" -> ")]
+        if not any(side in session_paths for side in sides):
+            unrelated.append(path)
+    return unrelated
+
+
+def run_commit_command(ctx, provider, hint="", input_fn=None,
+                       print_fn=print):
+    """The /commit REPL command (issue #281).
+
+    Collects the session diff (the /diff machinery), asks the provider
+    (the small model when one is configured) for a conventional commit
+    message, shows it, and only on explicit confirmation stages the
+    session-changed files and commits them. Files the session did not
+    touch are listed before the prompt and never included: the commit
+    is pathspec-limited, so even unrelated changes already staged stay
+    staged and uncommitted. Declining stages nothing.
+    """
+    if shutil.which("git") is None:
+        print_fn("error: git is not on PATH — /commit needs git installed")
+        return
+    root = Path(ctx.root)
+    try:
+        _git(root, ["rev-parse", "--git-dir"])
+    except Exception:
+        print_fn("error: %s is not a git repository — nothing to commit"
+                 % root)
+        return
+    entries = _session_changes(ctx)
+    if not entries:
+        print_fn("Nothing to commit: no file changes this session.")
+        return
+    paths = []
+    for entry in entries:
+        if entry["src"] is not None:
+            paths.append(entry["src"])
+        paths.append(entry["path"])
+    try:
+        unrelated = _unrelated_dirty_files(root, set(paths))
+    except Exception as e:
+        print_fn("error: could not read git status: %s" % e)
+        return
+    prompt = format_session_diff(ctx, max_lines=400)
+    if hint:
+        prompt = "Hint from the user: %s\n\n%s" % (hint, prompt)
+    drafter = _provider_for_model(provider, _resolve_small_model(ctx))
+    try:
+        resp = drafter.chat(_COMMIT_SYSTEM,
+                            [{"role": "user", "content": prompt}])
+        message = (resp.get("text") or "").strip()
+    except Exception as e:
+        print_fn("error: could not draft a commit message: %s" % e)
+        return
+    # Models sometimes wrap the message in a fence despite instructions.
+    if message.startswith("```"):
+        message = "\n".join(
+            line for line in message.splitlines()
+            if not line.startswith("```")).strip()
+    if not message:
+        print_fn("error: the model returned an empty commit message")
+        return
+    print_fn("Proposed commit message:")
+    print_fn(message)
+    print_fn("Files to commit: %s" % ", ".join(
+        entry["path"] for entry in entries))
+    if unrelated:
+        print_fn("Unrelated dirty files (not included): %s"
+                 % ", ".join(unrelated))
+    ask = input_fn or input
+    try:
+        answer = ask("Commit these files with this message? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print_fn("Commit cancelled; nothing staged or committed.")
+        return
+    try:
+        _git(root, ["add", "-A", "--"] + paths)
+        _git(root, ["commit", "-m", message, "--"] + paths)
+        short = _git(root, ["rev-parse", "--short", "HEAD"]).strip()
+    except Exception as e:
+        print_fn("error: git commit failed: %s" % e)
+        return
+    print_fn("Committed %s: %s" % (short, message.splitlines()[0]))
+
+
 # --------------------------------------------------------------------------
 # Reviewing a pull request (issue #100)
 # --------------------------------------------------------------------------
@@ -14089,6 +14198,7 @@ REPL_COMMANDS = [
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
     ("/diff", "show everything this session has changed"),
+    ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
@@ -14388,6 +14498,11 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/diff":
         print(format_session_diff(ctx))
+        return True
+    if line == "/commit" or line.startswith("/commit "):
+        run_commit_command(ctx, session.provider,
+                           hint=line[len("/commit"):].strip(),
+                           input_fn=input_fn)
         return True
     if line == "/rewind" or line.startswith("/rewind "):
         arg = line[len("/rewind"):].strip()

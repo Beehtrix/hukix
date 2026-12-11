@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Prompt caching for the Anthropic and Gemini providers (fixes #28).
+  The Anthropic provider sends the system prompt as a cached text
+  block and puts a cache breakpoint on the last tool spec and on the
+  last message, so the stable prefix is served from the cache on the
+  next turn; the Gemini provider creates one explicit `cachedContents`
+  entry holding the system instruction and tool declarations (reused
+  while they match, 3600s TTL) and sends only the conversation with
+  it, falling back to plain requests when the model does not support
+  explicit caching, the prefix is under the model's minimum cache
+  size, or the create fails. Per-turn usage now distinguishes cached
+  input tokens (`[tokens: N in (M cached) / K out]`, `cached_input`
+  in the usage dict, session totals and exports) from the providers'
+  `cache_read_input_tokens` / `cachedContentTokenCount` fields when
+  reported. 11 new selftests (647 total).
 - MCP resources and prompts support (fixes #65). A connected MCP
   server's resources are listed and read through
   `mcp__<server>__list_resources` and `mcp__<server>__read_resource`

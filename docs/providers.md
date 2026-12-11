@@ -156,6 +156,14 @@ the env var (or no key, for a local preset) is the only route.
 - **Limitations:** hosted API usage is billed per token and may require
   credits or a billing method on the account before calls succeed.
   Responses are capped at 8,192 output tokens per call.
+- **Prompt caching:** the system prompt is sent as a cached text block
+  and a cache breakpoint is placed on the last tool spec and on the
+  last message, so the stable prefix (system prompt, tools, history
+  so far) is served from the cache on the next turn instead of being
+  billed at full price. The per-turn `[tokens: ...]` line shows how
+  many input tokens came from the cache (`[tokens: N in (M cached) /
+  K out]`), from the `cache_read_input_tokens` the API reports; the
+  spend estimate still prices all input tokens at the full rate.
 
 Troubleshooting:
 
@@ -250,6 +258,18 @@ route insists on `OPENAI_API_KEY` being set to something.
   every function call and rejects the next turn (HTTP 400) if it is not
   echoed back verbatim. Nexvora captures and replays it automatically;
   you only need to know this if you are reading provider code or logs.
+- **Prompt caching:** on models that support explicit caching
+  (Gemini 3 / 2.5 / 2.0 / 1.5 families) Nexvora creates one explicit
+  context cache holding the system instruction and the tool
+  declarations — the part of every request that never changes — and
+  sends only the conversation with it, so the stable prefix is billed
+  at the cache-read rate. The cache is created once per session and
+  reused; when the model does not support explicit caching, the
+  prefix is under the model's minimum cache size, or the create
+  fails, requests fall back to plain `generateContent` calls and
+  implicit caching still applies. The per-turn `[tokens: ...]` line
+  shows how many input tokens came from the cache, from the
+  `cachedContentTokenCount` the API reports.
 
 Troubleshooting:
 

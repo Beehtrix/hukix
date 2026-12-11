@@ -130,8 +130,9 @@ class TurnResult(str):
     callers that treat agent_turn's return as a string keep working —
     and additionally carries why the turn stopped: ``stop_reason``
     (one of STOP_REASONS), ``steps`` (provider calls made this turn),
-    ``usage`` ({"input", "output", "total"} token totals) and
-    ``cost_usd`` (estimated spend this turn). ``text`` is the final
+    ``usage`` ({"input", "output", "total"} token totals, plus
+    ``cached_input`` when the provider reported cached input tokens)
+    and ``cost_usd`` (estimated spend this turn). ``text`` is the final
     text as a plain str.
     """
 
@@ -148,6 +149,8 @@ class TurnResult(str):
         obj.usage = {"input": int(usage.get("input", 0) or 0),
                      "output": int(usage.get("output", 0) or 0)}
         obj.usage["total"] = obj.usage["input"] + obj.usage["output"]
+        if usage.get("cached_input"):
+            obj.usage["cached_input"] = int(usage["cached_input"])
         obj.cost_usd = float(cost_usd)
         return obj
 
@@ -955,6 +958,10 @@ class Context:
         # totals. Restored on resume by restore_session_checkpoints.
         self.usage_input = 0
         self.usage_output = 0
+        # Cached input tokens this session (issue #28): the share of
+        # usage_input the providers served from a cache, for the
+        # per-turn line and session exports.
+        self.usage_cached_input = 0
         # Estimated session spend in USD (issue #41): same accumulation
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
@@ -4083,6 +4090,9 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                                + getattr(child, "usage_input", 0))
             ctx.usage_output = (getattr(ctx, "usage_output", 0)
                                 + getattr(child, "usage_output", 0))
+            ctx.usage_cached_input = (
+                getattr(ctx, "usage_cached_input", 0)
+                + getattr(child, "usage_cached_input", 0))
             # A child's background tasks die with the child, not with the
             # parent session (issue #17).
             finish_background_tasks(child)
@@ -6863,6 +6873,85 @@ def parse_tool_names(text, flag):
     return names
 
 
+def _usage(input_tokens, output_tokens, cached_input=0,
+           cache_creation_input=0):
+    """Provider usage dict (issue #28).
+
+    ``cached_input`` is the share of the input total the provider
+    served from a cache (Anthropic ``cache_read_input_tokens``,
+    Gemini ``cachedContentTokenCount``); ``cache_creation_input`` is
+    what Anthropic charged to write a new cache entry. Both are part
+    of the reported input total, so the uncached share is
+    input - cached_input. Either key appears only when the provider
+    actually reported it, so callers that compare usage dicts
+    exactly keep working for providers without caching.
+    """
+    usage = {"input": int(input_tokens or 0),
+             "output": int(output_tokens or 0)}
+    if cached_input:
+        usage["cached_input"] = int(cached_input)
+    if cache_creation_input:
+        usage["cache_creation_input"] = int(cache_creation_input)
+    return usage
+
+
+_CACHE_CONTROL = {"type": "ephemeral"}
+
+
+def _anthropic_system_payload(system):
+    """System prompt as a block list with a cache breakpoint (issue #28).
+
+    Anthropic caches a prompt prefix only up to a cache_control
+    breakpoint, so the (stable, resent-every-turn) system prompt is
+    sent as one text block carrying one. The string form and this
+    form are equivalent to the API.
+    """
+    return [{"type": "text", "text": system,
+             "cache_control": dict(_CACHE_CONTROL)}]
+
+
+def _anthropic_cache_tools(tools):
+    """Tool list with a cache breakpoint on the last tool (issue #28).
+
+    The tool specs are identical every turn, so one breakpoint on the
+    last definition caches the whole list. Returns a copy — the
+    caller's list is untouched.
+    """
+    if not tools:
+        return tools
+    tools = [dict(t) for t in tools]
+    tools[-1] = dict(tools[-1])
+    tools[-1]["cache_control"] = dict(_CACHE_CONTROL)
+    return tools
+
+
+def _anthropic_cache_messages(messages):
+    """Converted messages with a cache breakpoint on the last block.
+
+    The transcript only grows, so a breakpoint on the last block
+    makes the whole prefix cached on the next turn: the system prompt,
+    the tools and everything said so far are served from the cache
+    and only the newest turn is billed at full price. A plain-string
+    message becomes one text block (equivalent to the API); a block
+    list keeps its shape. Returns a copy.
+    """
+    if not messages:
+        return messages
+    messages = [dict(m) for m in messages]
+    last = dict(messages[-1])
+    content = last.get("content")
+    if isinstance(content, str):
+        last["content"] = [{"type": "text", "text": content,
+                            "cache_control": dict(_CACHE_CONTROL)}]
+    elif isinstance(content, list) and content:
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        blocks[-1] = dict(blocks[-1])
+        blocks[-1]["cache_control"] = dict(_CACHE_CONTROL)
+        last["content"] = blocks
+    messages[-1] = last
+    return messages
+
+
 class AnthropicProvider:
     name = "anthropic"
     supports_vision = True
@@ -6925,8 +7014,10 @@ class AnthropicProvider:
                  for t in all_tool_specs()]
         data = _http_json(
             "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192, "system": system,
-             "messages": self._convert(messages), "tools": tools},
+            {"model": self.model, "max_tokens": 8192,
+             "system": _anthropic_system_payload(system),
+             "messages": _anthropic_cache_messages(self._convert(messages)),
+             "tools": _anthropic_cache_tools(tools)},
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         text, calls = "", []
         for block in data.get("content", []):
@@ -6947,20 +7038,35 @@ class AnthropicProvider:
                 calls.append(call)
         usage = data.get("usage") or {}
         return {"text": text, "tool_calls": calls,
-                "usage": {"input": usage.get("input_tokens", 0),
-                          "output": usage.get("output_tokens", 0)}}
+                "usage": _usage(usage.get("input_tokens", 0),
+                                usage.get("output_tokens", 0),
+                                cached_input=usage.get(
+                                    "cache_read_input_tokens", 0),
+                                cache_creation_input=usage.get(
+                                    "cache_creation_input_tokens", 0))}
 
     def _tools_payload(self):
-        return [{"name": t["name"], "description": t["description"],
-                 "input_schema": {"type": "object",
-                                  "properties": _spec_schema(t)[0],
-                                  "required": _spec_schema(t)[1]}}
-                for t in all_tool_specs()]
+        return _anthropic_cache_tools(
+            [{"name": t["name"], "description": t["description"],
+              "input_schema": {"type": "object",
+                               "properties": _spec_schema(t)[0],
+                               "required": _spec_schema(t)[1]}}
+             for t in all_tool_specs()])
 
     def _parse_stream(self, events, on_text):
         text, calls = "", []
         usage = {"input": 0, "output": 0}
         cur = None
+
+        def _merge_cache(u):
+            # Issue #28: message_start (and, defensively, message_delta)
+            # report cache_read_input_tokens / cache_creation_input_tokens
+            # alongside input_tokens; keep them when reported.
+            if u.get("cache_read_input_tokens"):
+                usage["cached_input"] = u["cache_read_input_tokens"]
+            if u.get("cache_creation_input_tokens"):
+                usage["cache_creation_input"] = \
+                    u["cache_creation_input_tokens"]
 
         def _flush(block):
             args, err = _decode_call_args(block["args_str"])
@@ -6975,6 +7081,7 @@ class AnthropicProvider:
             if kind == "message_start":
                 u = (ev.get("message") or {}).get("usage") or {}
                 usage["input"] = u.get("input_tokens", 0)
+                _merge_cache(u)
             elif kind == "content_block_start":
                 block = ev.get("content_block") or {}
                 if block.get("type") == "tool_use":
@@ -6996,6 +7103,7 @@ class AnthropicProvider:
                 u = ev.get("usage") or {}
                 if u.get("output_tokens"):
                     usage["output"] = u["output_tokens"]
+                _merge_cache(u)
             elif kind == "error":
                 # A mid-stream provider failure (e.g. overloaded_error)
                 # must not come back as a completed turn with partial text.
@@ -7016,8 +7124,10 @@ class AnthropicProvider:
     def chat_stream(self, system, messages, on_text):
         events = _http_sse(
             "https://api.anthropic.com/v1/messages",
-            {"model": self.model, "max_tokens": 8192, "system": system,
-             "messages": self._convert(messages), "tools": self._tools_payload(),
+            {"model": self.model, "max_tokens": 8192,
+             "system": _anthropic_system_payload(system),
+             "messages": _anthropic_cache_messages(self._convert(messages)),
+             "tools": self._tools_payload(),
              "stream": True},
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
         return self._parse_stream(events, on_text)
@@ -7201,6 +7311,29 @@ def _provider_for_model(provider, model):
     return with_model(model)
 
 
+# Explicit context caching (issue #28): the Gemini model families that
+# accept a cachedContents resource, and the smallest prefix (in rough
+# tokens) the API will cache for each. Anything else — a model outside
+# the list, a prefix under the minimum, a rejected create — falls back
+# to a plain generateContent call, and implicit caching still reports
+# through usageMetadata.
+_GEMINI_CACHE_MIN_TOKENS = (("gemini-3", 4096), ("gemini-2", 2048),
+                            ("gemini-1.5", 2048))
+_GEMINI_CACHE_TTL = "3600s"
+
+
+def _gemini_supports_explicit_cache(model):
+    return any((model or "").startswith(prefix)
+               for prefix, _ in _GEMINI_CACHE_MIN_TOKENS)
+
+
+def _gemini_cache_min_tokens(model):
+    for prefix, minimum in _GEMINI_CACHE_MIN_TOKENS:
+        if (model or "").startswith(prefix):
+            return minimum
+    return 0  # unsupported model: no minimum, because no attempt
+
+
 class GeminiProvider:
     """Google Gemini via the AI Studio generateContent API.
 
@@ -7214,6 +7347,61 @@ class GeminiProvider:
     def __init__(self, api_key, model):
         self.api_key = api_key
         self.model = model
+        # Explicit context cache (issue #28): the cachedContents handle
+        # for the stable prefix, the hash of the (model, system, tools)
+        # it holds, and whether the model refused a cache (then every
+        # call stays plain — a cache failure never fails a turn).
+        self._cache_name = None
+        self._cache_key = None
+        self._cache_unsupported = False
+
+    def _ensure_cache(self, system, decls):
+        """CachedContents handle for the stable prefix, or None.
+
+        The cache holds the system instruction and the tool
+        declarations — the part of every request that never changes
+        within a session — so generateContent sends only the
+        conversation. Created once per (model, system, tools) and
+        reused while the key matches; the cache expires on its own
+        (ttl 3600s), so nothing here deletes it and a stale entry
+        costs nothing after expiry. A prefix under the model's
+        minimum cache size is sent plain without attempting a create.
+        """
+        if self._cache_unsupported:
+            return None
+        key = hashlib.sha256(
+            json.dumps([self.model, system, decls], sort_keys=True,
+                       ensure_ascii=False).encode("utf-8")).hexdigest()
+        if key == self._cache_key and self._cache_name:
+            return self._cache_name
+        if not _gemini_supports_explicit_cache(self.model):
+            self._cache_unsupported = True
+            return None
+        prefix_tokens = (_estimate_tokens([{"content": system}])
+                         + len(json.dumps(decls)) // 4)
+        if prefix_tokens < _gemini_cache_min_tokens(self.model):
+            return None
+        try:
+            data = _http_json(
+                "https://generativelanguage.googleapis.com/v1beta/cachedContents",
+                {"model": "models/" + self.model,
+                 "systemInstruction": {"parts": [{"text": system}]},
+                 "tools": [{"function_declarations": decls}],
+                 "ttl": _GEMINI_CACHE_TTL},
+                {"x-goog-api-key": self.api_key})
+        except Exception:
+            # Any failure (model without explicit caching, a prefix
+            # the API still rejects, quota) falls back to plain
+            # requests for the life of this provider.
+            self._cache_unsupported = True
+            return None
+        name = (data or {}).get("name")
+        if not name:
+            self._cache_unsupported = True
+            return None
+        self._cache_name = name
+        self._cache_key = key
+        return name
 
     def with_model(self, model):
         """A provider of the same kind talking to another model (issue #12).
@@ -7287,8 +7475,10 @@ class GeminiProvider:
                 calls.append(call)
         usage = data.get("usageMetadata") or {}
         return {"text": text, "tool_calls": calls,
-                "usage": {"input": usage.get("promptTokenCount", 0),
-                          "output": usage.get("candidatesTokenCount", 0)}}
+                "usage": _usage(usage.get("promptTokenCount", 0),
+                                usage.get("candidatesTokenCount", 0),
+                                cached_input=usage.get(
+                                    "cachedContentTokenCount", 0))}
 
     def chat(self, system, messages):
         decls = [{"name": t["name"], "description": t["description"],
@@ -7296,12 +7486,22 @@ class GeminiProvider:
                                  "properties": _spec_schema(t)[0],
                                  "required": _spec_schema(t)[1]}}
                  for t in all_tool_specs()]
+        cache = self._ensure_cache(system, decls)
+        if cache:
+            # A cachedContent request must not also set
+            # system_instruction or tools — both live in the cache.
+            # The cache holds no contents, so the conversation still
+            # goes in full and nothing is duplicated.
+            payload = {"cachedContent": cache,
+                       "contents": self._convert(messages)}
+        else:
+            payload = {"system_instruction": {"parts": [{"text": system}]},
+                       "contents": self._convert(messages),
+                       "tools": [{"function_declarations": decls}]}
         data = _http_json(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
             % self.model,
-            {"system_instruction": {"parts": [{"text": system}]},
-             "contents": self._convert(messages),
-             "tools": [{"function_declarations": decls}]},
+            payload,
             {"x-goog-api-key": self.api_key})
         return self._parse(data)
 
@@ -7324,12 +7524,18 @@ class GeminiProvider:
                                  "properties": _spec_schema(t)[0],
                                  "required": _spec_schema(t)[1]}}
                  for t in all_tool_specs()]
+        cache = self._ensure_cache(system, decls)
+        if cache:
+            payload = {"cachedContent": cache,
+                       "contents": self._convert(messages)}
+        else:
+            payload = {"system_instruction": {"parts": [{"text": system}]},
+                       "contents": self._convert(messages),
+                       "tools": [{"function_declarations": decls}]}
         events = _http_sse(
             "https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse"
             % self.model,
-            {"system_instruction": {"parts": [{"text": system}]},
-             "contents": self._convert(messages),
-             "tools": [{"function_declarations": decls}]},
+            payload,
             {"x-goog-api-key": self.api_key})
         return self._parse_stream(events, on_text)
 
@@ -7428,7 +7634,9 @@ class FakeProvider:
     - a dict ``{"text": ..., "tool_calls": [{"id", "name", "args"}],
       "usage": {"input": n, "output": n}}`` (every key optional;
       ``input_tokens`` / ``output_tokens`` are accepted as usage keys,
-      and a tool call without an ``id`` gets a generated one),
+      and ``cached_input`` / ``cache_creation_input`` pass through
+      when present, like the real providers report them;
+      a tool call without an ``id`` gets a generated one),
     - a plain string, shorthand for a text-only response,
     - an exception instance, raised as-is, or
     - ``{"error": kind}`` where kind is a PROVIDER_ERROR_KINDS value,
@@ -7512,10 +7720,14 @@ class FakeProvider:
             calls.append(call)
         usage = item.get("usage") or {}
         return {"text": item.get("text") or "", "tool_calls": calls,
-                "usage": {"input": usage.get("input",
-                                             usage.get("input_tokens", 0)),
-                          "output": usage.get("output",
-                                              usage.get("output_tokens", 0))}}
+                "usage": _usage(
+                    usage.get("input", usage.get("input_tokens", 0)),
+                    usage.get("output", usage.get("output_tokens", 0)),
+                    cached_input=usage.get(
+                        "cached_input", usage.get("cache_read_input_tokens", 0)),
+                    cache_creation_input=usage.get(
+                        "cache_creation_input",
+                        usage.get("cache_creation_input_tokens", 0)))}
 
     def chat_stream(self, system, messages, on_text):
         resp = self.chat(system, messages)
@@ -8051,7 +8263,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
     final_text = ""
-    usage_in = usage_out = 0
+    usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
     steps_used = 0
     warned_token_budget = False
@@ -8078,18 +8290,25 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                    100.0 * used / session_token_budget,
                    100.0 * token_budget_warn_threshold))
 
+    def _turn_usage():
+        """This turn's usage totals, cached share included (issue #28)."""
+        usage = {"input": usage_in, "output": usage_out}
+        if usage_cached:
+            usage["cached_input"] = usage_cached
+        return usage
+
     def _record(stop_reason, text=""):
         """Record the structured result (issue #57) on ctx and stats."""
         result = TurnResult(text, stop_reason=stop_reason,
                             steps=steps_used,
-                            usage={"input": usage_in, "output": usage_out},
+                            usage=_turn_usage(),
                             cost_usd=round(turn_cost_usd, 4))
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
         if stats is not None:
             stats["stop_reason"] = stop_reason
             stats["steps"] = steps_used
-            stats["usage"] = {"input": usage_in, "output": usage_out}
+            stats["usage"] = _turn_usage()
             stats["cost_usd"] = round(turn_cost_usd, 4)
         return result
 
@@ -8226,10 +8445,13 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             u = resp.get("usage") or {}
             usage_in += u.get("input", 0)
             usage_out += u.get("output", 0)
+            usage_cached += u.get("cached_input", 0)
             ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
             ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
+            ctx.usage_cached_input = (getattr(ctx, "usage_cached_input", 0)
+                                      + u.get("cached_input", 0))
             if stats is not None:
-                stats["usage"] = {"input": usage_in, "output": usage_out}
+                stats["usage"] = _turn_usage()
             # Issue #41: price this call against the spending cap. The
             # warning fires here; the stop itself happens at the end of
             # the step (below), so the tool calls in the response that
@@ -8343,7 +8565,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             ctx.last_turn_outcome = TURN_STEP_CAP
             ctx.print_fn("(stopped after %d steps)" % max_steps)
         if usage_in or usage_out or session_token_budget is not None:
-            line = "[tokens: %d in / %d out" % (usage_in, usage_out)
+            line = "[tokens: %d in" % usage_in
+            if usage_cached:
+                # Issue #28: cached vs uncached input, per turn.
+                line += " (%d cached)" % usage_cached
+            line += " / %d out" % usage_out
             if session_token_budget is not None:
                 # Issue #56: surface budget pressure in the
                 # per-turn line.
@@ -8845,15 +9071,21 @@ def save_session(name, messages, root=None, checkpoints=None,
             cp = dict(cp)
             cp["messages"] = _strip_message_images(cp["messages"])
         saved_checkpoints.append(cp)
+    saved_usage = None
+    if isinstance(usage, dict):
+        saved_usage = {"input": int(usage.get("input") or 0),
+                       "output": int(usage.get("output") or 0)}
+        if usage.get("cached_input"):
+            # Issue #28: keep the cached share when there is one;
+            # sessions saved before this have no such key.
+            saved_usage["cached_input"] = int(usage["cached_input"])
     payload = {"version": VERSION,
                "messages": _redact_value(_strip_message_images(messages)),
                "root": str(Path(root).resolve()) if root else None,
                "saved_at": datetime.now().isoformat(timespec="seconds"),
                "provider": provider or None,
                "model": model or None,
-               "usage": ({"input": int(usage.get("input") or 0),
-                          "output": int(usage.get("output") or 0)}
-                         if isinstance(usage, dict) else None),
+               "usage": saved_usage,
                # Issue #41: estimated session spend, so a resumed session
                # keeps counting against the same budget cap.
                "cost_usd": (round(float(cost_usd), 4)
@@ -8870,10 +9102,13 @@ def save_session(name, messages, root=None, checkpoints=None,
 def _session_save_kwargs(ctx, provider=None):
     """provider/model/usage kwargs for save_session from live state."""
     provider = provider if provider is not None else getattr(ctx, "provider", None)
+    usage = {"input": getattr(ctx, "usage_input", 0),
+             "output": getattr(ctx, "usage_output", 0)}
+    if getattr(ctx, "usage_cached_input", 0):
+        usage["cached_input"] = getattr(ctx, "usage_cached_input", 0)
     return {"provider": getattr(provider, "name", None),
             "model": getattr(provider, "model", None),
-            "usage": {"input": getattr(ctx, "usage_input", 0),
-                      "output": getattr(ctx, "usage_output", 0)},
+            "usage": usage,
             "cost_usd": round(getattr(ctx, "session_cost_usd", 0.0), 4)}
 
 
@@ -8917,6 +9152,7 @@ def restore_session_checkpoints(ctx, data):
     if isinstance(usage, dict):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
+        ctx.usage_cached_input = int(usage.get("cached_input") or 0)
     if isinstance(data.get("cost_usd"), (int, float)):
         ctx.session_cost_usd = float(data["cost_usd"])
     todos = []
@@ -9040,9 +9276,12 @@ def render_session_markdown(data, name=None):
              "- Model: %s" % _export_text(data.get("model") or "unknown"),
              "- Project: %s" % _export_text(data.get("root") or "unknown")]
     if isinstance(usage, dict):
-        lines.append("- Usage: %d input tokens, %d output tokens"
-                     % (int(usage.get("input") or 0),
-                        int(usage.get("output") or 0)))
+        line = ("- Usage: %d input tokens, %d output tokens"
+                % (int(usage.get("input") or 0),
+                   int(usage.get("output") or 0)))
+        if usage.get("cached_input"):
+            line += " (%d cached)" % int(usage["cached_input"])
+        lines.append(line)
     else:
         lines.append("- Usage: not recorded")
     # Issue #41: the session payload carries the estimated spend priced
@@ -12446,7 +12685,9 @@ def main(argv=None):
                       "session_id": getattr(ctx, "session_name", None)
                       or "last",
                       "usage": {"input": usage.get("input", 0),
-                                "output": usage.get("output", 0)},
+                                "output": usage.get("output", 0),
+                                **({"cached_input": usage["cached_input"]}
+                                   if usage.get("cached_input") else {})},
                       "cost_usd": round(
                           getattr(turn_result, "cost_usd", None)
                           if getattr(turn_result, "cost_usd", None) is not None

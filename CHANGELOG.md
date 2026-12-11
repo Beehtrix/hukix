@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Built-in sub-agent roles: explore, plan and general (fixes #61).
+  The three roles ship with the agent and appear in the sub-agents
+  catalogue (and `/agents`, labelled `built-in`) alongside user
+  definitions, so the common delegations need no setup: `explore`
+  searches read-only and reports back with file:line findings,
+  `plan` explores read-only and produces a numbered step plan, and
+  `general` has the full tool set. Explore and plan physically
+  cannot write — their allowed list is exactly the new
+  `READ_ONLY_TOOLS` set (no `run_shell`, no file writes) and their
+  deny list names every write tool, so the dispatcher refuses a
+  write attempt. A same-named file in `~/.hukix/agents/` or
+  `.hukix/agents/` overrides the built-in. 8 new selftests verify
+  each role's tool surface (including the dispatcher blocking every
+  write tool for explore/plan), the override behaviour and the
+  catalogue listing (671 total).
+
 - Prompt caching for the Anthropic and Gemini providers (fixes #28).
   The Anthropic provider sends the system prompt as a cached text
   block and puts a cache breakpoint on the last tool spec and on the

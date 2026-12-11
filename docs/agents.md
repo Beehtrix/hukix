@@ -4,10 +4,31 @@ Sub-agents are reusable, named agent roles a team can share in the repo.
 Instead of describing the same role in every ad-hoc `spawn_agent` task,
 write it once as a Markdown file and delegate to it by name.
 
+## Built-in roles
+
+Three roles ship with the agent and appear in the catalogue alongside
+your own definitions — no setup needed:
+
+| Role | Tools | For |
+|------|-------|-----|
+| `explore` | Read-only | Search the codebase and report back with file:line findings |
+| `plan` | Read-only | Explore, then produce a numbered step plan |
+| `general` | All tools | A self-contained sub-task carried through to completion |
+
+Explore and plan physically cannot write: their allowed list is
+exactly the read-only tool set (`read_file`, `grep`, `search_code`,
+`list_files`, … — no `run_shell`, no file writes) and their deny list
+names every write tool, so the dispatcher refuses a write attempt
+instead of running it. A definition file named `explore.md`,
+`plan.md` or `general.md` (user-level or project) overrides the
+built-in of the same name, which is how you tune a built-in's prompt
+or tool surface. `/agents` labels built-ins with source `built-in`.
+
 ## Where definitions live
 
 | Location | Scope |
 |----------|-------|
+| Built-in (`explore`, `plan`, `general`) | Every project, unless overridden |
 | `.hukix/agents/*.md` | This project |
 | `~/.hukix/agents/*.md` | Every project, for this user |
 | `.nexvora/agents/*.md`, `~/.nexvora/agents/*.md` | Legacy spelling, still loaded |
@@ -63,7 +84,7 @@ nexvora> @reviewer review the auth module
 ```
 
 `/agents` lists the loaded definitions and their source
-(`project` or `user-level`). `/clear` re-loads definitions edited
+(`built-in`, `project` or `user-level`). `/clear` re-loads definitions edited
 mid-session, like skills.
 
 ## How tool restrictions are enforced

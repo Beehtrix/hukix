@@ -6806,7 +6806,9 @@ class TestSubAgentDefinitions(unittest.TestCase):
                     "---\nname: reviewer\ndescription: Project reviewer\n"
                     "tools: read_file, grep\n---\nProject body.")
         agents = la.load_agents(self.root)
-        self.assertEqual(sorted(agents), ["personal", "reviewer"])
+        self.assertEqual(sorted(agents),
+                         ["explore", "general", "personal", "plan",
+                          "reviewer"])
         # Project .hukix wins over user .nexvora for the same name.
         self.assertEqual(agents["reviewer"]["description"],
                          "Project reviewer")
@@ -6952,6 +6954,122 @@ class TestSubAgentDefinitions(unittest.TestCase):
         self.ctx.agents = {"reviewer": self._reviewer()}
         system = la.build_system_prompt(self.ctx)
         self.assertIn("- reviewer: Review code read-only", system)
+
+    # Issue #61: built-in explore / plan / general roles.
+    def test_builtin_roles_ship_by_default(self):
+        agents = la.load_agents(self.root)  # no agent files anywhere
+        self.assertEqual(sorted(agents), ["explore", "general", "plan"])
+        for name in ("explore", "plan", "general"):
+            agent = agents[name]
+            self.assertEqual(agent["source"], "built-in")
+            self.assertTrue(agent["description"])
+            self.assertTrue(agent["body"])
+            self.assertEqual(agent["invalid_tools"], [])
+        self.assertIsNone(agents["general"]["allowed_tools"])
+        self.assertEqual(agents["general"]["disallowed_tools"],
+                         frozenset())
+
+    def test_explore_and_plan_are_read_only(self):
+        agents = la.load_agents(self.root)
+        known = {t["name"] for t in la.TOOL_SPECS}
+        self.assertTrue(la.READ_ONLY_TOOLS <= known)
+        self.assertFalse(la.READ_ONLY_TOOLS & la.WRITE_TOOLS)
+        for name in ("explore", "plan"):
+            agent = agents[name]
+            self.assertEqual(agent["allowed_tools"], la.READ_ONLY_TOOLS)
+            self.assertFalse(agent["allowed_tools"] & la.WRITE_TOOLS)
+            self.assertTrue(la.WRITE_TOOLS <= agent["disallowed_tools"])
+            self.assertNotIn("run_shell", agent["allowed_tools"])
+            self.assertNotIn("spawn_agent", agent["allowed_tools"])
+
+    def test_dispatcher_blocks_every_write_for_explore_and_plan(self):
+        (self.root / "notes.txt").write_text("hello\n", encoding="utf-8")
+        agents = la.load_agents(self.root)
+        for name in ("explore", "plan"):
+            self.ctx.agent = agents[name]
+            out = la.run_tool(self.ctx, "read_file",
+                              {"path": "notes.txt"})
+            self.assertIn("hello", out)
+            for tool in sorted(la.WRITE_TOOLS) + ["spawn_agent",
+                                                  "todo_write"]:
+                out = la.run_tool(self.ctx, tool, {})
+                self.assertTrue(
+                    out.startswith("error: denied by agent definition"),
+                    "%s should be blocked for %s: %s" % (tool, name, out))
+            self.assertFalse((self.root / "new.txt").exists())
+
+    def test_builtin_overridden_by_same_named_user_file(self):
+        self._write(self.home, ".hukix/agents/explore.md",
+                    "---\ndescription: My explorer\n"
+                    "tools: read_file, write_file\n---\nCustom body.")
+        agent = la.load_agents(self.root)["explore"]
+        self.assertEqual(agent["source"], "user-level")
+        self.assertEqual(agent["description"], "My explorer")
+        self.assertEqual(agent["body"], "Custom body.")
+        self.assertIn("write_file", agent["allowed_tools"])
+
+    def test_project_file_overrides_builtin_and_user_file(self):
+        self._write(self.home, ".hukix/agents/plan.md",
+                    "---\ndescription: User planner\n---\nUser body.")
+        self._write(self.root, ".hukix/agents/plan.md",
+                    "---\ndescription: Project planner\n"
+                    "tools: read_file\n---\nProject body.")
+        agents = la.load_agents(self.root)
+        self.assertEqual(agents["plan"]["source"], "project")
+        self.assertEqual(agents["plan"]["description"],
+                         "Project planner")
+        # Untouched built-ins stay built-in alongside the override.
+        self.assertEqual(agents["explore"]["source"], "built-in")
+        self.assertEqual(agents["general"]["source"], "built-in")
+
+    def test_builtins_in_catalogue_and_agents_command(self):
+        self._write(self.root, ".hukix/agents/reviewer.md",
+                    "---\ndescription: Review code read-only\n"
+                    "tools: read_file, grep\n---\nBe strict.")
+        self.ctx.agents = la.load_agents(self.root)
+        cat = la.agents_catalogue(self.ctx.agents)
+        for name in ("explore", "plan", "general", "reviewer"):
+            self.assertIn("- %s:" % name, cat)
+        session = la.ReplSession(ScriptedProvider([]), self.ctx, [],
+                                 la.build_system_prompt(self.ctx),
+                                 la.load_commands(self.root), max_steps=40)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertTrue(la.handle_repl_command("/agents", session))
+        text = output.getvalue()
+        self.assertIn("- explore:", text)
+        self.assertIn("(built-in; tools:", text)
+        self.assertIn("- general:", text)
+        self.assertIn("(built-in; tools: all tools)", text)
+
+    def test_spawn_builtin_explore_child_cannot_write(self):
+        self.ctx.agents = la.load_agents(self.root)
+        provider = ScriptedProvider([
+            {"text": "", "tool_calls": [call(
+                "c1", "spawn_agent",
+                {"task": "search and edit", "agent": "explore"})]},
+            {"text": "", "tool_calls": [call(
+                "c2", "write_file",
+                {"path": "new.txt", "content": "x"})]},
+            {"text": "Could not write: blocked.", "tool_calls": []},
+            {"text": "Done.", "tool_calls": []},
+        ])
+        final = la.agent_turn(provider, self.ctx, [], "delegate it")
+        self.assertIn("Done.", final)
+        self.assertFalse((self.root / "new.txt").exists())
+        agent, rest, err = la.parse_agent_mention(
+            self.ctx, "@plan design the change")
+        self.assertIsNone(err)
+        self.assertEqual(agent["name"], "plan")
+        self.assertEqual(rest, "design the change")
+
+    def test_mutating_loaded_builtin_does_not_corrupt_next_load(self):
+        agents = la.load_agents(self.root)
+        agents["explore"]["description"] = "tampered"
+        agents["explore"]["allowed_tools"] = None
+        fresh = la.load_agents(self.root)["explore"]
+        self.assertNotEqual(fresh["description"], "tampered")
+        self.assertEqual(fresh["allowed_tools"], la.READ_ONLY_TOOLS)
 
     def test_clear_reloads_agents(self):
         self._write(self.root, ".hukix/agents/reviewer.md",

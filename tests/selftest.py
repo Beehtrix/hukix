@@ -4118,6 +4118,236 @@ class TestUserExtensions(unittest.TestCase):
         self.assertEqual(session.commands.sources["new"], "project")
 
 
+@unittest.skipUnless(shutil.which("git"), "git not installed")
+class TestSkillPacks(unittest.TestCase):
+    """Skill packs from a git URL (issue #68): install clones into
+    the user (or project) skills directory, the loaders discover the
+    pack's skills and commands, and list/update/remove manage it.
+    Fixtures are local git repositories installed over file://, so
+    the suite still needs no network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="nexvora-packs-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.root = Path(self.tmp.name) / "project"
+        self.home.mkdir()
+        self.root.mkdir()
+        home_patch = patch.object(la.Path, "home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
+        self.lines = []
+
+    def _git(self, repo, *args):
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid"] + list(args),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc
+
+    def _repo(self, name, files):
+        repo = Path(self.tmp.name) / name
+        for rel, text in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        self._git(repo, "init", "-q")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-qm", "initial")
+        return repo
+
+    def _commit(self, repo, rel, text):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-qm", "update")
+
+    def _pack_repo(self, name="my-pack"):
+        return self._repo(name, {
+            "skills/greet/SKILL.md":
+                "---\nname: greet\ndescription: Greet someone\n---\n"
+                "Say hello.\n",
+            "commands/hello.md": "Hello $ARGUMENTS",
+        })
+
+    def _install(self, url, **kwargs):
+        kwargs.setdefault("cwd", str(self.root))
+        kwargs.setdefault("print_fn", self.lines.append)
+        return la.run_skills_install(url, **kwargs)
+
+    def test_install_discovers_skill_and_command_and_lists_source(self):
+        repo = self._pack_repo()
+        url = repo.as_uri()
+        self.assertEqual(self._install(url), 0, self.lines)
+        pack = self.home / ".nexvora" / "skills" / "my-pack"
+        self.assertTrue((pack / ".nexvora-pack.json").is_file())
+        metadata = json.loads((pack / ".nexvora-pack.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(metadata["name"], "my-pack")
+        self.assertEqual(metadata["source"], url)
+        skills = la.load_skills(self.root)
+        self.assertEqual(skills["greet"]["description"], "Greet someone")
+        self.assertEqual(skills["greet"]["source"], "user-level")
+        commands = la.load_commands(self.root)
+        self.assertEqual(commands["hello"], "Hello $ARGUMENTS")
+        self.assertEqual(commands.sources["hello"], "user-level")
+        self.lines = []
+        self.assertEqual(la.run_skills_list(
+            cwd=str(self.root), print_fn=self.lines.append), 0)
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("my-pack (user-level)", self.lines[0])
+        self.assertIn(url, self.lines[0])
+
+    def test_project_install_and_remove(self):
+        repo = self._pack_repo()
+        self.assertEqual(self._install(repo.as_uri(), project=True), 0,
+                         self.lines)
+        pack = self.root / ".nexvora" / "skills" / "my-pack"
+        self.assertTrue(pack.is_dir())
+        self.assertFalse((self.home / ".nexvora").exists())
+        self.assertEqual(la.load_skills(self.root)["greet"]["source"],
+                         "project")
+        self.lines = []
+        self.assertEqual(la.run_skills_list(
+            project=True, cwd=str(self.root),
+            print_fn=self.lines.append), 0)
+        self.assertIn("my-pack (project)", self.lines[0])
+        # Removing without --project misses and hints at the scope.
+        self.lines = []
+        self.assertEqual(la.run_skills_remove(
+            "my-pack", cwd=str(self.root), print_fn=self.lines.append), 2)
+        self.assertIn("--project", self.lines[0])
+        self.assertTrue(pack.is_dir())
+        self.assertEqual(la.run_skills_remove(
+            "my-pack", project=True, cwd=str(self.root),
+            print_fn=self.lines.append), 0)
+        self.assertFalse(pack.exists())
+        self.assertEqual(la.load_skills(self.root), {})
+
+    def test_reinstall_refused_without_force_and_force_replaces(self):
+        repo = self._pack_repo()
+        url = repo.as_uri()
+        self.assertEqual(self._install(url), 0, self.lines)
+        self.lines = []
+        self.assertEqual(self._install(url), 2)
+        self.assertIn("already exists", self.lines[0])
+        self.assertIn("--force", self.lines[0])
+        self._commit(repo, "skills/greet/SKILL.md",
+                     "---\nname: greet\ndescription: Greet v2\n---\n"
+                     "Say hello again.\n")
+        self.assertEqual(self._install(url, force=True), 0, self.lines)
+        self.assertEqual(la.load_skills(self.root)["greet"]["description"],
+                         "Greet v2")
+
+    def test_update_pulls_new_commit(self):
+        repo = self._pack_repo()
+        self.assertEqual(self._install(repo.as_uri()), 0, self.lines)
+        self._commit(repo, "skills/greet/SKILL.md",
+                     "---\nname: greet\ndescription: Greet v2\n---\n"
+                     "Say hello again.\n")
+        self.lines = []
+        self.assertEqual(la.run_skills_update(
+            "my-pack", cwd=str(self.root), print_fn=self.lines.append),
+            0, self.lines)
+        self.assertIn("Updated skill pack 'my-pack'", self.lines[0])
+        self.assertEqual(la.load_skills(self.root)["greet"]["description"],
+                         "Greet v2")
+        # The source URL survives the update in list output.
+        self.lines = []
+        la.run_skills_list(cwd=str(self.root),
+                           print_fn=self.lines.append)
+        self.assertIn(repo.as_uri(), self.lines[0])
+
+    def test_remove_and_unknown_pack(self):
+        repo = self._pack_repo()
+        self.assertEqual(self._install(repo.as_uri()), 0, self.lines)
+        self.lines = []
+        self.assertEqual(la.run_skills_remove(
+            "nope", cwd=str(self.root), print_fn=self.lines.append), 2)
+        self.assertIn("no skill pack named 'nope'", self.lines[0])
+        self.assertEqual(la.run_skills_update(
+            "nope", cwd=str(self.root), print_fn=self.lines.append), 2)
+        self.assertEqual(la.run_skills_remove(
+            "my-pack", cwd=str(self.root), print_fn=self.lines.append), 0)
+        self.assertFalse(
+            (self.home / ".nexvora" / "skills" / "my-pack").exists())
+        self.assertEqual(la.load_skills(self.root), {})
+        self.assertEqual(dict(la.load_commands(self.root)), {})
+
+    def test_invalid_repo_rejected_and_cleaned_up(self):
+        repo = self._repo("not-a-pack", {"README.md": "Just docs.\n"})
+        self.assertEqual(self._install(repo.as_uri()), 2)
+        self.assertIn("no SKILL.md or command files", self.lines[0])
+        skills_dir = self.home / ".nexvora" / "skills"
+        # Neither the pack nor a staging directory is left behind.
+        self.assertEqual(list(skills_dir.iterdir()), [])
+        self.assertEqual(la.load_skills(self.root), {})
+
+    def test_clone_failure_leaves_nothing_behind(self):
+        missing = Path(self.tmp.name) / "missing-pack"
+        self.assertEqual(self._install(missing.as_uri()), 2)
+        self.assertIn("git clone", self.lines[0])
+        skills_dir = self.home / ".nexvora" / "skills"
+        self.assertEqual(list(skills_dir.iterdir()), [])
+
+    def test_root_skill_and_commands_only_packs(self):
+        root_pack = self._repo("solo", {
+            "SKILL.md": "---\nname: solo\ndescription: Solo skill\n---\n"
+                        "Work alone.\n"})
+        self.assertEqual(self._install(root_pack.as_uri()), 0, self.lines)
+        commands_pack = self._repo("cmds", {
+            ".nexvora/commands/wave.md": "Wave at $1"})
+        self.assertEqual(self._install(commands_pack.as_uri()), 0,
+                         self.lines)
+        self.assertEqual(la.load_skills(self.root)["solo"]["description"],
+                         "Solo skill")
+        self.assertEqual(la.load_commands(self.root)["wave"],
+                         "Wave at $1")
+
+    def test_name_derivation_override_and_traversal_rejected(self):
+        self.assertEqual(la._pack_name_from_url(
+            "https://example.invalid/me/my-skills.git"), "my-skills")
+        self.assertEqual(la._pack_name_from_url(
+            "git@example.invalid:me/my-skills"), "my-skills")
+        repo = self._pack_repo()
+        self.assertEqual(self._install(repo.as_uri(), name="renamed"), 0,
+                         self.lines)
+        self.assertTrue(
+            (self.home / ".nexvora" / "skills" / "renamed").is_dir())
+        for bad in ("../escape", "a/b", "..", ".hidden", ""):
+            self.lines = []
+            self.assertEqual(self._install(repo.as_uri(), name=bad), 2,
+                             bad)
+            self.assertEqual(la.run_skills_remove(
+                bad, cwd=str(self.root), print_fn=self.lines.append), 2,
+                bad)
+            self.assertEqual(la.run_skills_update(
+                bad, cwd=str(self.root), print_fn=self.lines.append), 2,
+                bad)
+        self.assertFalse((Path(self.tmp.name) / "escape").exists())
+
+    def test_skills_subcommand_through_main(self):
+        repo = self._pack_repo()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["skills", "install", repo.as_uri(),
+                          "--cwd", str(self.root)])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("Installed skill pack 'my-pack'", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["skills", "list", "--cwd", str(self.root)])
+        self.assertEqual(rc, 0)
+        self.assertIn(repo.as_uri(), out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["skills"])
+        self.assertEqual(rc, 2)
+        self.assertIn("install", out.getvalue())
+
+
 class TestStreaming(unittest.TestCase):
     def test_anthropic_stream(self):
         p = la.AnthropicProvider("k", "m")
@@ -10459,7 +10689,7 @@ class TestShellCompletions(unittest.TestCase):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
             ["completions", "config", "doctor", "mcp", "run", "runs",
-             "sessions"])
+             "sessions", "skills"])
         self.assertEqual(
             self._bash_complete(["nexvora", "runs", ""], 2),
             ["list", "logs", "attach", "stop"])
@@ -10474,6 +10704,9 @@ class TestShellCompletions(unittest.TestCase):
         self.assertEqual(
             self._bash_complete(["nexvora", "sessions", "export", ""], 3),
             ["alpha", "beta"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "skills", ""], 2),
+            ["install", "list", "update", "remove"])
         self.assertEqual(
             self._bash_complete(["nexvora", "completions", ""], 2),
             ["bash", "zsh"])

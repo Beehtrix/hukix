@@ -142,7 +142,7 @@ available across projects, use `~/.nexvora/skills/` and
 project entries override user-level entries of the same name (the
 frontmatter `name` for skills, the filename stem for commands).
 `/skills` and `/help` label each entry as `project` or `user-level`.
-To write your
+A whole repository of skills and commands can be installed as a pack with `nexvora skills install <git-url>` (into `~/.nexvora/skills/`, or the project's `.nexvora/skills/` with `--project`); `nexvora skills list` shows each pack's source URL, and `update` / `remove` manage it by name. To write your
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
@@ -356,7 +356,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 671 tests, no network or API key —
+python3 -m unittest tests.selftest   # 681 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

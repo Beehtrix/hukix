@@ -38,6 +38,7 @@ Usage:
                                              #  "usage", ...} (see docs/cli-reference.md)
   nexvora --output-format json "..."         # same as --json
   nexvora --output-format stream-json "..."  # one-shot; NDJSON events as they happen
+  nexvora skills install <git-url>   # install a skill pack (list / update / remove manage it)
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -9814,6 +9815,71 @@ def _extension_dirs(root, kind):
             ("project", Path(root) / ".nexvora" / kind)]
 
 
+# --------------------------------------------------------------------------
+# Skill packs installed from a git URL (issue #68)
+#
+# `nexvora skills install <git-url>` clones a repository into the
+# user-level skills directory (~/.nexvora/skills/<pack>), or the
+# project's .nexvora/skills/<pack> with --project. A pack is a clone
+# carrying a .nexvora-pack.json metadata file (name, source URL,
+# install time); a directory cloned by hand (a .git inside, no
+# metadata) is recognised as a pack too, with its source read from the
+# git remote. Inside a pack the loaders look a few levels deep, so a
+# repository laid out as <skill>/SKILL.md, skills/<skill>/SKILL.md,
+# .nexvora/skills/<skill>/SKILL.md and/or commands/<name>.md (or the
+# .nexvora/commands spelling) is discovered without the user moving
+# files around. Plain skill folders are untouched: only pack
+# directories get the deeper scan.
+# --------------------------------------------------------------------------
+
+_PACK_METADATA = ".nexvora-pack.json"
+_PACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PACK_SCAN_DEPTH = 4
+
+
+def _is_skill_pack(path):
+    """True when `path` is an installed (or hand-cloned) skill pack."""
+    return path.is_dir() and ((path / _PACK_METADATA).is_file()
+                              or (path / ".git").exists())
+
+
+def _pack_contents(pack):
+    """(skills, commands) found inside a pack directory.
+
+    Each is a list of (name, path): skills are SKILL.md files found up
+    to _PACK_SCAN_DEPTH levels down (named by their folder, or by the
+    pack itself for a SKILL.md at the pack root; frontmatter `name`
+    still wins when the skill loads), commands are *.md files inside
+    any `commands/` directory at that depth. The clone's .git is
+    never scanned.
+    """
+    skills, commands = [], []
+    pack = Path(pack)
+    for dirpath, dirnames, filenames in os.walk(pack):
+        here = Path(dirpath)
+        depth = len(here.relative_to(pack).parts)
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        if depth >= _PACK_SCAN_DEPTH:
+            dirnames[:] = []
+        if "SKILL.md" in filenames:
+            skills.append((pack.name if here == pack else here.name,
+                           here / "SKILL.md"))
+        if here.name == "commands":
+            for filename in sorted(filenames):
+                if filename.endswith(".md"):
+                    commands.append((Path(filename).stem,
+                                     here / filename))
+    return sorted(skills), sorted(commands)
+
+
+def _pack_dirs(skills_dir):
+    """Installed pack directories inside one skills directory."""
+    if not skills_dir.is_dir():
+        return []
+    return [sub for sub in sorted(skills_dir.iterdir())
+            if _is_skill_pack(sub)]
+
+
 class CommandTemplates(dict):
     """A name-to-template mapping with the origin of each loaded command."""
 
@@ -9828,15 +9894,23 @@ def load_commands(root):
     $ARGUMENTS and $1..$9 are replaced from the invocation.
     """
     cmds = CommandTemplates()
-    for source, d in _extension_dirs(root, "commands"):
-        if not d.is_dir():
-            continue
-        for f in sorted(d.glob("*.md")):
+    command_dirs = dict(_extension_dirs(root, "commands"))
+    for source, skills_dir in _extension_dirs(root, "skills"):
+        # Commands shipped in an installed skill pack (issue #68)
+        # load first within their scope, so a loose command file of
+        # the same name in the commands directory wins over the pack.
+        candidates = []
+        for pack in _pack_dirs(skills_dir):
+            candidates.extend(_pack_contents(pack)[1])
+        d = command_dirs[source]
+        if d.is_dir():
+            candidates.extend((f.stem, f) for f in sorted(d.glob("*.md")))
+        for name, f in candidates:
             try:
-                cmds[f.stem] = f.read_text(encoding="utf-8", errors="replace")
+                cmds[name] = f.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            cmds.sources[f.stem] = source
+            cmds.sources[name] = source
     return cmds
 
 
@@ -10010,7 +10084,9 @@ def load_skills(root):
     """Load user and project skills, with project precedence by skill name.
 
     Accepts <name>/SKILL.md folders or flat <name>.md files in either
-    .nexvora/skills/ directory. Returns {name: {description, body, source}}.
+    .nexvora/skills/ directory, plus the SKILL.md files inside an
+    installed skill pack (issue #68; see _pack_contents).
+    Returns {name: {description, body, source}}.
     """
     skills = {}
     for source, d in _extension_dirs(root, "skills"):
@@ -10018,7 +10094,9 @@ def load_skills(root):
             continue
         candidates = []
         for sub in sorted(d.iterdir()):
-            if sub.is_dir() and (sub / "SKILL.md").is_file():
+            if sub.is_dir() and _is_skill_pack(sub):
+                candidates.extend(_pack_contents(sub)[0])
+            elif sub.is_dir() and (sub / "SKILL.md").is_file():
                 candidates.append((sub.name, sub / "SKILL.md"))
             elif sub.is_file() and sub.suffix == ".md":
                 candidates.append((sub.stem, sub))
@@ -10044,6 +10122,276 @@ def skills_catalogue(skills):
         desc = skills[name]["description"] or "(no description)"
         lines.append("- %s: %s" % (name, desc))
     return "\n".join(lines)
+
+
+def _validate_pack_name(name):
+    """A pack name is one plain path component; anything else (a
+    separator, `..`, a leading dot) is rejected before it can become
+    a path outside the skills directory."""
+    if (not isinstance(name, str) or not _PACK_NAME_RE.match(name)
+            or ".." in name):
+        raise ToolError("invalid skill pack name %r (letters, digits, "
+                        "'.', '_' and '-' only, no path separators)"
+                        % (name,))
+    return name
+
+
+def _pack_name_from_url(url):
+    """Pack name from a git URL's last component, minus a .git suffix
+    (https://…/my-skills.git and git@host:me/my-skills both give
+    'my-skills')."""
+    tail = (url or "").strip().rstrip("/").replace("\\", "/")
+    tail = tail.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-len(".git")]
+    return _validate_pack_name(tail)
+
+
+def _skills_scope_dir(root, project):
+    """(scope label, skills directory) for one install scope."""
+    for source, d in _extension_dirs(root, "skills"):
+        if (source == "project") == bool(project):
+            return source, d
+    raise AssertionError("unreachable")  # _extension_dirs has both
+
+
+def _run_git(args, timeout=300):
+    """Run git without a shell; returns (returncode, combined output).
+
+    Secret-looking environment variables are scrubbed (as for shell
+    commands) and terminal credential prompts are disabled, so a
+    clone that needs credentials fails instead of hanging.
+    """
+    if shutil.which("git") is None:
+        return 2, "git is not installed (or not on PATH)"
+    env = scrubbed_env()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(["git"] + list(args), capture_output=True,
+                              text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return 2, "git %s timed out after %ds" % (args[0], timeout)
+    except OSError as e:
+        return 2, "could not run git: %s" % e
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def _pack_metadata(pack):
+    """The pack's .nexvora-pack.json as a dict ({} when absent/bad)."""
+    try:
+        data = json.loads((pack / _PACK_METADATA).read_text(
+            encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pack_source(pack):
+    """Where a pack came from: its metadata source, else the clone's
+    origin remote, else '(unknown)'."""
+    source = _pack_metadata(pack).get("source")
+    if source:
+        return source
+    rc, out = _run_git(["-C", str(pack), "remote", "get-url", "origin"],
+                       timeout=30)
+    return out.splitlines()[0] if rc == 0 and out else "(unknown)"
+
+
+def _write_pack_metadata(pack, name, source, installed_at=None):
+    data = {"name": name, "source": source,
+            "installed_at": installed_at or datetime.now(
+                timezone.utc).isoformat()}
+    (pack / _PACK_METADATA).write_text(
+        json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _pack_not_found(name, root, project, print_fn):
+    """Error for update/remove of a missing pack, hinting at the
+    other scope when the pack lives there instead."""
+    _other_scope, other_dir = _skills_scope_dir(root, not project)
+    hint = ""
+    if _is_skill_pack(other_dir / name):
+        hint = (" — it is installed %s; retry with%s"
+                % ("in this project" if not project else "user-level",
+                   " --project" if not project else " without --project"))
+    print_fn("error: no skill pack named '%s' installed %s%s "
+             "(see `nexvora skills list`)"
+             % (name, "in this project" if project else "user-level",
+                hint))
+    return 2
+
+
+def run_skills_install(url, project=False, force=False, name=None,
+                       cwd=".", print_fn=print):
+    """`nexvora skills install <git-url>`; returns an exit code."""
+    if not url or url.startswith("-"):
+        print_fn("error: skills install needs a git URL, got %r" % (url,))
+        return 2
+    try:
+        pack_name = (_validate_pack_name(name) if name is not None
+                     else _pack_name_from_url(url))
+    except ToolError as e:
+        print_fn("error: %s (pass --name NAME to choose the pack name)" % e)
+        return 2
+    scope, skills_dir = _skills_scope_dir(cwd, project)
+    dest = skills_dir / pack_name
+    if dest.exists() or dest.is_symlink():
+        if not force:
+            print_fn("error: '%s' already exists in %s — remove it first "
+                     "(`nexvora skills remove %s%s`) or reinstall with "
+                     "--force"
+                     % (pack_name, skills_dir, pack_name,
+                        " --project" if project else ""))
+            return 2
+    try:
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=".install-",
+                                        dir=str(skills_dir)))
+    except OSError as e:
+        print_fn("error: could not create %s: %s" % (skills_dir, e))
+        return 2
+    # Clone into a staging directory and only move it into place once
+    # it validates, so a bad clone never leaves a half-installed pack
+    # behind and --force keeps the old pack until the new one is good.
+    clone_dir = staging / "pack"
+    try:
+        rc, out = _run_git(["clone", "--depth", "1", "--", url,
+                            str(clone_dir)])
+        if rc != 0:
+            print_fn("error: git clone of %s failed: %s"
+                     % (url, out[-500:] or "unknown error"))
+            return 2
+        pack_skills, pack_commands = _pack_contents(clone_dir)
+        if not pack_skills and not pack_commands:
+            print_fn("error: %s contains no SKILL.md or command files "
+                     "(commands/*.md), so there is nothing to install; "
+                     "nothing was installed" % url)
+            return 2
+        _write_pack_metadata(clone_dir, pack_name, url)
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        elif dest.is_dir():
+            shutil.rmtree(dest)
+        clone_dir.rename(dest)
+    except OSError as e:
+        print_fn("error: could not install '%s' into %s: %s"
+                 % (pack_name, skills_dir, e))
+        return 2
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print_fn("Installed skill pack '%s' (%s) from %s: %d skill(s), "
+             "%d command(s) in %s"
+             % (pack_name, scope, url, len(pack_skills),
+                len(pack_commands), dest))
+    return 0
+
+
+def run_skills_list(project=False, cwd=".", print_fn=print):
+    """`nexvora skills list`; returns an exit code.
+
+    Lists both scopes (user-level first); --project limits the
+    listing to the project's packs.
+    """
+    found = []
+    for source, skills_dir in _extension_dirs(cwd, "skills"):
+        if project and source != "project":
+            continue
+        for pack in _pack_dirs(skills_dir):
+            pack_skills, pack_commands = _pack_contents(pack)
+            found.append((pack.name, source, _pack_source(pack),
+                          len(pack_skills), len(pack_commands)))
+    if not found:
+        print_fn("No skill packs installed (install one with "
+                 "`nexvora skills install <git-url>`).")
+        return 0
+    for name, source, url, n_skills, n_commands in found:
+        print_fn("- %s (%s): %s (%d skill(s), %d command(s))"
+                 % (name, source, url, n_skills, n_commands))
+    return 0
+
+
+def run_skills_update(name, project=False, cwd=".", print_fn=print):
+    """`nexvora skills update <name>`; returns an exit code."""
+    try:
+        _validate_pack_name(name)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    _scope, skills_dir = _skills_scope_dir(cwd, project)
+    pack = skills_dir / name
+    if not _is_skill_pack(pack):
+        return _pack_not_found(name, cwd, project, print_fn)
+    if not (pack / ".git").exists():
+        print_fn("error: skill pack '%s' in %s is not a git clone, so "
+                 "it cannot be updated" % (name, skills_dir))
+        return 2
+    rc, out = _run_git(["-C", str(pack), "pull", "--ff-only"])
+    if rc != 0:
+        print_fn("error: updating skill pack '%s' failed: %s"
+                 % (name, out[-500:] or "unknown error"))
+        return 2
+    pack_skills, pack_commands = _pack_contents(pack)
+    if not pack_skills and not pack_commands:
+        print_fn("error: skill pack '%s' no longer contains any "
+                 "SKILL.md or command files after updating; remove it "
+                 "with `nexvora skills remove %s%s`"
+                 % (name, name, " --project" if project else ""))
+        return 2
+    metadata = _pack_metadata(pack)
+    if metadata:
+        _write_pack_metadata(pack, name,
+                             metadata.get("source") or _pack_source(pack),
+                             installed_at=metadata.get("installed_at"))
+    print_fn("Updated skill pack '%s' from %s: %d skill(s), "
+             "%d command(s)"
+             % (name, _pack_source(pack), len(pack_skills),
+                len(pack_commands)))
+    return 0
+
+
+def run_skills_remove(name, project=False, cwd=".", print_fn=print):
+    """`nexvora skills remove <name>`; returns an exit code."""
+    try:
+        _validate_pack_name(name)
+    except ToolError as e:
+        print_fn("error: %s" % e)
+        return 2
+    scope, skills_dir = _skills_scope_dir(cwd, project)
+    pack = skills_dir / name
+    if not _is_skill_pack(pack):
+        return _pack_not_found(name, cwd, project, print_fn)
+    if pack.is_symlink():
+        print_fn("error: '%s' in %s is a symlink, not an installed "
+                 "pack; refusing to remove it" % (name, skills_dir))
+        return 2
+    try:
+        shutil.rmtree(pack)
+    except OSError as e:
+        print_fn("error: could not remove skill pack '%s': %s" % (name, e))
+        return 2
+    print_fn("Removed skill pack '%s' (%s) from %s"
+             % (name, scope, skills_dir))
+    return 0
+
+
+def run_skills_command(ns, print_fn=print):
+    """Dispatch a parsed `nexvora skills ...` namespace; returns an
+    exit code."""
+    if ns.action == "install":
+        return run_skills_install(ns.url, project=ns.project,
+                                  force=ns.force, name=ns.name,
+                                  cwd=ns.cwd, print_fn=print_fn)
+    if ns.action == "list":
+        return run_skills_list(project=ns.project, cwd=ns.cwd,
+                               print_fn=print_fn)
+    if ns.action == "update":
+        return run_skills_update(ns.name, project=ns.project, cwd=ns.cwd,
+                                 print_fn=print_fn)
+    if ns.action == "remove":
+        return run_skills_remove(ns.name, project=ns.project, cwd=ns.cwd,
+                                 print_fn=print_fn)
+    _build_skills_parser().print_help()
+    return 2
 
 
 def _agent_dirs(root):
@@ -12067,6 +12415,58 @@ def _build_mcp_parser():
     return mcp_ap
 
 
+def _build_skills_parser():
+    skills_ap = argparse.ArgumentParser(
+        prog="nexvora skills",
+        description="Install skill packs from a git URL and manage "
+                    "them. A pack is a clone in the user-level skills "
+                    "directory (~/.nexvora/skills/<pack>), or in the "
+                    "project's .nexvora/skills/<pack> with --project; "
+                    "its SKILL.md and commands/*.md files are "
+                    "discovered by the skill and command loaders.")
+    skills_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    sub = skills_ap.add_subparsers(dest="action", metavar="COMMAND")
+    install_ap = sub.add_parser(
+        "install", help="clone a skill pack from a git URL")
+    install_ap.add_argument("url", help="git URL to clone (https, ssh "
+                                        "or file://)")
+    install_ap.add_argument("--project", action="store_true",
+                            help="install into the project's "
+                                 ".nexvora/skills/ instead of "
+                                 "~/.nexvora/skills/")
+    install_ap.add_argument("--force", action="store_true",
+                            help="replace an existing pack of the "
+                                 "same name")
+    install_ap.add_argument("--name", default=None, metavar="NAME",
+                            help="pack name (default: the URL's last "
+                                 "component, minus a .git suffix)")
+    install_ap.add_argument("--cwd", default=".",
+                            help="project root (default: current directory)")
+    list_ap = sub.add_parser(
+        "list", help="list installed skill packs and their source URLs")
+    list_ap.add_argument("--project", action="store_true",
+                         help="list only this project's packs")
+    list_ap.add_argument("--cwd", default=".",
+                         help="project root (default: current directory)")
+    update_ap = sub.add_parser(
+        "update", help="re-pull an installed skill pack (git pull "
+                       "--ff-only)")
+    update_ap.add_argument("name", help="installed pack name")
+    update_ap.add_argument("--project", action="store_true",
+                           help="the pack is installed in this project")
+    update_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    remove_ap = sub.add_parser("remove", help="remove an installed "
+                                              "skill pack")
+    remove_ap.add_argument("name", help="installed pack name")
+    remove_ap.add_argument("--project", action="store_true",
+                           help="the pack is installed in this project")
+    remove_ap.add_argument("--cwd", default=".",
+                           help="project root (default: current directory)")
+    return skills_ap
+
+
 def _build_run_parser():
     run_ap = argparse.ArgumentParser(
         prog="nexvora run",
@@ -12216,10 +12616,20 @@ def _completion_flags(parser):
     return sorted(flags)
 
 
+def _subcommand_flags(parser):
+    """Sorted --flags of a parser and all its subparsers."""
+    flags = set(_completion_flags(parser))
+    for action in parser._actions:
+        for sub in (getattr(action, "choices", None) or {}).values():
+            flags.update(_completion_flags(sub))
+    return sorted(flags)
+
+
 def _bash_completions_script():
     flags = " ".join(_completion_flags(_build_main_parser()))
     export_flags = " ".join(_completion_flags(_build_export_parser()))
     validate_flags = " ".join(_completion_flags(_build_validate_parser()))
+    skills_flags = " ".join(_subcommand_flags(_build_skills_parser()))
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     path_flags = " || ".join('"$prev" == "%s"' % f for f in _PATH_FLAGS)
     return """# bash completion for nexvora / hukix.
@@ -12257,6 +12667,9 @@ _nexvora_complete() {
             config)
                 COMPREPLY=( $(compgen -W "%(validate_flags)s" -- "$cur") )
                 ;;
+            skills)
+                COMPREPLY=( $(compgen -W "%(skills_flags)s" -- "$cur") )
+                ;;
             *)
                 COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
                 ;;
@@ -12264,7 +12677,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp run runs sessions" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor mcp run runs sessions skills" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -12298,6 +12711,14 @@ _nexvora_complete() {
             fi
             return 0
             ;;
+        skills)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "install list update remove" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "%(skills_flags)s" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -12305,7 +12726,7 @@ _nexvora_complete() {
 complete -F _nexvora_complete hukix nexvora
 """ % {"providers": providers, "path_flags": path_flags,
        "export_flags": export_flags, "validate_flags": validate_flags,
-       "flags": flags}
+       "skills_flags": skills_flags, "flags": flags}
 
 
 def _zsh_completions_script():
@@ -12344,7 +12765,8 @@ _nexvora() {
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
-            'mcp:log in to a remote MCP server (OAuth)'
+            'mcp:log in to a remote MCP server (OAuth)' \
+            'skills:install and manage skill packs from a git URL'
         return
     fi
     case "$words[2]" in
@@ -12393,6 +12815,23 @@ _nexvora() {
                 '--help[show help]'
             return
             ;;
+        skills)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'skills subcommand' \
+                    'install:clone a skill pack from a git URL' \
+                    'list:list installed skill packs' \
+                    'update:re-pull an installed skill pack' \
+                    'remove:remove an installed skill pack'
+                return
+            fi
+            _arguments \
+                '--project[use the project skills directory]' \
+                '--force[replace an existing pack]' \
+                '--name[pack name]:name:' \
+                '--cwd[project root]:path:_files -/' \
+                '--help[show help]'
+            return
+            ;;
         runs)
             if (( CURRENT == 3 )); then
                 _describe -t commands 'runs subcommand' \\
@@ -12420,6 +12859,7 @@ def _fish_completions_script():
     flags = _completion_flags(_build_main_parser())
     export_flags = _completion_flags(_build_export_parser())
     validate_flags = _completion_flags(_build_validate_parser())
+    skills_flags = _subcommand_flags(_build_skills_parser())
     providers = " ".join(sorted(CONFIG_PROVIDERS))
     lines = [
         "# fish completion for nexvora / hukix.",
@@ -12433,10 +12873,11 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp run runs sessions' -a 'completions config doctor mcp run runs sessions'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp run runs sessions skills' -a 'completions config doctor mcp run runs sessions skills'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from skills' -a 'install list update remove'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
             "complete -c %s -l resume -a '(__nexvora_sessions)'" % cmd,
@@ -12450,6 +12891,8 @@ def _fish_completions_script():
             lines.append("complete -c %s -n '__fish_seen_subcommand_from sessions' -l %s" % (cmd, flag.lstrip("-")))
         for flag in validate_flags:
             lines.append("complete -c %s -n '__fish_seen_subcommand_from config' -l %s" % (cmd, flag.lstrip("-")))
+        for flag in skills_flags:
+            lines.append("complete -c %s -n '__fish_seen_subcommand_from skills' -l %s" % (cmd, flag.lstrip("-")))
     return "\n".join(lines) + "\n"
 
 
@@ -12918,6 +13361,12 @@ def main(argv=None):
             return 2
         mcp_ns = _build_mcp_parser().parse_args(rest)
         return run_mcp_command(mcp_ns)
+    if args[:1] == ["skills"]:
+        if len(args) < 2:
+            _build_skills_parser().print_help()
+            return 2
+        skills_ns = _build_skills_parser().parse_args(args[1:])
+        return run_skills_command(skills_ns)
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)

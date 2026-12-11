@@ -26,6 +26,8 @@ nexvora mcp login remote                      # OAuth login for a remote MCP ser
 nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
 nexvora mcp list                              # list configured MCP servers and where each is defined
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
+nexvora skills install https://github.com/me/my-skills  # clone a skill pack into ~/.nexvora/skills/ (--project for this project)
+nexvora skills list                           # list installed skill packs and their source URLs (update / remove manage them)
 ```
 
 Run `nexvora --help` for the same flag list from the shell. This
@@ -94,6 +96,10 @@ interactive session.
 | `nexvora mcp list` | `--json`, `--cwd` `PATH` (default `.`) | List every configured MCP server (from `.mcp.json` and `.nexvora.json`, merged) with its source file and transport. `--json` prints the merged servers and their sources as JSON. Exit 0, even when nothing is configured. |
 | `nexvora mcp get <name>` | `--cwd` `PATH` (default `.`) | Show one MCP server's entry (as stored, with the file it came from). Exit 0 on success, 2 for an unknown server. |
 | `nexvora mcp remove <name>` | `--cwd` `PATH` (default `.`) | Remove an MCP server from whichever file defines it (both, when it is defined in both). Exit 0 on success, 2 for an unknown server. |
+| `nexvora skills install <git-url>` | `--project`, `--force`, `--name` `NAME`, `--cwd` `PATH` (default `.`) | Clone a skill pack from a git URL into `~/.nexvora/skills/<pack>` (the project's `.nexvora/skills/<pack>` with `--project`). The pack name is the URL's last component minus a `.git` suffix, or `--name` `NAME`. The clone must contain at least one `SKILL.md` or command file (`commands/*.md`); otherwise nothing is installed. Refuses to overwrite an existing pack unless `--force` is given. The source URL is recorded in the pack's `.nexvora-pack.json`. Exit 0 on success, 2 for a bad name or URL, a failed clone, an invalid pack, or an existing pack without `--force`. See Skill packs below. |
+| `nexvora skills list` | `--project`, `--cwd` `PATH` (default `.`) | List installed skill packs (user-level and project; `--project` lists only this project's) with each pack's source URL and skill/command counts. Exit 0, even when nothing is installed. |
+| `nexvora skills update <name>` | `--project`, `--cwd` `PATH` (default `.`) | Re-pull an installed pack (`git pull --ff-only`) and re-validate that it still contains `SKILL.md` or command files. Exit 0 on success, 2 for an unknown pack, a pack that is not a git clone, or a failed pull. |
+| `nexvora skills remove <name>` | `--project`, `--cwd` `PATH` (default `.`) | Remove an installed pack by name from `~/.nexvora/skills/` (or the project's `.nexvora/skills/` with `--project`). Exit 0 on success, 2 for an unknown or invalid pack name. |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands
@@ -270,6 +276,38 @@ command that reopens it. Exit 0 whether or not anything matched.
 `/sessions search <query>` is the REPL equivalent; bare `/sessions`
 lists every saved session with its last-updated time, message count
 and model instead of searching.
+
+## Skill packs
+
+`nexvora skills install <git-url>` clones a repository of skills and
+custom commands into the user-level skills directory
+(`~/.nexvora/skills/<pack>`), or into the project's
+`.nexvora/skills/<pack>` with `--project`, so a pack can be shared
+with everyone who clones the project. The pack name comes from the
+URL's last component (a trailing `.git` is dropped); `--name NAME`
+overrides it. Installing over an existing pack is refused unless
+`--force` is given, and the clone is validated before it is moved
+into place: a repository with no `SKILL.md` and no command files
+(`commands/*.md`) installs nothing.
+
+Inside a pack, the loaders look a few levels deep, so the common
+repository layouts all work without rearranging files:
+`<skill>/SKILL.md`, `skills/<skill>/SKILL.md`,
+`.nexvora/skills/<skill>/SKILL.md`, a `SKILL.md` at the pack root,
+and `commands/<name>.md` (or `.nexvora/commands/<name>.md`) for
+custom slash commands. Project entries still override user-level
+entries of the same name, and a loose skill or command file wins
+over a pack entry of the same name in the same scope.
+
+The source URL is recorded in the pack's `.nexvora-pack.json`.
+`nexvora skills list` shows every installed pack with its source
+URL (`--project` limits it to this project's packs),
+`nexvora skills update <name>` re-pulls a pack with
+`git pull --ff-only` and re-validates it, and
+`nexvora skills remove <name>` deletes it; `update` and `remove`
+take `--project` for project packs. A pack cloned by hand into a
+skills directory is recognised too — its source is read from the
+clone's `origin` remote.
 
 ## Doctor
 

@@ -9773,9 +9773,212 @@ _COMPACT_SYSTEM = (
     "files, functions and values. Plain text, under 600 words.")
 
 
+
+# --------------------------------------------------------------------------
+# Compaction state block (issue #53): the prose summary alone loses
+# operational state — which files were read, what changed, the todo
+# list. The block below is merged from LIVE agent state (ctx.todos,
+# ctx.read_registry, ctx.checkpoints) plus a structural scan of the
+# compacted slice, never from the summariser model, so the same shape
+# is emitted on the structural-digest fallback path too. The todo list
+# and read-registry themselves are never touched by compaction — they
+# are state, not summary — the block only mirrors them into the
+# transcript so the model can see them after the middle is gone.
+# --------------------------------------------------------------------------
+
+_STATE_BLOCK_OPEN = "[state block — preserved across compaction]"
+_STATE_BLOCK_CLOSE = "[/state block]"
+_STATE_READ_TOOLS = ("read_file", "read_many_files", "view_image")
+_STATE_WRITE_TOOLS = ("write_file", "edit_file", "delete_file",
+                      "move_file", "scaffold_project")
+_STATE_DECISION_RX = re.compile(
+    r"\b(decided|decision|chose|chosen|going with|will use|"
+    r"switched to|settled on)\b", re.IGNORECASE)
+
+
+def _state_rel(path, ctx):
+    """Path as the agent should see it in the block: project-relative
+    when the live context knows the root, else as given."""
+    text = str(path)
+    root = getattr(ctx, "root", None)
+    if root is not None:
+        try:
+            return str(Path(text).resolve().relative_to(
+                Path(root).resolve()))
+        except (ValueError, OSError):
+            pass
+    return text
+
+
+def _state_add(items, value):
+    value = " ".join(str(value).split()).strip()
+    if value and value not in items:
+        items.append(value)
+
+
+def _compaction_state(messages, middle, ctx=None):
+    """Structured operational state for the compaction block.
+
+    Merged from live agent state when a ctx is given (todos and the
+    read-registry verbatim, changed files from the checkpoint stack)
+    and from a structural scan of the slice being compacted (tool
+    calls, tool errors, decision sentences, the last todo_write).
+    Returns a plain dict — render/parse round-trip it exactly.
+    """
+    task = ""
+    for m in messages:
+        if m.get("role") == "user" and (m.get("content") or "").strip():
+            task = " ".join(m["content"].split())[:300]
+            break
+    files_read, files_changed, decisions, errors = [], [], [], []
+    todos = None
+    # Structural scan of the compacted slice.
+    pending_errors = []  # (tool name, message) awaiting a resolution
+    for m in middle:
+        role = m.get("role")
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                name = tc.get("name") or ""
+                args = tc.get("args") or {}
+                if name in _STATE_READ_TOOLS:
+                    paths = args.get("paths") or [args.get("path")]
+                    for pth in paths:
+                        if pth:
+                            _state_add(files_read, _state_rel(pth, ctx))
+                elif name in _STATE_WRITE_TOOLS:
+                    for key in ("path", "directory", "from_path",
+                                "to_path", "source", "destination"):
+                        if args.get(key):
+                            _state_add(files_changed,
+                                       _state_rel(args[key], ctx))
+                elif name == "todo_write":
+                    items = args.get("items")
+                    if isinstance(items, list):
+                        todos = [{"text": str(it.get("text", "")),
+                                  "status": str(it.get("status",
+                                                       "pending"))}
+                                 for it in items if isinstance(it, dict)]
+            text = m.get("content") or ""
+            for sentence in re.split(r"(?<=[.!?])\s+", text):
+                if _STATE_DECISION_RX.search(sentence):
+                    _state_add(decisions, sentence[:240])
+        elif role == "tool":
+            content = (m.get("content") or "").strip()
+            name = m.get("name") or "tool"
+            if content.lower().startswith("error"):
+                pending_errors.append(
+                    (name, " ".join(content.split())[:240]))
+            else:
+                # A later success from the same tool resolves its
+                # earliest outstanding error.
+                for i, (ename, emsg) in enumerate(pending_errors):
+                    if ename == name:
+                        _state_add(errors, "%s -> resolved: a later %s "
+                                           "call succeeded" % (emsg, name))
+                        del pending_errors[i]
+                        break
+    for ename, emsg in pending_errors:
+        _state_add(errors, "%s -> unresolved" % emsg)
+    # Live agent state wins over the structural scan: it is exact.
+    if ctx is not None:
+        for key in getattr(ctx, "read_registry", {}) or {}:
+            _state_add(files_read, _state_rel(key, ctx))
+        for entry in getattr(ctx, "checkpoints", []) or []:
+            try:
+                _state_add(files_changed, _state_rel(entry[1], ctx))
+            except (TypeError, IndexError):
+                continue
+        live_todos = getattr(ctx, "todos", None)
+        if live_todos is not None:
+            todos = [{"text": str(t.get("text", "")),
+                      "status": str(t.get("status", "pending"))}
+                     for t in live_todos if isinstance(t, dict)]
+    return {
+        "task": task,
+        "files_read": files_read[:50],
+        "files_changed": files_changed[:50],
+        "decisions": decisions[:20],
+        "errors": errors[:20],
+        "open_todos": [t for t in (todos or [])
+                       if t["status"] != "done"],
+        "todos": todos or [],
+    }
+
+
+def _render_state_block(state):
+    """Render the state dict as the transcript block. The shape is
+    fixed — every field present, '(none)' for empty lists — so the
+    fallback path emits exactly what the summariser path does."""
+    def listing(items):
+        return ["- " + it for it in items] or ["- (none)"]
+
+    marks = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
+    todo_lines = ["- %s %s" % (marks.get(t["status"], "[ ]"), t["text"])
+                  for t in state.get("todos") or []]
+    lines = [
+        _STATE_BLOCK_OPEN,
+        "task: " + (state.get("task") or "(none)"),
+        "files_read:",
+    ] + listing(state.get("files_read") or []) + [
+        "files_changed:",
+    ] + listing(state.get("files_changed") or []) + [
+        "decisions:",
+    ] + listing(state.get("decisions") or []) + [
+        "errors:",
+    ] + listing(state.get("errors") or []) + [
+        "todos:",
+    ] + (todo_lines or ["- (none)"]) + [
+        "open_todos:",
+    ] + listing(["%s %s" % (marks.get(t["status"], "[ ]"), t["text"])
+                 for t in state.get("open_todos") or []]) + [
+        _STATE_BLOCK_CLOSE,
+    ]
+    return "\n".join(lines)
+
+
+def _parse_state_block(text):
+    """Parse a rendered state block back into the state dict (the
+    inverse of _render_state_block), or None when no block is present.
+    Used by the selftests to prove every field round-trips."""
+    start = text.find(_STATE_BLOCK_OPEN)
+    end = text.find(_STATE_BLOCK_CLOSE)
+    if start < 0 or end < start:
+        return None
+    marks = {"[ ]": "pending", "[~]": "in_progress", "[x]": "done"}
+    state = {"task": "", "files_read": [], "files_changed": [],
+             "decisions": [], "errors": [], "open_todos": [],
+             "todos": []}
+    section = None
+    for line in text[start:end].splitlines()[1:]:
+        if line.startswith("task: "):
+            state["task"] = line[len("task: "):]
+            if state["task"] == "(none)":
+                state["task"] = ""
+            section = None
+        elif line in ("files_read:", "files_changed:", "decisions:",
+                      "errors:", "todos:", "open_todos:"):
+            section = line[:-1]
+        elif line.startswith("- ") and section:
+            item = line[2:]
+            if item == "(none)":
+                continue
+            if section in ("todos", "open_todos"):
+                mark, rest = "[ ]", item
+                for candidate in marks:
+                    if item.startswith(candidate + " "):
+                        mark = candidate
+                        rest = item[len(candidate) + 1:]
+                        break
+                state[section].append(
+                    {"text": rest, "status": marks[mark]})
+            else:
+                state[section].append(item)
+    return state
+
+
 def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
                      keep_head=2, keep_tail=10, focus="", force=False,
-                     small_model=None):
+                     small_model=None, ctx=None):
     """Real compaction: summarise the MIDDLE of the transcript, keep the
     head (original task) and the tail (recent work) verbatim.
 
@@ -9788,6 +9991,12 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     With force=True the budget check is skipped: a provider that reports
     context-overflow has a stricter effective limit than our estimate,
     so the transcript must shrink even when it looks inside budget.
+
+    Issue #53: the compacted message also carries a structured state
+    block (task, files read/changed, decisions, errors, todos) merged
+    from live agent state via ctx — on the summariser path and on the
+    structural-digest fallback alike. Compaction never modifies
+    ctx.todos or ctx.read_registry: they survive exactly.
     """
     if _estimate_tokens(messages) <= budget and not force:
         return False
@@ -9820,10 +10029,12 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
     except Exception:
         summary = ("(structural summary — the summariser was unavailable)\n"
                    + _message_digest(middle, per_msg=200)[:6000])
+    state_block = _render_state_block(
+        _compaction_state(messages, middle, ctx))
     messages[:] = head + [{
         "role": "user",
-        "content": ("[context compacted — summary of %d earlier messages]\n%s"
-                    % (len(middle), summary)),
+        "content": ("[context compacted — summary of %d earlier messages]\n%s\n\n%s"
+                    % (len(middle), summary, state_block)),
     }] + tail
     debug_log("compaction", "summarised %d messages into %d chars"
               % (len(middle), len(summary)))
@@ -10033,7 +10244,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             if _estimate_tokens(messages) > budget:
                 _compact_context(provider, system or SYSTEM_PROMPT, messages,
                                  budget=budget,
-                                 small_model=getattr(ctx, "small_model", None))
+                                 small_model=getattr(ctx, "small_model", None),
+                                 ctx=ctx)
             resp = None
             streamed = {"shown": False}
             stream_fn = getattr(ctx, "stream_fn", None)
@@ -10073,7 +10285,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                         and _compact_context(provider, system or SYSTEM_PROMPT,
                                              messages, budget=budget, force=True,
                                              small_model=getattr(
-                                                 ctx, "small_model", None))):
+                                                 ctx, "small_model", None),
+                                             ctx=ctx)):
                     # The provider's effective limit is stricter than our
                     # estimate, so compact even though the transcript looks
                     # inside budget — then retry the call once.
@@ -13462,7 +13675,7 @@ REPL_COMMANDS = [
     ("/undo", "revert the last file change"),
     ("/diff", "show everything this session has changed"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
-    ("/compact [focus]", "summarise old context into a short summary"),
+    ("/compact [focus]", "summarise old context, keeping a structured state block (task, files, decisions, errors, todos)"),
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
@@ -13760,7 +13973,8 @@ def handle_repl_command(line, session, input_fn=None):
         before_tokens = _estimate_tokens(session.messages)
         if _compact_context(session.provider, session.system,
                             session.messages, budget=0, focus=focus,
-                            small_model=getattr(ctx, "small_model", None)):
+                            small_model=getattr(ctx, "small_model", None),
+                            ctx=ctx):
             saved_messages = before_messages - len(session.messages)
             saved_tokens = max(0, before_tokens
                                - _estimate_tokens(session.messages))

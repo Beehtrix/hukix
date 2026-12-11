@@ -149,6 +149,19 @@
   `scaffold_project` schema. 7 new selftests scaffold each template,
   assert the structure each one promises, run the standard
   `site_check` scan clean, and serve the blog over HTTP (720 total).
+- Compaction carries a structured state block (fixes #53). The
+  compacted message now appends a fixed-shape block — task, files
+  read, files changed, decisions with their reasons, errors with
+  resolutions, and the todo list with its open items — merged from
+  live agent state (`ctx.todos`, `ctx.read_registry`, the checkpoint
+  stack) plus a structural scan of the compacted slice, never from
+  the summariser model. The structural-digest fallback (summariser
+  unavailable) emits the same block shape, and compaction never
+  modifies the todo list or read-registry themselves: they survive
+  exactly, the block only mirrors them into the transcript. A
+  render/parse pair proves every field round-trips. 5 new selftests
+  compact a scripted session and assert each field, the exact
+  survival of todos/registry, and the fallback shape (725 total).
 - MCP resources and prompts support (fixes #65). A connected MCP
   server's resources are listed and read through
   `mcp__<server>__list_resources` and `mcp__<server>__read_resource`

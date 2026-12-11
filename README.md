@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.webp" alt="Hukix logo" width="120">
+</p>
+
 # Hukix
 
 **One prompt in — a complete, working, SEO-ready website or app out.**

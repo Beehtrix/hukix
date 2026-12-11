@@ -17,7 +17,7 @@ function baseArgs(config) {
 }
 
 function launchArgs(command, config, extraArgs = []) {
-  return [command || "nexvora"].concat(baseArgs(config), extraArgs);
+  return [command || "hukix"].concat(baseArgs(config), extraArgs);
 }
 
 module.exports = { baseArgs, launchArgs, shellQuote };

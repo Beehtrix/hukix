@@ -177,7 +177,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {
@@ -305,7 +305,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {
@@ -433,7 +433,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {
@@ -513,7 +513,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {
@@ -712,7 +712,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {
@@ -853,7 +853,7 @@
       ],
       "openai": [
         {
-          "content": "You are Nexvora, a terminal coding agent.",
+          "content": "You are Hukix, a terminal coding agent.",
           "role": "system"
         },
         {

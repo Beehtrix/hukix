@@ -31,11 +31,11 @@ or tool surface. `/agents` labels built-ins with source `built-in`.
 | Built-in (`explore`, `plan`, `general`) | Every project, unless overridden |
 | `.hukix/agents/*.md` | This project |
 | `~/.hukix/agents/*.md` | Every project, for this user |
-| `.nexvora/agents/*.md`, `~/.nexvora/agents/*.md` | Legacy spelling, still loaded |
-| `<plugin>/agents/*.md` in `.nexvora/plugins/` or `~/.nexvora/plugins/` | Plugin bundle; registers namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)) |
+| `.hukix/agents/*.md`, `~/.hukix/agents/*.md` | Legacy spelling, still loaded |
+| `<plugin>/agents/*.md` in `.hukix/plugins/` or `~/.hukix/plugins/` | Plugin bundle; registers namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)) |
 
 A project definition overrides a user-level definition of the same
-name, and a `.hukix` definition overrides a `.nexvora` one. A shipped
+name, and a `.hukix` definition overrides a `.hukix` one. A shipped
 example, `reviewer`, lives in the repo's own `.hukix/agents/`.
 
 ## Format
@@ -81,7 +81,7 @@ In the REPL, force one turn to run as a named agent with an `@name`
 mention:
 
 ```
-nexvora> @reviewer review the auth module
+hukix> @reviewer review the auth module
 ```
 
 `/agents` lists the loaded definitions and their source
@@ -116,7 +116,7 @@ disallowed tool — it just cannot *run* it.
 Parallel sub-agents editing one working tree will corrupt each
 other's work. Pass `isolation: "worktree"` to `spawn_agent` or
 `spawn_agents` and each child runs in its own temporary git worktree
-on a scratch branch (`nexvora/sub-agent-*`, under the system temp
+on a scratch branch (`hukix/sub-agent-*`, under the system temp
 directory) instead of the shared project root. The child starts from
 the committed HEAD, not the parent's uncommitted changes.
 

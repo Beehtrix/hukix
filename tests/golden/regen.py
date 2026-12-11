@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-import nexvora as la
+import hukix as la
 
 GOLDEN_DIR = Path(__file__).resolve().parent
 

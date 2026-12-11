@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- Trusted-folder prompt before loading project config, hooks and MCP servers (fixes #86). On first run in a project that wants to load anything project-supplied — hooks, MCP servers, memory files, commands, skills, agents — Hukix lists what would load and asks whether to trust the folder. Trust is remembered per directory in `~/.nexvora/trusted-folders.json` (mode 0600, outside the project) and revocable with `nexvora trust revoke`; `nexvora trust` shows the status, `nexvora trust allow` trusts the folder. `--yes` trusts the folder for that session only, and runs that cannot ask (non-tty, machine-readable output, `CI` set, detached runs) stay untrusted unless the folder is already remembered. Untrusted projects still work with built-in tools only: hooks, MCP servers, `auto_yes` and `allow_shell` are dropped from the project config and project memory, commands, skills, agents and plugin bundles are not loaded, MCP servers declared in a project `.mcp.json` are gated the same way, `permissions.json` "allow" rules do not auto-approve anything, and `shell_env_allowlist` is dropped. 21 new selftests (758 total).
-- DeepSeek provider preset (fixes #277). `nexvora --provider deepseek`
+- Renamed Nexvora to Hukix everywhere: `hukix` command, `hukix.py`, `.hukix/` project folder, `HUKIX.md`, `HUKIX_*` env vars, docs and VS Code extension.
+
+- Trusted-folder prompt before loading project config, hooks and MCP servers (fixes #86). On first run in a project that wants to load anything project-supplied — hooks, MCP servers, memory files, commands, skills, agents — Hukix lists what would load and asks whether to trust the folder. Trust is remembered per directory in `~/.hukix/trusted-folders.json` (mode 0600, outside the project) and revocable with `hukix trust revoke`; `hukix trust` shows the status, `hukix trust allow` trusts the folder. `--yes` trusts the folder for that session only, and runs that cannot ask (non-tty, machine-readable output, `CI` set, detached runs) stay untrusted unless the folder is already remembered. Untrusted projects still work with built-in tools only: hooks, MCP servers, `auto_yes` and `allow_shell` are dropped from the project config and project memory, commands, skills, agents and plugin bundles are not loaded, MCP servers declared in a project `.mcp.json` are gated the same way, `permissions.json` "allow" rules do not auto-approve anything, and `shell_env_allowlist` is dropped. 21 new selftests (758 total).
+- DeepSeek provider preset (fixes #277). `hukix --provider deepseek`
   now resolves with only `DEEPSEEK_API_KEY` set, following the
   moonshot/groq/mistral pattern: `https://api.deepseek.com/v1` with
   default model `deepseek-chat` (`deepseek-reasoner` via `--model`
@@ -37,18 +39,18 @@
   interrupting a sleep, cwd/env persistence, idle and session-end
   reaping) (713 total).
 
-- Skill packs from a git URL (fixes #68). `nexvora skills install
-  <git-url>` clones a repository into `~/.nexvora/skills/<pack>`
-  (or the project's `.nexvora/skills/<pack>` with `--project`),
+- Skill packs from a git URL (fixes #68). `hukix skills install
+  <git-url>` clones a repository into `~/.hukix/skills/<pack>`
+  (or the project's `.hukix/skills/<pack>` with `--project`),
   validating before anything is moved into place that the clone
   actually contains `SKILL.md` or `commands/*.md` files — an
   invalid repository installs nothing. Inside a pack the skill and
   command loaders look a few levels deep (`<skill>/SKILL.md`,
-  `skills/<skill>/SKILL.md`, `.nexvora/skills/…`, a root
+  `skills/<skill>/SKILL.md`, `.hukix/skills/…`, a root
   `SKILL.md`, `commands/<name>.md`), with the usual
   project-over-user precedence and loose files winning over pack
   entries in the same scope. The source URL is recorded in the
-  pack's `.nexvora-pack.json`; `nexvora skills list` shows each
+  pack's `.hukix-pack.json`; `hukix skills list` shows each
   pack with its source, `update` re-pulls with `git pull
   --ff-only` and re-validates, and `remove` deletes by name.
   Installing over an existing pack is refused without `--force`,
@@ -62,8 +64,8 @@
   `plugin.json` manifest (`name`, `version`, `description`) plus
   optional `commands/`, `agents/`, `skills/` and `hooks/` folders
   (hooks in `hooks/hooks.json`, the same name-to-command mapping as
-  `.nexvora.json`), installed in the project's `.nexvora/plugins/`
-  or `~/.nexvora/plugins/` — a project plugin overrides a user-level
+  `.hukix.json`), installed in the project's `.hukix/plugins/`
+  or `~/.hukix/plugins/` — a project plugin overrides a user-level
   one of the same name. Contained extensions register through the
   same loaders as their standalone equivalents, namespaced
   `<plugin>:<name>` (`/demo:review`, the skill `demo:checklist`,
@@ -71,10 +73,10 @@
   or built-in agents; plugin hooks run after the configured hook
   for the same event, carry a `plugin` field in their JSON event,
   and a blocking `PreToolUse` plugin hook names its plugin.
-  `nexvora plugins validate <folder>` reports structural errors
+  `hukix plugins validate <folder>` reports structural errors
   (missing/malformed manifest, missing fields, description-less
   skills/agents, unknown hook names) with exit 2, or a namespaced
-  entry summary with exit 0; `nexvora plugins list` shows the
+  entry summary with exit 0; `hukix plugins list` shows the
   installed set, and shell completions cover both. A broken bundle
   is skipped at session load instead of breaking startup. 11 new
   selftests load a fixture plugin exercising all four kinds through
@@ -84,7 +86,7 @@
 - LSP tool (fixes #20). The new read-only `lsp` tool asks a Python
   language server — pyright (`pyright-langserver --stdio`) or
   jedi-language-server, whichever is on PATH, or the command in
-  `NEXVORA_LSP_PYTHON` — for the definition or references of the
+  `HUKIX_LSP_PYTHON` — for the definition or references of the
   symbol at a 1-based line/column, or a file's published diagnostics,
   returning `file:line:column` locations with the source line (capped
   at 100). The server starts lazily on the first call for a project,
@@ -129,22 +131,22 @@
   `cache_read_input_tokens` / `cachedContentTokenCount` fields when
   reported. 11 new selftests (647 total).
 - MCP server management commands and a project `.mcp.json` (fixes
-  #66). `nexvora mcp add/list/remove/get` manages server entries
+  #66). `hukix mcp add/list/remove/get` manages server entries
   from the CLI instead of hand-editing config: `mcp add <name> --
   <command...>` (or `--url` for a remote server, with `--transport`,
   `--header`, `--env` and `--timeout`) writes to a shareable project
   `.mcp.json` in the ecosystem `{"mcpServers": {...}}` format
-  (`--main-config` writes to `.nexvora.json` instead; `--force`
+  (`--main-config` writes to `.hukix.json` instead; `--force`
   replaces a duplicate), `mcp list` shows every server with the file
   it came from, `mcp get` shows one entry, and `mcp remove` deletes
   it from whichever file defines it. Both files load at startup with
-  documented precedence — a name in `.nexvora.json` wins over the
+  documented precedence — a name in `.hukix.json` wins over the
   same name in `.mcp.json` — and `$VAR` / `${VAR}` expand in server
   commands, URLs, headers and env values when the servers load (an
   unset variable is left as-is). `/mcp` in the REPL lists each
   server's connection status with tool/resource/prompt counts, and a
   malformed `.mcp.json` is warned about and ignored at startup while
-  `nexvora config validate` and `nexvora doctor` report its errors.
+  `hukix config validate` and `hukix doctor` report its errors.
   16 new selftests drive the add→list→remove round-trip, precedence
   and env expansion (663 total).
 - Four new scaffold templates (fixes #93): `portfolio` (selected-work
@@ -248,7 +250,7 @@
   `Cargo.toml`, `go.mod`, …), the test/build/lint commands those
   manifests and CI workflows actually declare, and conventions
   found in existing config (ruff/black/mypy, `.editorconfig`) — and
-  drafts a concise `NEXVORA.md` containing only facts the scan
+  drafts a concise `HUKIX.md` containing only facts the scan
   verified on disk. The draft is shown and written only after an
   explicit confirmation (not even `--yes` skips it: the memory
   file is standing instructions to every future session). When a
@@ -262,30 +264,30 @@
   `mcp_servers` entry can declare an `oauth` block (`client_id`,
   `authorization_url`, `token_url`, optional `scope`,
   `client_secret_env`, `redirect_port`) instead of a static
-  `Authorization` header. `nexvora mcp login <name>` runs the
+  `Authorization` header. `hukix mcp login <name>` runs the
   authorisation-code flow with PKCE and state in the browser
   (loopback redirect; `--no-browser` prints the URL) and stores the
-  token in the credential store at `~/.nexvora/credentials.json`
-  (mode 0600, overridable with `NEXVORA_CREDENTIALS_FILE`, never in
+  token in the credential store at `~/.hukix/credentials.json`
+  (mode 0600, overridable with `HUKIX_CREDENTIALS_FILE`, never in
   project config). Requests carry the token as a Bearer header on
   both HTTP transports; a 401 triggers exactly one refresh attempt
-  and retry, then a clear "run `nexvora mcp login <name>` again"
-  error. `nexvora mcp logout <name>` removes the stored token.
+  and retry, then a clear "run `hukix mcp login <name>` again"
+  error. `hukix mcp logout <name>` removes the stored token.
   Config validation covers the new block, and shell completions
   know the `mcp` subcommand. 8 new selftests mock the token
   endpoint and verify header injection and refresh behaviour
   (499 total).
 
-- Sub-agent definition files (fixes #58). Agent definitions load from `.hukix/agents/*.md` in the project and `~/.hukix/agents/*.md` for the user (legacy `.nexvora/agents/` still works), with frontmatter for name, description and tool restrictions (`tools` / `allowed_tools`, `disallowed_tools`). The main agent sees the catalogue in its system prompt and spawns a named agent with `spawn_agent` (`agent` argument); the REPL can force one turn with `@name`, and `/agents` lists the loaded definitions. A definition's tool restrictions are enforced in the dispatcher (`run_tool` refuses disallowed calls), not just requested in prose. A read-only `reviewer` example ships in `.hukix/agents/`, and `docs/agents.md` documents the format, precedence and limits. 14 new selftests (479 total).
+- Sub-agent definition files (fixes #58). Agent definitions load from `.hukix/agents/*.md` in the project and `~/.hukix/agents/*.md` for the user (legacy `.hukix/agents/` still works), with frontmatter for name, description and tool restrictions (`tools` / `allowed_tools`, `disallowed_tools`). The main agent sees the catalogue in its system prompt and spawns a named agent with `spawn_agent` (`agent` argument); the REPL can force one turn with `@name`, and `/agents` lists the loaded definitions. A definition's tool restrictions are enforced in the dispatcher (`run_tool` refuses disallowed calls), not just requested in prose. A read-only `reviewer` example ships in `.hukix/agents/`, and `docs/agents.md` documents the format, precedence and limits. 14 new selftests (479 total).
 - `--max-budget-usd` hard spending cap for unattended runs (fixes #41). A `--max-budget-usd` flag (and matching `max_budget_usd` config key) stops the run cleanly when estimated session spend reaches the cap, using per-model USD estimates priced from the session's token usage (published list prices for the provider defaults; local runtimes cost $0; unlisted models use the highest listed rates so the cap errs on the safe side). Hitting the cap is a distinct `budget_cap` stop reason, reported in text and `--json` output with exit code 3, and partial work is preserved like other stops; the per-turn display warns at 80% of the cap, sub-agents share the remaining budget, and the estimated spend is saved with the session so a resumed run keeps counting against the same cap. 9 new selftests (488 total).
 
-- `/doctor` is now a real checkup, and `nexvora doctor` runs it without starting a session (fixes #47). It reports config validity, provider credential presence (variable name only — a key value never reaches the terminal), endpoint reachability with a minimal request (`GET /models`, with an auth-specific fix on 401/403), MCP server startup, and scanner availability; each failing check prints the likely cause and the concrete fix, and `nexvora doctor` exits 1 when any check fails so it can gate scripts (warnings, e.g. a missing optional scanner, do not fail it). 14 new selftests, covering the malformed-config and missing-credential cases (465 total).
+- `/doctor` is now a real checkup, and `hukix doctor` runs it without starting a session (fixes #47). It reports config validity, provider credential presence (variable name only — a key value never reaches the terminal), endpoint reachability with a minimal request (`GET /models`, with an auth-specific fix on 401/403), MCP server startup, and scanner availability; each failing check prints the likely cause and the concrete fix, and `hukix doctor` exits 1 when any check fails so it can gate scripts (warnings, e.g. a missing optional scanner, do not fail it). 14 new selftests, covering the malformed-config and missing-credential cases (465 total).
 
-- Detached background runs (fixes #83). `nexvora run --detach "<task>"` starts a session in the background and returns its id at once; `nexvora runs list / logs <id> / attach <id> / stop <id>` manage it. A run keeps its report (`status`, stop reason, steps, token usage, summary) in `.nexvora/runs/<id>/run.json` and the same event stream the REPL shows in `log.txt`, and writes the standard session as `run-<id>` (resumable with `--resume run-<id>`), so attaching later shows the full history and stop reason. Detached runs auto-approve shell commands (nobody is at the terminal to ask) and `ask_user` takes its no-user fallback; `runs stop` signals the worker's whole process group, and a run whose worker died without a report is listed as `error` instead of `running` forever. 12 new selftests drive the full lifecycle with the scripted provider, including the real child subprocess's provider-error path (511 total).
+- Detached background runs (fixes #83). `hukix run --detach "<task>"` starts a session in the background and returns its id at once; `hukix runs list / logs <id> / attach <id> / stop <id>` manage it. A run keeps its report (`status`, stop reason, steps, token usage, summary) in `.hukix/runs/<id>/run.json` and the same event stream the REPL shows in `log.txt`, and writes the standard session as `run-<id>` (resumable with `--resume run-<id>`), so attaching later shows the full history and stop reason. Detached runs auto-approve shell commands (nobody is at the terminal to ask) and `ask_user` takes its no-user fallback; `runs stop` signals the worker's whole process group, and a run whose worker died without a report is listed as `error` instead of `running` forever. 12 new selftests drive the full lifecycle with the scripted provider, including the real child subprocess's provider-error path (511 total).
 
 - Session picker in the REPL (fixes #38). Bare `/sessions` lists saved sessions with name, last-updated time, message count and model used (newest first; corrupt files skipped); `/sessions search <query>` still searches message text. `/resume <name>` now asks for confirmation before replacing a live conversation whose changes are not in that session's saved copy, and resuming restores the session's checkpoint stacks wholesale so `/undo` cannot reach into the previous session's files. 8 new selftests (451 total).
 
-- Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.nexvora/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.
+- Auto-memory (fixes #50). The agent can save a distilled project fact with the `remember` tool to `.hukix/memory.md` (plain Markdown the user can read, edit or delete, with the source session recorded); stored facts load into context in later sessions, `/memory` lists them with their origin, and secret-looking facts are refused by a denylist plus the secret redactor. 6 new selftests.
 
 - Mid-stream provider errors are surfaced instead of swallowed (fixes #171). A provider error event arriving mid-stream now raises `ToolError` instead of returning the partial text as if the turn had completed; covered for Anthropic, OpenAI and Gemini. 3 new selftests (284 total).
 
@@ -307,12 +309,12 @@
   changes. 11 new selftests run each recipe as a real subprocess
   (361 total).
 
-- Shell completions for bash and zsh (fixes #45). `nexvora completions
+- Shell completions for bash and zsh (fixes #45). `hukix completions
   bash|zsh` prints an installable script completing subcommands, flags,
   provider names and saved session names (`--resume`, `sessions
   export`); the flag lists are derived from the live argument parsers,
   so a flag added in code shows up in the scripts without a second
-  edit. Both scripts complete `hukix` and `nexvora`. 7 new selftests
+  edit. Both scripts complete `hukix` and `hukix`. 7 new selftests
   drive the generated bash script in a clean shell and syntax-check the
   zsh script (378 total).
 
@@ -327,7 +329,7 @@
   background shell commands, hooks, the scanner, git, the media tools
   and stdio MCP servers (whose own configured `env` still applies),
   unless the user allowlists the exact name via `shell_env_allowlist`
-  in `.nexvora.json` or `--allow-shell-env NAME`. New `--no-network`
+  in `.hukix.json` or `--allow-shell-env NAME`. New `--no-network`
   run mode (or `"no_network": true`) blocks outbound network access
   for shell commands and hooks via an `unshare` network namespace on
   Linux or a `sandbox-exec` profile on macOS, refuses the web tools
@@ -345,7 +347,7 @@
   7 new selftests (303 total).
 - Hierarchical memory files (fixes #51). `load_memory` no longer stops
   at the first memory file in the project root: a user-level file
-  (`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for
+  (`~/.hukix/HUKIX.md`, or `AGENTS.md` / `CLAUDE.md`) loads for
   every project, then one file per parent directory from the filesystem
   root down to the project root, nearer directories later so they win
   on conflicts; a file reached twice loads once. The loaded set and
@@ -435,7 +437,7 @@
   overflowed before anything was trimmed. The Ollama provider now uses a
   24k budget, and hosted providers keep 150k. Behaviour change: Ollama
   users with a larger configured context get trimming at 24k; set
-  `NEXVORA_CONTEXT_BUDGET` to override. `NEXVORA_DEBUG=1` prints the
+  `HUKIX_CONTEXT_BUDGET` to override. `HUKIX_DEBUG=1` prints the
   budget in force. 1 new selftest (170 total).
 - A non-JSON 200 response from a provider no longer crashes the session
   (fixes #133). `_http_json` raised the raw `json.JSONDecodeError`
@@ -447,7 +449,7 @@
   as an error instead of aborting the remaining due jobs; the failed
   job's `last_run` is still stamped. 3 new selftests (166 total).
 - VS Code extension provider list now covers every CLI provider (fixes
-  #138). The `nexvora.provider` setting enum was missing moonshot, groq,
+  #138). The `hukix.provider` setting enum was missing moonshot, groq,
   openrouter and mistral, so users on those providers could not select
   them in VS Code and the extension silently launched with the agent
   default. The enum now lists all ten CLI providers plus the empty
@@ -459,7 +461,7 @@
   a slash command, how to test a skill locally, and common mistakes
   (oversized descriptions, missing triggers). Two complete worked
   examples ship in the repo — `release-notes` and `test-writing` under
-  `.nexvora/skills/` — and are exercised by selftests; the README links
+  `.hukix/skills/` — and are exercised by selftests; the README links
   the guide from the skills section. 3 new selftests.
 - New tool: `spawn_agents` (fixes #60). Runs several independent
   sub-tasks concurrently — one fresh sub-agent per task, each with its
@@ -495,7 +497,7 @@
 - 6 new selftests (delete+undo, move+undo incl. directories, refusals,
   plan-mode block).
 - MCP resilience (#67): every MCP call has a configurable per-call
-  timeout (default 60s, set `timeout` per server in `.nexvora.json`);
+  timeout (default 60s, set `timeout` per server in `.hukix.json`);
   a timeout returns a model-readable error naming the server and tool.
   A crashed stdio server is restarted once automatically and the call
   retried; a second crash marks the server down and withdraws its tools

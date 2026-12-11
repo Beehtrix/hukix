@@ -3,41 +3,41 @@
 ## Usage
 
 ```bash
-nexvora                                       # interactive session
-nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
-nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
-nexvora --no-network "fix the failing tests"  # shell/web tools cannot reach the network
-nexvora --resume my-session                   # pick a saved session back up
-nexvora --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
-nexvora --json "add a login form"             # one-shot with JSON output (below)
-nexvora --output-format json "add a login form"        # same as --json
-nexvora --output-format stream-json "add a login form" # one-shot, NDJSON events (below)
-nexvora --review [base]                       # review the current diff and exit
-nexvora --review 123 --post                   # review PR #123 and post the review as a comment
-nexvora --automate "check PRs every 15m"      # design + save an automation
-nexvora --run-automations                     # run every due automation once (for cron)
-nexvora run --detach "refactor the auth module" # start a task in the background and return its run id (see below)
-nexvora runs list                             # list detached background runs (logs / attach / stop)
-nexvora config validate                       # check .nexvora.json without starting a session
-nexvora doctor                                  # run the setup checkup without starting a session (see below)
-nexvora sessions export my-session            # render a saved session as Markdown (see below)
-nexvora completions bash                      # print a bash completion script (zsh and fish also available)
-nexvora mcp login remote                      # OAuth login for a remote MCP server (nexvora mcp logout remote removes the token)
-nexvora trust                                 # show whether this folder is trusted (allow / revoke to change it)
-nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
-nexvora mcp list                              # list configured MCP servers and where each is defined
-nexvora plugins validate ./my-plugin          # check a plugin bundle folder (nexvora plugins list shows installed plugins)
-nexvora sessions search bakery menu           # search saved sessions by message text (see below)
-nexvora sessions rename draft final           # rename a saved session (refuses an existing name; see below)
-nexvora sessions delete old-run               # delete one saved session (see below)
-nexvora skills install https://github.com/me/my-skills  # clone a skill pack into ~/.nexvora/skills/ (--project for this project)
-nexvora skills list                           # list installed skill packs and their source URLs (update / remove manage them)
+hukix                                       # interactive session
+hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
+hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+hukix --no-network "fix the failing tests"  # shell/web tools cannot reach the network
+hukix --resume my-session                   # pick a saved session back up
+hukix --rewind [id]                         # list conversation checkpoints, or rewind messages + files to one and fork
+hukix --json "add a login form"             # one-shot with JSON output (below)
+hukix --output-format json "add a login form"        # same as --json
+hukix --output-format stream-json "add a login form" # one-shot, NDJSON events (below)
+hukix --review [base]                       # review the current diff and exit
+hukix --review 123 --post                   # review PR #123 and post the review as a comment
+hukix --automate "check PRs every 15m"      # design + save an automation
+hukix --run-automations                     # run every due automation once (for cron)
+hukix run --detach "refactor the auth module" # start a task in the background and return its run id (see below)
+hukix runs list                             # list detached background runs (logs / attach / stop)
+hukix config validate                       # check .hukix.json without starting a session
+hukix doctor                                  # run the setup checkup without starting a session (see below)
+hukix sessions export my-session            # render a saved session as Markdown (see below)
+hukix completions bash                      # print a bash completion script (zsh and fish also available)
+hukix mcp login remote                      # OAuth login for a remote MCP server (hukix mcp logout remote removes the token)
+hukix trust                                 # show whether this folder is trusted (allow / revoke to change it)
+hukix mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
+hukix mcp list                              # list configured MCP servers and where each is defined
+hukix plugins validate ./my-plugin          # check a plugin bundle folder (hukix plugins list shows installed plugins)
+hukix sessions search bakery menu           # search saved sessions by message text (see below)
+hukix sessions rename draft final           # rename a saved session (refuses an existing name; see below)
+hukix sessions delete old-run               # delete one saved session (see below)
+hukix skills install https://github.com/me/my-skills  # clone a skill pack into ~/.hukix/skills/ (--project for this project)
+hukix skills list                           # list installed skill packs and their source URLs (update / remove manage them)
 ```
 
-Run `nexvora --help` for the same flag list from the shell. This
+Run `hukix --help` for the same flag list from the shell. This
 reference is checked against the code by the selftest
 (`TestCliReferenceSync`): a flag, REPL command, config key or
-environment variable that exists in `nexvora.py` but not here fails
+environment variable that exists in `hukix.py` but not here fails
 the suite.
 
 ## Command-line flags
@@ -50,13 +50,13 @@ interactive session.
 | `--help` | — | — | Print the argparse help text and exit 0. |
 | `--output-format` | `text`, `json` or `stream-json` | `text` | One-shot output format. `text` is the human-readable output (unchanged). `json` prints a single JSON result object at exit; `stream-json` prints NDJSON events as they happen (see Headless output formats). Non-text formats need a one-shot prompt — without one they are a usage error (exit 2). |
 | `--json` | — | off | Alias for `--output-format json`. Combining it with `--output-format text` or `--output-format stream-json` is a usage error (exit 2); `--json --output-format json` is fine. |
-| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `NEXVORA_PROVIDER`. |
-| `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `NEXVORA_MODEL`. |
-| `--small-model` | model name | the main model | Cheap model for compaction summaries and sub-agent turns (see docs/providers.md). Overrides the `small_model` config key and `NEXVORA_SMALL_MODEL`. |
-| `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `nexvora config validate`. |
-| `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.nexvora.json`. |
-| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.nexvora.json`. |
-| `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.nexvora.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
+| `--provider` | one of `anthropic`, `openai`, `openai-compatible`, `compatible`, `gemini`, `moonshot`, `groq`, `openrouter`, `mistral`, `ollama`, `lmstudio`, `llamacpp`, `vllm` | auto-detected from the API keys present | Select the model provider. Overrides the `provider` config key and `HUKIX_PROVIDER`. |
+| `--model` | model name | provider default (see docs/providers.md) | Select the model. Overrides the `model` config key and `HUKIX_MODEL`. |
+| `--small-model` | model name | the main model | Cheap model for compaction summaries and sub-agent turns (see docs/providers.md). Overrides the `small_model` config key and `HUKIX_SMALL_MODEL`. |
+| `--cwd` | path | `.` (current directory) | Project root the agent works in. Also accepted by `hukix config validate`. |
+| `--yes` | — | off | Auto-approve shell commands instead of asking. Same effect as `auto_yes: true` in `.hukix.json`. |
+| `--no-network` | — | off | Block outbound network access for shell commands, hooks and the web tools (`read_url`, `web_search`, `site_info`, `make_audio` are refused; remote MCP servers are skipped). Shell commands run in a fresh network namespace (`unshare -n`, falling back to `unshare -rn`) on Linux or under a `sandbox-exec` profile denying network operations on macOS; where neither works (e.g. Windows, or Linux without usable unshare) shell commands are **refused** rather than run online. The model provider call itself is not blocked — pair with a local preset (Ollama, LM Studio, llama.cpp, vLLM) for a fully offline run. Same effect as `no_network: true` in `.hukix.json`. |
+| `--allow-shell-env` | environment variable `NAME` | — | Let child processes (shell commands, hooks, …) see the named environment variable even though its name looks secret. Repeatable; adds to `shell_env_allowlist` in `.hukix.json`. By default, secret-looking variables (names containing a `KEY` / `TOKEN` / `SECRET` / `PASSWORD` / … word, plus known names like `DATABASE_URL`) are scrubbed from every child process environment. |
 | `--plan` | — | off | Start in plan mode: read-only until you approve a plan. |
 | `--resume` | session name | `last` when resuming | Resume a saved session by name. Mutually exclusive with `--continue`. |
 | `--continue` | — | off | Resume the most recent session for this project directory. Mutually exclusive with `--resume`. |
@@ -79,37 +79,37 @@ interactive session.
 | `--run-automations` | — | off | Run every due automation once (meant for cron / Task Scheduler) and exit. |
 | `--debug-file` | `PATH` | — | Append timestamped debug logs (provider requests/responses, retries, tool calls, compaction) to `PATH`; secrets are redacted. |
 | `--verbose` | — | off | Write debug events to stderr (see `--debug-file`). |
-| `--version` | — | — | Print `nexvora <version>` and exit 0. |
+| `--version` | — | — | Print `hukix <version>` and exit 0. |
 
 ## Subcommands
 
 | Subcommand | Flags | Effect |
 |------------|-------|--------|
-| `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
-| `nexvora doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
-| `nexvora run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
-| `nexvora runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
-| `nexvora runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
-| `nexvora runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
-| `nexvora runs stop <id>` | `--cwd PATH` (default `.`) | Stop a running detached run (signals its whole process group). Stopping a finished run just reports its status. Exit 2 for an unknown run id. |
-| `nexvora sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
-| `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
-| `nexvora mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.nexvora.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.nexvora/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `nexvora mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
-| `nexvora mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
-| `nexvora trust [status\|allow\|revoke]` | `--cwd PATH` (default `.`) | Manage folder trust (see Folder trust below). `status` (default) shows whether the folder is trusted and what it would load; `allow` trusts it; `revoke` removes trust. Exit 0. |
-| `nexvora mcp add <name> -- <command...>` | `--url` `URL`, `--transport` `streamable-http`\|`sse`, `--env` `KEY=VALUE` (repeatable), `--header` `"Name: value"` (repeatable), `--timeout` `SECONDS`, `--main-config`, `--force`, `--cwd` `PATH` (default `.`) | Add an MCP server: a stdio server takes its command after `--` (e.g. `nexvora mcp add docs -- npx -y some-mcp-server`), a remote server takes `--url` `URL` (with `--transport` and `--header` for its HTTP setup). `--env` sets environment variables for a stdio server; `--timeout` sets the per-call timeout in seconds. Writes to the project `.mcp.json` by default (`--main-config` writes to `.nexvora.json` instead). Refuses a name that already exists unless `--force` is given (which also drops a shadowed entry for the same name from the other file). Exit 0 on success, 2 for a bad flag, a missing command, or a duplicate name. |
-| `nexvora mcp list` | `--json`, `--cwd` `PATH` (default `.`) | List every configured MCP server (from `.mcp.json` and `.nexvora.json`, merged) with its source file and transport. `--json` prints the merged servers and their sources as JSON. Exit 0, even when nothing is configured. |
-| `nexvora mcp get <name>` | `--cwd` `PATH` (default `.`) | Show one MCP server's entry (as stored, with the file it came from). Exit 0 on success, 2 for an unknown server. |
-| `nexvora mcp remove <name>` | `--cwd` `PATH` (default `.`) | Remove an MCP server from whichever file defines it (both, when it is defined in both). Exit 0 on success, 2 for an unknown server. |
-| `nexvora skills install <git-url>` | `--project`, `--force`, `--name` `NAME`, `--cwd` `PATH` (default `.`) | Clone a skill pack from a git URL into `~/.nexvora/skills/<pack>` (the project's `.nexvora/skills/<pack>` with `--project`). The pack name is the URL's last component minus a `.git` suffix, or `--name` `NAME`. The clone must contain at least one `SKILL.md` or command file (`commands/*.md`); otherwise nothing is installed. Refuses to overwrite an existing pack unless `--force` is given. The source URL is recorded in the pack's `.nexvora-pack.json`. Exit 0 on success, 2 for a bad name or URL, a failed clone, an invalid pack, or an existing pack without `--force`. See Skill packs below. |
-| `nexvora skills list` | `--project`, `--cwd` `PATH` (default `.`) | List installed skill packs (user-level and project; `--project` lists only this project's) with each pack's source URL and skill/command counts. Exit 0, even when nothing is installed. |
-| `nexvora skills update <name>` | `--project`, `--cwd` `PATH` (default `.`) | Re-pull an installed pack (`git pull --ff-only`) and re-validate that it still contains `SKILL.md` or command files. Exit 0 on success, 2 for an unknown pack, a pack that is not a git clone, or a failed pull. |
-| `nexvora skills remove <name>` | `--project`, `--cwd` `PATH` (default `.`) | Remove an installed pack by name from `~/.nexvora/skills/` (or the project's `.nexvora/skills/` with `--project`). Exit 0 on success, 2 for an unknown or invalid pack name. |
-| `nexvora plugins validate <path>` | — | Check a plugin bundle folder (see Plugin bundles below): manifest, and the structure of its `commands/`, `agents/`, `skills/` and `hooks/` entries. Exit 0 with a summary of the namespaced entries when valid; exit 2 listing every structural error otherwise. |
-| `nexvora plugins list` | `--cwd PATH` (default `.`) | List the plugins a session in this project would load — from `~/.nexvora/plugins/` and `<cwd>/.nexvora/plugins/`, project bundles overriding user-level ones of the same name — with version, source, description and entry counts. Exit 0, even when none are installed. |
-| `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
-| `nexvora sessions delete <name>` | — | Delete exactly the named saved session's file; other sessions are untouched. Exit 2 with an error when no such session exists or the name is invalid. See Session delete and rename below. |
-| `nexvora sessions rename <old> <new>` | — | Rename a saved session so `--resume <new>` finds it. Exit 2 when `<old>` is missing, when `<new>` already names a session (nothing is overwritten), or when either name is invalid. See Session delete and rename below. |
+| `hukix config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.hukix.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `hukix doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
+| `hukix run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
+| `hukix runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
+| `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
+| `hukix runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
+| `hukix runs stop <id>` | `--cwd PATH` (default `.`) | Stop a running detached run (signals its whole process group). Stopping a finished run just reports its status. Exit 2 for an unknown run id. |
+| `hukix sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
+| `hukix completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.hukix/sessions` at completion time; it completes both `hukix` and `hukix`. Install with `eval "$(hukix completions bash)"` (bash), after `compinit` (zsh — or save the output as `_hukix` on `$fpath`), or `hukix completions fish | source` (fish — or save it to `~/.config/fish/completions/hukix.fish`). |
+| `hukix mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.hukix.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.hukix/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `hukix mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
+| `hukix mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
+| `hukix trust [status\|allow\|revoke]` | `--cwd PATH` (default `.`) | Manage folder trust (see Folder trust below). `status` (default) shows whether the folder is trusted and what it would load; `allow` trusts it; `revoke` removes trust. Exit 0. |
+| `hukix mcp add <name> -- <command...>` | `--url` `URL`, `--transport` `streamable-http`\|`sse`, `--env` `KEY=VALUE` (repeatable), `--header` `"Name: value"` (repeatable), `--timeout` `SECONDS`, `--main-config`, `--force`, `--cwd` `PATH` (default `.`) | Add an MCP server: a stdio server takes its command after `--` (e.g. `hukix mcp add docs -- npx -y some-mcp-server`), a remote server takes `--url` `URL` (with `--transport` and `--header` for its HTTP setup). `--env` sets environment variables for a stdio server; `--timeout` sets the per-call timeout in seconds. Writes to the project `.mcp.json` by default (`--main-config` writes to `.hukix.json` instead). Refuses a name that already exists unless `--force` is given (which also drops a shadowed entry for the same name from the other file). Exit 0 on success, 2 for a bad flag, a missing command, or a duplicate name. |
+| `hukix mcp list` | `--json`, `--cwd` `PATH` (default `.`) | List every configured MCP server (from `.mcp.json` and `.hukix.json`, merged) with its source file and transport. `--json` prints the merged servers and their sources as JSON. Exit 0, even when nothing is configured. |
+| `hukix mcp get <name>` | `--cwd` `PATH` (default `.`) | Show one MCP server's entry (as stored, with the file it came from). Exit 0 on success, 2 for an unknown server. |
+| `hukix mcp remove <name>` | `--cwd` `PATH` (default `.`) | Remove an MCP server from whichever file defines it (both, when it is defined in both). Exit 0 on success, 2 for an unknown server. |
+| `hukix skills install <git-url>` | `--project`, `--force`, `--name` `NAME`, `--cwd` `PATH` (default `.`) | Clone a skill pack from a git URL into `~/.hukix/skills/<pack>` (the project's `.hukix/skills/<pack>` with `--project`). The pack name is the URL's last component minus a `.git` suffix, or `--name` `NAME`. The clone must contain at least one `SKILL.md` or command file (`commands/*.md`); otherwise nothing is installed. Refuses to overwrite an existing pack unless `--force` is given. The source URL is recorded in the pack's `.hukix-pack.json`. Exit 0 on success, 2 for a bad name or URL, a failed clone, an invalid pack, or an existing pack without `--force`. See Skill packs below. |
+| `hukix skills list` | `--project`, `--cwd` `PATH` (default `.`) | List installed skill packs (user-level and project; `--project` lists only this project's) with each pack's source URL and skill/command counts. Exit 0, even when nothing is installed. |
+| `hukix skills update <name>` | `--project`, `--cwd` `PATH` (default `.`) | Re-pull an installed pack (`git pull --ff-only`) and re-validate that it still contains `SKILL.md` or command files. Exit 0 on success, 2 for an unknown pack, a pack that is not a git clone, or a failed pull. |
+| `hukix skills remove <name>` | `--project`, `--cwd` `PATH` (default `.`) | Remove an installed pack by name from `~/.hukix/skills/` (or the project's `.hukix/skills/` with `--project`). Exit 0 on success, 2 for an unknown or invalid pack name. |
+| `hukix plugins validate <path>` | — | Check a plugin bundle folder (see Plugin bundles below): manifest, and the structure of its `commands/`, `agents/`, `skills/` and `hooks/` entries. Exit 0 with a summary of the namespaced entries when valid; exit 2 listing every structural error otherwise. |
+| `hukix plugins list` | `--cwd PATH` (default `.`) | List the plugins a session in this project would load — from `~/.hukix/plugins/` and `<cwd>/.hukix/plugins/`, project bundles overriding user-level ones of the same name — with version, source, description and entry counts. Exit 0, even when none are installed. |
+| `hukix sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
+| `hukix sessions delete <name>` | — | Delete exactly the named saved session's file; other sessions are untouched. Exit 2 with an error when no such session exists or the name is invalid. See Session delete and rename below. |
+| `hukix sessions rename <old> <new>` | — | Rename a saved session so `--resume <new>` finds it. Exit 2 when `<old>` is missing, when `<new>` already names a session (nothing is overwritten), or when either name is invalid. See Session delete and rename below. |
 
 
 ## Plugin bundles
@@ -121,18 +121,18 @@ extension kinds, instead of scattering files across four directories:
 my-plugin/
   plugin.json            manifest: {"name": "my-plugin", "version": "1.0.0",
                                     "description": "What it does"}
-  commands/review.md     slash command, as in .nexvora/commands/
+  commands/review.md     slash command, as in .hukix/commands/
   agents/reviewer.md     sub-agent definition, as in .hukix/agents/
-  skills/checklist/SKILL.md   skill, as in .nexvora/skills/
+  skills/checklist/SKILL.md   skill, as in .hukix/skills/
                          (a flat skills/<name>.md also works)
   hooks/hooks.json       {"PreToolUse": "python3 hooks/guard.py"}
                          — the same name-to-command mapping as the
-                         "hooks" object in .nexvora.json; scripts the
+                         "hooks" object in .hukix.json; scripts the
                          commands invoke may live beside it
 ```
 
-Install by dropping the folder in the project's `.nexvora/plugins/`
-or in `~/.nexvora/plugins/` for every project; each immediate
+Install by dropping the folder in the project's `.hukix/plugins/`
+or in `~/.hukix/plugins/` for every project; each immediate
 subfolder holding a `plugin.json` is a plugin, and a project plugin
 overrides a user-level plugin with the same manifest `name` — the
 same precedence the standalone loaders use. The manifest needs a
@@ -148,17 +148,17 @@ command is `/my-plugin:review`, the skill loads as
 `my-plugin:checklist`, the agent delegates as `my-plugin:reviewer`
 (or `@my-plugin:reviewer` in the REPL). `/help`, `/skills` and
 `/agents` label plugin entries `plugin <name> (project|user-level)`.
-Plugin hooks run after the `.nexvora.json` command for the same
+Plugin hooks run after the `.hukix.json` command for the same
 event (several plugins may hook one event; a `PreToolUse` plugin
 hook exiting 2 blocks the call, with the plugin named in the
 reason), and their JSON event carries a `plugin` field naming the
 plugin. A plugin that fails validation is skipped at session load —
 startup never breaks on a broken bundle — so check a bundle before
-installing it with `nexvora plugins validate <folder>`, which
+installing it with `hukix plugins validate <folder>`, which
 reports each structural error (missing or malformed manifest,
 missing fields, a skill or agent without a frontmatter description,
 unknown hook names, …) and exits 2, or prints the namespaced entry
-summary and exits 0. `nexvora plugins list` shows the installed set.
+summary and exits 0. `hukix plugins list` shows the installed set.
 
 ## REPL commands
 
@@ -168,8 +168,8 @@ session itself.
 | Command | Effect |
 |---------|--------|
 | `/help` | List all REPL commands with one-line descriptions. |
-| `/doctor` | Run the setup checkup (same checks as `nexvora doctor` below). |
-| `/mcp` | List MCP servers (from `.mcp.json` and `.nexvora.json`, merged) with their connection status — connected servers show tool, resource and prompt counts. |
+| `/doctor` | Run the setup checkup (same checks as `hukix doctor` below). |
+| `/mcp` | List MCP servers (from `.mcp.json` and `.hukix.json`, merged) with their connection status — connected servers show tool, resource and prompt counts. |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
@@ -180,17 +180,17 @@ session itself.
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
 | `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
 | `/skills` | List project skills. |
-| `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
-| `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |
-| `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `NEXVORA.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
+| `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
+| `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
 | `/resume [name]` | Resume a saved session (default name: `last`). If the live conversation has changes that are not in that session's saved copy, `/resume` asks for confirmation before replacing it. Resuming restores the session's checkpoint stacks, so `/undo` cannot reach into the previous session's files. |
 | `/export [name]` | Export a session transcript to Markdown (`<name>.md` in the project root; default exports the live session as `last.md`). |
 | `/sessions` | List saved sessions with name, last-updated time, message count and model used. |
 | `/sessions search <query>` | Search saved sessions by message text; results name the `/resume` command that reopens each match. |
-| `/sessions delete <name>` | Delete one saved session (same as `nexvora sessions delete`). |
-| `/sessions rename <old> <new>` | Rename a saved session; refuses an existing `<new>` (same as `nexvora sessions rename`). |
+| `/sessions delete <name>` | Delete one saved session (same as `hukix sessions delete`). |
+| `/sessions rename <old> <new>` | Rename a saved session; refuses an existing `<new>` (same as `hukix sessions rename`). |
 | `/mcp__<server>__<prompt> [args]` | Run a connected MCP server's prompt (listed by `/help`); arguments fill the prompt's declared arguments in order, or by `name=value`. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
@@ -203,7 +203,7 @@ return `file:line:column` locations with the source line (capped at
 100); `diagnostics` takes a `path` and returns the severity, message
 and position of each diagnostic the server publishes for it. The
 server (`pyright-langserver --stdio` when available, else
-`jedi-language-server`; override with `NEXVORA_LSP_PYTHON`) starts
+`jedi-language-server`; override with `HUKIX_LSP_PYTHON`) starts
 lazily on the first `lsp` call for the project and shuts down with
 the session. With no server installed the tool returns a clear error
 naming what to install instead of guessing, and a hung or crashed
@@ -211,11 +211,11 @@ server times out as a tool error rather than hanging the agent. It is
 a read-only tool, so it stays available in plan mode and to the
 read-only sub-agent roles.
 
-## Configuration file (`.nexvora.json`)
+## Configuration file (`.hukix.json`)
 
 Read from the project root (`--cwd`). Unknown keys warn; malformed
 values are an error (exit 2) before any provider startup. Check a
-file with `nexvora config validate`.
+file with `hukix config validate`.
 
 | Key | Type | Default | Effect |
 |-----|------|---------|--------|
@@ -235,54 +235,54 @@ file with `nexvora config validate`.
 | `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
 | `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
-| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `nexvora mcp login`) | `{}` | MCP servers to connect to at startup. A project `.mcp.json` declares more servers in the same shape (see Project `.mcp.json` below); when both files declare the same name, this file wins. |
+| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `hukix mcp login`) | `{}` | MCP servers to connect to at startup. A project `.mcp.json` declares more servers in the same shape (see Project `.mcp.json` below); when both files declare the same name, this file wins. |
 
 ## Project `.mcp.json`
 
 A shareable, committable project-level MCP file in the ecosystem
 format — `{"mcpServers": {"docs": {"command": ["npx", "-y",
 "some-mcp-server"]}}}` — with the same per-server shape as
-`mcp_servers` in `.nexvora.json` (`command` / `env` / `timeout` for
+`mcp_servers` in `.hukix.json` (`command` / `env` / `timeout` for
 stdio servers; `url` / `transport` / `headers` / `oauth` for remote
-ones). It is loaded alongside `.nexvora.json` at startup, so a team
-shares its server setup by committing the file; `nexvora mcp add`
+ones). It is loaded alongside `.hukix.json` at startup, so a team
+shares its server setup by committing the file; `hukix mcp add`
 writes new entries here by default. Precedence: a name declared in
-`.nexvora.json` wins over the same name in `.mcp.json` — the main
+`.hukix.json` wins over the same name in `.mcp.json` — the main
 config is the explicit override, the shared file is the default.
 `$VAR` and `${VAR}` in a server's command, URL, headers and env
 values are expanded from the environment when the servers are
 loaded (an unset variable is left as-is, so a shared file can
 reference `$HOME` or a token variable without committing the value).
 A malformed `.mcp.json` is warned about and ignored at startup
-rather than failing the session; `nexvora config validate` reports
-its errors, and `nexvora doctor` fails its Config check on them.
+rather than failing the session; `hukix config validate` reports
+its errors, and `hukix doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 
 ## Environment variables
 
-The code reads `NEXVORA_*` names (the agent's internal name), not
+The code reads `HUKIX_*` names (the agent's internal name), not
 `HUKIX_*` — there are no `HUKIX_*` variables. Provider API keys are
 also listed per provider in docs/providers.md.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `NEXVORA_PROVIDER` | auto-detected | Provider to use when neither `--provider` nor the `provider` config key is set. |
-| `LOOPHALT_AGENT_PROVIDER` | — | Fallback provider name, used when `NEXVORA_PROVIDER` is unset. |
-| `NEXVORA_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
-| `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `NEXVORA_MODEL` is unset. |
-| `NEXVORA_SMALL_MODEL` | the main model | Cheap model for compaction summaries and sub-agent turns when neither `--small-model` nor the `small_model` config key is set. |
-| `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `NEXVORA_SMALL_MODEL` is unset. |
-| `NEXVORA_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
-| `NEXVORA_CREDENTIALS_FILE` | `~/.nexvora/credentials.json` | Where MCP OAuth tokens are stored (see `nexvora mcp login`). |
-| `NEXVORA_TRUST_FILE` | `~/.nexvora/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
-| `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
+| `HUKIX_PROVIDER` | auto-detected | Provider to use when neither `--provider` nor the `provider` config key is set. |
+| `LOOPHALT_AGENT_PROVIDER` | — | Fallback provider name, used when `HUKIX_PROVIDER` is unset. |
+| `HUKIX_MODEL` | provider default | Model name override when neither `--model` nor the `model` config key is set. |
+| `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `HUKIX_MODEL` is unset. |
+| `HUKIX_SMALL_MODEL` | the main model | Cheap model for compaction summaries and sub-agent turns when neither `--small-model` nor the `small_model` config key is set. |
+| `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `HUKIX_SMALL_MODEL` is unset. |
+| `HUKIX_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
+| `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
+| `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
+| `HUKIX_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
 | `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `SHELL` | `/bin/sh` | Interactive shell started by `shell_session` when no command is given. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
-| `NEXVORA_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
-| `NEXVORA_LSP_PYTHON` | auto-detected (`pyright-langserver --stdio`, then `jedi-language-server`) | Command line for the Python language server the `lsp` tool talks to, e.g. `pyright-langserver --stdio`. When neither server is installed the tool returns an error naming what to install (`pip install pyright` or `pip install jedi-language-server`). |
+| `HUKIX_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
+| `HUKIX_LSP_PYTHON` | auto-detected (`pyright-langserver --stdio`, then `jedi-language-server`) | Command line for the Python language server the `lsp` tool talks to, e.g. `pyright-langserver --stdio`. When neither server is installed the tool returns an error naming what to install (`pip install pyright` or `pip install jedi-language-server`). |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |
@@ -300,7 +300,7 @@ also listed per provider in docs/providers.md.
 
 ## Project memory and `/init`
 
-The project memory file (`NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`
+The project memory file (`HUKIX.md`, or `AGENTS.md` / `CLAUDE.md`
 — the first found wins) is loaded into every session, so it is the
 place for standing instructions: stack, commands, conventions,
 gotchas. `/init` drafts one for a project that does not have one
@@ -321,7 +321,7 @@ after the project changes shape to pick up new commands or layout.
 
 ## Session export
 
-`nexvora sessions export <name>` renders a saved session as a clean
+`hukix sessions export <name>` renders a saved session as a clean
 Markdown transcript instead of the raw session JSON: a header (date,
 provider, model, project, token usage), then user turns, assistant
 text, tool calls with their arguments, and tool results. Long tool
@@ -331,7 +331,7 @@ cut. Secrets are redacted with the same redactor the debug log uses
 `Bearer` values), and untrusted-content markers are stripped the
 same way the terminal display strips them.
 
-- `nexvora sessions export [name]` — session name, default `last`.
+- `hukix sessions export [name]` — session name, default `last`.
   Prints the transcript to stdout; exit 2 when no such saved session
   exists.
 - `--output PATH` — write the transcript to `PATH` instead of
@@ -348,7 +348,7 @@ when the session recorded one (priced from the token usage), and
 
 ## Session search
 
-`nexvora sessions search <query...>` searches message text across all
+`hukix sessions search <query...>` searches message text across all
 saved sessions, locally — no index is built or kept. Matching is
 case-insensitive, and a multi-word query is an AND: every word must
 appear somewhere in a session's messages. Sessions are scanned
@@ -356,7 +356,7 @@ newest first and the scan stops once `--limit` matches (default 20)
 are collected, so it stays fast with hundreds of saved sessions;
 corrupt session files are skipped. Each match prints the session
 name, up to three one-line context snippets (secrets redacted, as in
-session export), and the `/resume <name>` / `nexvora --resume <name>`
+session export), and the `/resume <name>` / `hukix --resume <name>`
 command that reopens it. Exit 0 whether or not anything matched.
 `/sessions search <query>` is the REPL equivalent; bare `/sessions`
 lists every saved session with its last-updated time, message count
@@ -364,27 +364,27 @@ and model instead of searching.
 
 ## Session delete and rename
 
-`nexvora sessions delete <name>` removes the file for that one saved
+`hukix sessions delete <name>` removes the file for that one saved
 session and nothing else. A missing session is an error (exit 2), not
 a traceback.
 
-`nexvora sessions rename <old> <new>` moves a saved session to a new
+`hukix sessions rename <old> <new>` moves a saved session to a new
 name, so `--resume <new>` reopens it. It refuses (exit 2) to overwrite
 an existing session named `<new>`, and a missing `<old>` is an error.
 
 Both commands accept only plain names made of letters, digits, `_`,
 `-` and `.`, not starting with a dot. A name containing a path
 separator or `..` is rejected with an error, so these commands can
-never touch a file outside `~/.nexvora/sessions/`. The REPL forms
+never touch a file outside `~/.hukix/sessions/`. The REPL forms
 `/sessions delete <name>` and `/sessions rename <old> <new>` behave
 the same way.
 
 ## Skill packs
 
-`nexvora skills install <git-url>` clones a repository of skills and
+`hukix skills install <git-url>` clones a repository of skills and
 custom commands into the user-level skills directory
-(`~/.nexvora/skills/<pack>`), or into the project's
-`.nexvora/skills/<pack>` with `--project`, so a pack can be shared
+(`~/.hukix/skills/<pack>`), or into the project's
+`.hukix/skills/<pack>` with `--project`, so a pack can be shared
 with everyone who clones the project. The pack name comes from the
 URL's last component (a trailing `.git` is dropped); `--name NAME`
 overrides it. Installing over an existing pack is refused unless
@@ -395,31 +395,31 @@ into place: a repository with no `SKILL.md` and no command files
 Inside a pack, the loaders look a few levels deep, so the common
 repository layouts all work without rearranging files:
 `<skill>/SKILL.md`, `skills/<skill>/SKILL.md`,
-`.nexvora/skills/<skill>/SKILL.md`, a `SKILL.md` at the pack root,
-and `commands/<name>.md` (or `.nexvora/commands/<name>.md`) for
+`.hukix/skills/<skill>/SKILL.md`, a `SKILL.md` at the pack root,
+and `commands/<name>.md` (or `.hukix/commands/<name>.md`) for
 custom slash commands. Project entries still override user-level
 entries of the same name, and a loose skill or command file wins
 over a pack entry of the same name in the same scope.
 
-The source URL is recorded in the pack's `.nexvora-pack.json`.
-`nexvora skills list` shows every installed pack with its source
+The source URL is recorded in the pack's `.hukix-pack.json`.
+`hukix skills list` shows every installed pack with its source
 URL (`--project` limits it to this project's packs),
-`nexvora skills update <name>` re-pulls a pack with
+`hukix skills update <name>` re-pulls a pack with
 `git pull --ff-only` and re-validates it, and
-`nexvora skills remove <name>` deletes it; `update` and `remove`
+`hukix skills remove <name>` deletes it; `update` and `remove`
 take `--project` for project packs. A pack cloned by hand into a
 skills directory is recognised too — its source is read from the
 clone's `origin` remote.
 
 ## Doctor
 
-`nexvora doctor` (or `/doctor` inside a session) turns setup problems
+`hukix doctor` (or `/doctor` inside a session) turns setup problems
 into a checklist with fixes, without starting a session:
 
-- **Config** — `.nexvora.json` (and a project `.mcp.json`, when
+- **Config** — `.hukix.json` (and a project `.mcp.json`, when
   present) parses and its values validate (malformed JSON or an
   invalid value fails with the same errors as
-  `nexvora config validate`).
+  `hukix config validate`).
 - **Provider credential** — the configured (or auto-detected)
   provider's API key is present. Only the variable name is printed,
   never the key value; local presets (`ollama`, `lmstudio`, `llamacpp`,
@@ -432,7 +432,7 @@ into a checklist with fixes, without starting a session:
   there is no provider to check.
 - **MCP servers** — every configured server starts (a server that fails
   to start fails the check with its startup error; servers from
-  `.mcp.json` count too, merged with `.nexvora.json`). In a session the
+  `.mcp.json` count too, merged with `.hukix.json`). In a session the
   check reports on the servers connected at startup instead of starting
   a second set.
 - **Scanner** — the Loophalt scanner is found (`--scanner`,
@@ -442,7 +442,7 @@ into a checklist with fixes, without starting a session:
 
 Each failing check prints a `fix:` line with the concrete next step.
 Exit 0 when every check passes (warnings allowed); exit 1 when any
-check fails, so `nexvora doctor` can gate scripts.
+check fails, so `hukix doctor` can gate scripts.
 
 ## Folder trust
 
@@ -467,46 +467,46 @@ agents and plugins still load. The session still works, with built-in
 tools only. A project with nothing project-supplied to load never
 prompts.
 
-Trust is remembered per directory in `~/.nexvora/trusted-folders.json`
+Trust is remembered per directory in `~/.hukix/trusted-folders.json`
 (mode 0600, outside the project, so a cloned repo cannot grant itself
-trust; `NEXVORA_TRUST_FILE` overrides the path). Manage it with:
+trust; `HUKIX_TRUST_FILE` overrides the path). Manage it with:
 
-- `nexvora trust` — show whether the folder is trusted and what it would load.
-- `nexvora trust allow` — trust the folder.
-- `nexvora trust revoke` — remove trust for the folder.
+- `hukix trust` — show whether the folder is trusted and what it would load.
+- `hukix trust allow` — trust the folder.
+- `hukix trust revoke` — remove trust for the folder.
 
 `--yes` trusts the folder for that session only and never remembers
 it. A run that cannot ask — stdin is not a terminal, `--output-format
 json` / `stream-json`, or `CI` set — stays untrusted unless the folder
-is already remembered. Detached runs (`nexvora run --detach`) cannot
+is already remembered. Detached runs (`hukix run --detach`) cannot
 ask either, so they load project-supplied config only in an already
-trusted folder. `nexvora doctor`, `nexvora mcp login` and `nexvora
+trusted folder. `hukix doctor`, `hukix mcp login` and `hukix
 config validate` are explicit diagnostics you run on purpose, so they
 are not gated.
 
 ## Detached background runs
 
 Long tasks (big refactors, full test-fix loops) hold the terminal
-hostage. `nexvora run --detach "<task>"` starts the session in the
+hostage. `hukix run --detach "<task>"` starts the session in the
 background and returns its run id at once; the work continues while
 you do something else.
 
-- A run lives in `.nexvora/runs/<id>/`: `run.json` is the report
+- A run lives in `.hukix/runs/<id>/`: `run.json` is the report
   (status, `stop_reason` — the verbatim structured reason below, e.g.
   `provider_error` or `malformed_call`, never a generic `error` —
   steps, token usage, summary) and `log.txt` is
   the same event stream the REPL shows — agent text, tool notices,
   token counts — written as it happens.
 - The run also writes the standard session as `run-<id>`, resumable
-  with `nexvora --resume run-<id>`, so attaching later shows the full
+  with `hukix --resume run-<id>`, so attaching later shows the full
   history and the stop reason.
-- `nexvora runs list` lists runs newest first. A run whose worker died
+- `hukix runs list` lists runs newest first. A run whose worker died
   without writing a report (killed, crashed, reboot) is listed as
   `error` instead of `running` forever.
-- `nexvora runs logs <id>` prints the log (`--tail` `N` for the last
-  `N` lines). `nexvora runs attach <id>` prints the log and follows
+- `hukix runs logs <id>` prints the log (`--tail` `N` for the last
+  `N` lines). `hukix runs attach <id>` prints the log and follows
   it until the run finishes; Ctrl-C stops following and the run keeps
-  going. `nexvora runs stop <id>` signals the worker's whole process
+  going. `hukix runs stop <id>` signals the worker's whole process
   group; stopping a finished run just reports its status.
 - Detached runs are unattended, so shell commands are auto-approved
   (the `--yes` semantics — a run that stopped to ask would wait
@@ -548,7 +548,7 @@ as Ollama for a fully offline run.
 Every user turn snapshots the message state together with the file
 state, and the snapshots are saved with the session. `/rewind` in the
 REPL lists them and `/rewind <id>` restores messages and files to
-that point. `nexvora --rewind` does the same from the shell for the
+that point. `hukix --rewind` does the same from the shell for the
 saved session (`--resume NAME` picks another one, default `last`):
 it lists the checkpoints, prompts for an id when none is given,
 undoes the file changes made after it, and saves the rewound state
@@ -565,14 +565,14 @@ to tell success from failure without parsing output.
 | 0 | `completed` | The agent completed its turn normally. |
 | 1 | `provider_error` | The provider call failed (network error, API error, or the response stream was cut off). |
 | 1 | `malformed_call` | The model kept emitting tool calls with unparseable arguments after the requeries were spent. |
-| 2 | — | Usage or config error (bad flag, invalid `.nexvora.json`, missing API key). |
+| 2 | — | Usage or config error (bad flag, invalid `.hukix.json`, missing API key). |
 | 3 | `step_cap` | The turn stopped after `--max-steps` without finishing. Raise `--max-steps` or split the task and retry. |
 | 3 | `budget_cap` | The turn stopped because estimated spend reached `--max-budget-usd` / `max_budget_usd`. The work done so far is preserved; raise the cap or split the task and retry. |
 | 3 | `token_limit` | The turn stopped because cumulative session tokens reached `--session-token-budget` / `session_token_budget` (warned first at the warn threshold, default 80%). The work done so far is preserved and the session stays resumable; raise the budget or split the task and retry. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
-apply to one-shot runs (a prompt given on the command line). `nexvora
+apply to one-shot runs (a prompt given on the command line). `hukix
 doctor` exits 1 when any of its checks fails (warnings allowed), so it
 can gate scripts.
 

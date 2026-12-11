@@ -2,17 +2,17 @@
 
 A skill is a reusable piece of know-how the agent pulls in when a task
 matches it: a checklist, a procedure, a house style. Skills live in the
-project, in `.nexvora/skills/`, or in `~/.nexvora/skills/` for use across
+project, in `.hukix/skills/`, or in `~/.hukix/skills/` for use across
 projects. The model loads one on demand with
 the `use_skill` tool. This guide covers the format, the two worked
 examples that ship in this repo, how to test a skill locally, and the
 mistakes that keep a skill from ever firing.
 
-Two complete examples ship in this repo, under `.nexvora/skills/`:
+Two complete examples ship in this repo, under `.hukix/skills/`:
 
 - `release-notes` — draft release notes from git history and the
   CHANGELOG when a release is cut.
-- `test-writing` — write selftests for a Nexvora change with the
+- `test-writing` — write selftests for a Hukix change with the
   scripted mock provider and a temp project root.
 
 Load either one in a session with `use_skill` and read it as the
@@ -23,12 +23,12 @@ finished article before writing your own.
 A skill is one Markdown file, in either of two layouts:
 
 ```
-.nexvora/skills/<name>/SKILL.md      # folder layout — the skill may
+.hukix/skills/<name>/SKILL.md      # folder layout — the skill may
                                       # carry supporting files beside it
-.nexvora/skills/<name>.md            # flat layout — one file, no extras
+.hukix/skills/<name>.md            # flat layout — one file, no extras
 ```
 
-Both layouts also work under `~/.nexvora/skills/`. Both layouts also work inside a plugin bundle's `skills/` folder, registering namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)). User-level skills
+Both layouts also work under `~/.hukix/skills/`. Both layouts also work inside a plugin bundle's `skills/` folder, registering namespaced `<plugin>:<name>` (see Plugin bundles in [cli-reference.md](cli-reference.md)). User-level skills
 load first; a project skill with the same effective name (frontmatter
 `name`, or the folder/file name when absent) replaces the user-level
 skill completely. Other user-level skills remain available. A missing
@@ -77,12 +77,12 @@ are the detail.
 
 ## Skill vs slash command
 
-Skills and custom slash commands both live under `.nexvora/` and both
+Skills and custom slash commands both live under `.hukix/` and both
 carry reusable instructions, but they are invoked differently:
 
 | | Skill | Slash command |
 |---|---|---|
-| Lives in | `.nexvora/skills/` or `~/.nexvora/skills/` | `.nexvora/commands/*.md` or `~/.nexvora/commands/*.md` |
+| Lives in | `.hukix/skills/` or `~/.hukix/skills/` | `.hukix/commands/*.md` or `~/.hukix/commands/*.md` |
 | Invoked by | the model, with `use_skill`, when a task matches the skill's description | the user, by typing `/name` in the REPL |
 | Trigger | the one-line description in the system-prompt catalogue | the user typing the name |
 | Arguments | none — the body is fixed instructions | `$ARGUMENTS` and `$1`..`$9` are substituted from the invocation |
@@ -107,18 +107,18 @@ A repository of skills (and custom commands) can be installed as a
 pack instead of copying files by hand:
 
 ```bash
-nexvora skills install https://github.com/me/my-skills          # into ~/.nexvora/skills/my-skills
-nexvora skills install https://github.com/me/my-skills --project  # into this project's .nexvora/skills/
-nexvora skills list            # installed packs and their source URLs
-nexvora skills update my-skills  # git pull --ff-only, then re-validate
-nexvora skills remove my-skills
+hukix skills install https://github.com/me/my-skills          # into ~/.hukix/skills/my-skills
+hukix skills install https://github.com/me/my-skills --project  # into this project's .hukix/skills/
+hukix skills list            # installed packs and their source URLs
+hukix skills update my-skills  # git pull --ff-only, then re-validate
+hukix skills remove my-skills
 ```
 
 The pack name is the URL's last component (`--name NAME` overrides
 it), an existing pack is only replaced with `--force`, and a
 repository containing no `SKILL.md` and no `commands/*.md` files is
 rejected without installing anything. Inside the pack, `<skill>/SKILL.md`,
-`skills/<skill>/SKILL.md`, `.nexvora/skills/<skill>/SKILL.md`, a
+`skills/<skill>/SKILL.md`, `.hukix/skills/<skill>/SKILL.md`, a
 root `SKILL.md`, and `commands/<name>.md` layouts are all
 discovered by the loaders, with the usual project-over-user
 precedence.
@@ -128,13 +128,13 @@ precedence.
 A skill is ready when it loads, it fires, and it changes what the
 model does. Check all three in under a minute:
 
-1. **It loads.** Drop the file into `.nexvora/skills/` and run
+1. **It loads.** Drop the file into `.hukix/skills/` and run
    `/skills` in a session — the name and description should be listed.
    If it is missing, check the layout (folder needs a `SKILL.md`
    inside it) and the frontmatter (a `---` block at the very top).
 2. **It fires.** Start a session and give the model a task that
    matches the description — or tell it outright to load the skill
-   with `use_skill`. `NEXVORA_DEBUG=1` prints the effective system
+   with `use_skill`. `HUKIX_DEBUG=1` prints the effective system
    prompt at startup, so you can see the one-line catalogue entry the
    model actually matched on.
 3. **It changes the work.** Give the model the same task with the
@@ -145,7 +145,7 @@ model does. Check all three in under a minute:
    file and `/clear` instead of restarting the session.
 
 The repo's own selftests exercise the shipped examples: they load
-`.nexvora/skills/` from the repo root and check each example parses,
+`.hukix/skills/` from the repo root and check each example parses,
 has a one-line description, and returns its body through `use_skill`.
 Run them with `python3 tests/selftest.py`. A new skill that ships in
 a repo deserves the same treatment — a test that loads it and asserts

@@ -1,6 +1,6 @@
 # Provider setup guides
 
-Nexvora is bring-your-own-key: pick a hosted provider and give it an API
+Hukix is bring-your-own-key: pick a hosted provider and give it an API
 key, point it at any OpenAI-compatible endpoint, or run a local model
 through a local preset (Ollama, LM Studio, llama.cpp, vLLM) with no
 key at all. This guide covers every provider the
@@ -32,7 +32,7 @@ back to this guide.
 
 Two columns need a footnote:
 
-- **Tool calling.** Nexvora always sends its tool definitions. The
+- **Tool calling.** Hukix always sends its tool definitions. The
   native Anthropic, OpenAI and Gemini providers speak each API's own
   tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, the local presets
   and generic
@@ -56,28 +56,28 @@ Two columns need a footnote:
 ## Choosing a provider and model
 
 ```bash
-nexvora --provider groq                 # explicit, per run
-export NEXVORA_PROVIDER=groq            # explicit, per shell
+hukix --provider groq                 # explicit, per run
+export HUKIX_PROVIDER=groq            # explicit, per shell
 ```
 
-Or pin both in `.nexvora.json` in the project root:
+Or pin both in `.hukix.json` in the project root:
 
 ```json
 {"provider": "groq", "model": "openai/gpt-oss-120b"}
 ```
 
 Precedence: `--provider` beats the config file, which beats
-`NEXVORA_PROVIDER` (the legacy name `LOOPHALT_AGENT_PROVIDER` also
-works). With none of those set, Nexvora auto-detects from whichever key
+`HUKIX_PROVIDER` (the legacy name `LOOPHALT_AGENT_PROVIDER` also
+works). With none of those set, Hukix auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
 Mistral, DeepSeek and the local presets are never auto-detected** — setting only
-`GROQ_API_KEY` and running plain `nexvora` still ends with "no provider
+`GROQ_API_KEY` and running plain `hukix` still ends with "no provider
 available", so select those explicitly.
 
 The model resolves the same way: `--model` beats the config file, which
-beats `NEXVORA_MODEL` (legacy: `LOOPHALT_AGENT_MODEL`), which beats the
-provider default in the table above. A stale `NEXVORA_MODEL` from
+beats `HUKIX_MODEL` (legacy: `LOOPHALT_AGENT_MODEL`), which beats the
+provider default in the table above. A stale `HUKIX_MODEL` from
 another provider is a classic cause of "model not found" — check it
 first. `/model` shows the current provider and model in a session, and
 `/model <name>` switches for the rest of the session. With a local
@@ -92,13 +92,13 @@ need the main model's quality, but they bill at its price. Point them
 at a smaller model on the same provider instead:
 
 ```bash
-nexvora --small-model claude-haiku-4-5   # per run
-export NEXVORA_SMALL_MODEL=claude-haiku-4-5   # per shell
+hukix --small-model claude-haiku-4-5   # per run
+export HUKIX_SMALL_MODEL=claude-haiku-4-5   # per shell
 ```
 
-Or pin it in `.nexvora.json`: `{"small_model": "claude-haiku-4-5"}`.
+Or pin it in `.hukix.json`: `{"small_model": "claude-haiku-4-5"}`.
 Precedence matches the main model: `--small-model` beats the config
-file, which beats `NEXVORA_SMALL_MODEL` (legacy:
+file, which beats `HUKIX_SMALL_MODEL` (legacy:
 `LOOPHALT_AGENT_SMALL_MODEL`). Unset means the main model does that
 work too, exactly as before. A single `spawn_agent` / `spawn_agents`
 call can still override the model for that child with its `model`
@@ -148,7 +148,7 @@ the env var (or no key, for a local preset) is the only route.
 
   ```bash
   export ANTHROPIC_API_KEY=...
-  nexvora                     # auto-detected, or: nexvora --provider anthropic
+  hukix                     # auto-detected, or: hukix --provider anthropic
   ```
 
 - **Endpoint / default model:** `https://api.anthropic.com/v1/messages`,
@@ -169,7 +169,7 @@ the env var (or no key, for a local preset) is the only route.
 Troubleshooting:
 
 - **Auth:** `ANTHROPIC_API_KEY is not set` means the variable is missing
-  from the shell that launched Nexvora. HTTP 401/403 means the key was
+  from the shell that launched Hukix. HTTP 401/403 means the key was
   rejected — check for a truncated paste, and that the key belongs to
   an account with API access. Note the auto-detection order: if
   `ANTHROPIC_API_KEY` is set, Anthropic wins over OpenAI/Gemini keys
@@ -178,7 +178,7 @@ Troubleshooting:
   account's rate limit or credit balance is the bottleneck — check both
   in the Console, or wait for the limit window to reset.
 - **Model not found:** HTTP 404 usually means the model name is wrong
-  or not available to your account. Check `--model` / `NEXVORA_MODEL`
+  or not available to your account. Check `--model` / `HUKIX_MODEL`
   for a leftover name from another provider; unset it to fall back to
   `claude-sonnet-4-5`.
 
@@ -190,7 +190,7 @@ Troubleshooting:
 
   ```bash
   export OPENAI_API_KEY=...
-  nexvora                     # auto-detected, or: nexvora --provider openai
+  hukix                     # auto-detected, or: hukix --provider openai
   ```
 
 - **Endpoint / default model:** `https://api.openai.com/v1`, default
@@ -210,7 +210,7 @@ Troubleshooting:
   mentions quota or credits is a billing state, not a speed limit:
   add credits on the platform and retry.
 - **Model not found:** HTTP 404 — the model name does not exist or your
-  account cannot access it. Check `NEXVORA_MODEL` for leftovers; the
+  account cannot access it. Check `HUKIX_MODEL` for leftovers; the
   default is `gpt-4.1`.
 
 ### Any OpenAI-compatible endpoint
@@ -222,11 +222,11 @@ NIM, LM Studio and similar:
 ```bash
 export OPENAI_API_KEY=...                 # the endpoint's key
 export OPENAI_BASE_URL=https://.../v1     # the endpoint's base URL
-nexvora --provider openai-compatible --model <model-the-endpoint-serves>
+hukix --provider openai-compatible --model <model-the-endpoint-serves>
 ```
 
 The default model is still `gpt-4.1`, which most endpoints do not
-serve, so set `--model` (or `NEXVORA_MODEL`) to a model the endpoint
+serve, so set `--model` (or `HUKIX_MODEL`) to a model the endpoint
 actually offers. Tool calling works only if that model supports
 function calling. There is no connected-account fallback for custom
 endpoints. For a local runtime, prefer its preset below (`ollama`,
@@ -241,7 +241,7 @@ route insists on `OPENAI_API_KEY` being set to something.
 
   ```bash
   export GEMINI_API_KEY=...   # GOOGLE_API_KEY is accepted too
-  nexvora                     # auto-detected, or: nexvora --provider gemini
+  hukix                     # auto-detected, or: hukix --provider gemini
   ```
 
 - **Endpoint / default model:** the AI Studio `generateContent` API at
@@ -257,10 +257,10 @@ route insists on `OPENAI_API_KEY` being set to something.
   AI Studio for the terms that apply to your key.
 - **Quirk, handled for you:** Gemini 3 attaches a `thoughtSignature` to
   every function call and rejects the next turn (HTTP 400) if it is not
-  echoed back verbatim. Nexvora captures and replays it automatically;
+  echoed back verbatim. Hukix captures and replays it automatically;
   you only need to know this if you are reading provider code or logs.
 - **Prompt caching:** on models that support explicit caching
-  (Gemini 3 / 2.5 / 2.0 / 1.5 families) Nexvora creates one explicit
+  (Gemini 3 / 2.5 / 2.0 / 1.5 families) Hukix creates one explicit
   context cache holding the system instruction and the tool
   declarations — the part of every request that never changes — and
   sends only the conversation with it, so the stable prefix is billed
@@ -282,7 +282,7 @@ Troubleshooting:
   their caps quickly during an agent run (one task is many calls);
   wait for the window to reset or move the project to a paid tier.
 - **Model not found:** HTTP 404 — most often the preview default has
-  been renamed, or `NEXVORA_MODEL` holds another provider's model name.
+  been renamed, or `HUKIX_MODEL` holds another provider's model name.
   Set `--model` to a model your key can list in AI Studio.
 
 ## Moonshot (Kimi)
@@ -292,7 +292,7 @@ Troubleshooting:
 
   ```bash
   export MOONSHOT_API_KEY=...
-  nexvora --provider moonshot     # never auto-detected
+  hukix --provider moonshot     # never auto-detected
   ```
 
 - **Endpoint / default model:** `https://api.moonshot.ai/v1`
@@ -306,14 +306,14 @@ Troubleshooting:
 Troubleshooting:
 
 - **Auth:** `MOONSHOT_API_KEY is not set`, or HTTP 401 for a rejected
-  key. If plain `nexvora` says "no provider available" despite the key
+  key. If plain `hukix` says "no provider available" despite the key
   being set, that is the auto-detection rule — add
   `--provider moonshot`.
 - **Rate limit:** HTTP 429 is retried with backoff, but a 429 naming
   insufficient balance will not clear by waiting — recharge the
   account.
 - **Model not found:** check the name against what your account can
-  list (for example `kimi-k3`); a leftover `NEXVORA_MODEL` from another
+  list (for example `kimi-k3`); a leftover `HUKIX_MODEL` from another
   provider is the usual culprit.
 
 ## Groq
@@ -324,7 +324,7 @@ Troubleshooting:
 
   ```bash
   export GROQ_API_KEY=...
-  nexvora --provider groq         # never auto-detected
+  hukix --provider groq         # never auto-detected
   ```
 
 - **Endpoint / default model:** `https://api.groq.com/openai/v1`
@@ -336,7 +336,7 @@ Troubleshooting:
   is many calls. Model names are namespaced (`openai/gpt-oss-120b`) —
   the prefix is part of the name.
 - **Quirk, handled for you:** Groq sits behind Cloudflare, which bans
-  the default Python user agent outright (error 1010). Nexvora sends a
+  the default Python user agent outright (error 1010). Hukix sends a
   browser user agent on every provider call, so this needs no action —
   it is only worth knowing if you ever see a bare 403/1010 in logs from
   some other client.
@@ -351,7 +351,7 @@ Troubleshooting:
   allowance is used up; wait, or upgrade the account.
 - **Model not found:** HTTP 404 — check the full namespaced name,
   prefix included, against the models your account can list, and check
-  `NEXVORA_MODEL` for leftovers.
+  `HUKIX_MODEL` for leftovers.
 
 ## OpenRouter
 
@@ -360,7 +360,7 @@ Troubleshooting:
 
   ```bash
   export OPENROUTER_API_KEY=...
-  nexvora --provider openrouter   # never auto-detected
+  hukix --provider openrouter   # never auto-detected
   ```
 
 - **Endpoint / default model:** `https://openrouter.ai/api/v1`
@@ -385,7 +385,7 @@ Troubleshooting:
   add credits, or switch `--model` to a paid slug.
 - **Model not found:** HTTP 404 — OpenRouter slugs are exact, including
   the vendor prefix and any `:free` suffix. Copy the slug from the
-  model page, and check `NEXVORA_MODEL` for leftovers.
+  model page, and check `HUKIX_MODEL` for leftovers.
 
 ## Mistral
 
@@ -395,7 +395,7 @@ Troubleshooting:
 
   ```bash
   export MISTRAL_API_KEY=...
-  nexvora --provider mistral      # never auto-detected
+  hukix --provider mistral      # never auto-detected
   ```
 
 - **Endpoint / default model:** `https://api.mistral.ai/v1`
@@ -419,7 +419,7 @@ Troubleshooting:
   budget in the console.
 - **Model not found:** HTTP 404 — check the name against the families
   your account can list (codestral, mistral-medium, ministral), and
-  check `NEXVORA_MODEL` for leftovers.
+  check `HUKIX_MODEL` for leftovers.
 
 ## DeepSeek
 
@@ -429,7 +429,7 @@ Troubleshooting:
 
   ```bash
   export DEEPSEEK_API_KEY=...
-  nexvora --provider deepseek     # never auto-detected
+  hukix --provider deepseek     # never auto-detected
   ```
 
 - **Endpoint / default model:** `https://api.deepseek.com/v1`
@@ -453,25 +453,25 @@ Troubleshooting:
   the balance ran out; top up the account in the platform console.
 - **Model not found:** HTTP 404 — check the name against the models
   your account can list (`deepseek-chat`, `deepseek-reasoner`), and
-  check `NEXVORA_MODEL` for leftovers.
+  check `HUKIX_MODEL` for leftovers.
 
 ## Local presets (no key): Ollama, LM Studio, llama.cpp, vLLM
 
 One flag — or one config value, `{"provider": "lmstudio"}` in
-`.nexvora.json` — selects a local runtime preset: its default
+`.hukix.json` — selects a local runtime preset: its default
 OpenAI-compatible base URL, a default model, no API key (a dummy key
 fills the header), a 24k-token context budget, and model discovery
 (bare `/model` lists `GET {base}/models`). Explicit settings always
-override the preset: `--model` / config `model` / `NEXVORA_MODEL` beat
+override the preset: `--model` / config `model` / `HUKIX_MODEL` beat
 the default model, and for the base URL the per-preset variable beats
 `OPENAI_BASE_URL`, which beats the preset default — so a preset on
 another host or port is e.g.
-`LMSTUDIO_BASE_URL=http://192.168.1.10:1234/v1 nexvora --provider lmstudio`.
+`LMSTUDIO_BASE_URL=http://192.168.1.10:1234/v1 hukix --provider lmstudio`.
 Presets assume the server needs no auth; `OPENAI_API_KEY` is ignored.
 Tool calling depends on the loaded model on every preset — pick one
 that advertises function calling, or the agent can only chat. If your
 model has a larger context than 24k tokens, set
-`NEXVORA_CONTEXT_BUDGET` to its token count.
+`HUKIX_CONTEXT_BUDGET` to its token count.
 
 ### Ollama
 
@@ -480,7 +480,7 @@ model has a larger context than 24k tokens, set
 
   ```bash
   ollama pull qwen2.5-coder
-  nexvora --provider ollama       # never auto-detected
+  hukix --provider ollama       # never auto-detected
   ```
 
 - **Endpoint / default model:** `http://localhost:11434/v1`
@@ -495,7 +495,7 @@ model has a larger context than 24k tokens, set
   server (Developer tab → Start Server; default port 1234):
 
   ```bash
-  nexvora --provider lmstudio     # never auto-detected
+  hukix --provider lmstudio     # never auto-detected
   ```
 
 - **Endpoint / default model:** `http://localhost:1234/v1`
@@ -512,7 +512,7 @@ model has a larger context than 24k tokens, set
 
   ```bash
   llama-server -m <model.gguf> --port 8080
-  nexvora --provider llamacpp     # never auto-detected
+  hukix --provider llamacpp     # never auto-detected
   ```
 
 - **Endpoint / default model:** `http://localhost:8080/v1`
@@ -529,7 +529,7 @@ model has a larger context than 24k tokens, set
 
   ```bash
   vllm serve <model-name> --port 8000
-  nexvora --provider vllm --model <model-name>   # never auto-detected
+  hukix --provider vllm --model <model-name>   # never auto-detected
   ```
 
 - **Endpoint / default model:** `http://localhost:8000/v1`

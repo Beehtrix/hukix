@@ -1,9 +1,9 @@
 ---
 name: test-writing
-description: Write selftests for a Nexvora change using the scripted mock provider and a temp project root
+description: Write selftests for a Hukix change using the scripted mock provider and a temp project root
 ---
 
-You write selftests for a change to Nexvora. Every test is hermetic:
+You write selftests for a change to Hukix. Every test is hermetic:
 no network, no API key, no real provider, no files outside a temp
 directory. The suite is `tests/selftest.py`, run with
 `python3 tests/selftest.py` from the repo root.

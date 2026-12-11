@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PostToolUse hook recipe: auto-format files after an edit (issue #72).
 
-Wire it in .nexvora.json::
+Wire it in .hukix.json::
 
     {"hooks": {"PostToolUse": "python3 examples/hooks/auto-format-on-edit.py"}}
 

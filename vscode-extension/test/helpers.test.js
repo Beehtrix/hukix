@@ -36,12 +36,12 @@ test("baseArgs includes only configured provider and model values", () => {
 });
 
 test("launchArgs preserves normal command assembly and fallback", () => {
-  assert.deepEqual(launchArgs("python nexvora.py", config(), ["--review"]), [
-    "python nexvora.py",
+  assert.deepEqual(launchArgs("python hukix.py", config(), ["--review"]), [
+    "python hukix.py",
     "--review",
   ]);
   assert.deepEqual(launchArgs("", config({ provider: "openrouter", model: "m" }), ["build"]), [
-    "nexvora",
+    "hukix",
     "--provider",
     "openrouter",
     "--model",

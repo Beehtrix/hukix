@@ -21,7 +21,7 @@ Zero dependencies. Python 3.10+ standard library only. Bring your own
 model key — Anthropic, any OpenAI-compatible endpoint, or a local model
 via Ollama, LM Studio, llama.cpp or vLLM with no key at all.
 
-> Nexvora is the agent shell of a bigger programme: every tool in the
+> Hukix is the agent shell of a bigger programme: every tool in the
 > Loophalt org (scanner, SEO suite, MergeGate) feeds its data into this
 > agent, and that data is being distilled into a house-trained model.
 > The end state is one platform where all of it lives inside one agent.
@@ -52,7 +52,7 @@ export ANTHROPIC_API_KEY=...        # Anthropic (default model: claude-sonnet-4-
 export OPENAI_API_KEY=...           # OpenAI (default model: gpt-4.1)
 export OPENAI_BASE_URL=...          # optional: any OpenAI-compatible endpoint
                                     # (OpenRouter, NVIDIA NIM, Ollama, LM Studio…)
-export NEXVORA_MODEL=...            # optional: override the model name
+export HUKIX_MODEL=...            # optional: override the model name
 ```
 
 **No key at all — run a local open-weight model.** A named preset
@@ -61,15 +61,15 @@ selects each local runtime's default endpoint; explicit `--model`,
 
 ```bash
 ollama pull qwen2.5-coder
-nexvora --provider ollama        # http://localhost:11434/v1
+hukix --provider ollama        # http://localhost:11434/v1
 
-nexvora --provider lmstudio      # LM Studio server, http://localhost:1234/v1
-nexvora --provider llamacpp      # llama.cpp server, http://localhost:8080/v1
-nexvora --provider vllm --model <served-model-name>
+hukix --provider lmstudio      # LM Studio server, http://localhost:1234/v1
+hukix --provider llamacpp      # llama.cpp server, http://localhost:8080/v1
+hukix --provider vllm --model <served-model-name>
                                  # vLLM server, http://localhost:8000/v1
 ```
 
-Or pin a preset in `.nexvora.json`: `{"provider": "lmstudio"}`. Inside
+Or pin a preset in `.hukix.json`: `{"provider": "lmstudio"}`. Inside
 a session, bare `/model` lists the models the local runtime reports
 (its OpenAI-compatible `/models` endpoint), and `/model <name>`
 switches to one of them.
@@ -83,26 +83,26 @@ provider reads, default models, tool-calling/vision support, known
 limitations, and auth / rate-limit / model-not-found troubleshooting —
 are in [docs/providers.md](docs/providers.md). Inside a session,
 `/doctor` runs the setup checkup (config, credential, endpoint, MCP
-servers, scanner) and links back to that guide; `nexvora doctor` runs
+servers, scanner) and links back to that guide; `hukix doctor` runs
 the same checkup without starting a session.
 
 ## Use it
 
 ```bash
 cd your-project
-nexvora                                       # interactive session
-nexvora "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
-nexvora --plan "redesign the checkout flow"   # plan mode: read-only, no writes
-nexvora --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
-nexvora --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
-nexvora --resume my-session                   # pick a saved session back up
-nexvora --automate "check PRs every 15m"      # design + save an automation (see below)
-nexvora --run-automations                     # run every due automation once (for cron)
-nexvora --system-prompt "You are terse." "..."       # replace the built-in system prompt
-nexvora --append-system-prompt-file extra.md "..."   # append after the memory file
-nexvora --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
-nexvora --output-format json "..."            # one-shot; single JSON result object at exit
-nexvora --output-format stream-json "..."     # one-shot; NDJSON events as they happen
+hukix                                       # interactive session
+hukix "build a landing page for a bakery"   # one-shot: plan → scaffold → build → scan
+hukix --plan "redesign the checkout flow"   # plan mode: read-only, no writes
+hukix --allowed-tools read_file,grep,list_files "explain the auth flow"   # exploration run, no writes or shell
+hukix --disallowed-tools web_search,read_url "update the API docs"        # drop web tools (MCP: full name, e.g. mcp__docs__search)
+hukix --resume my-session                   # pick a saved session back up
+hukix --automate "check PRs every 15m"      # design + save an automation (see below)
+hukix --run-automations                     # run every due automation once (for cron)
+hukix --system-prompt "You are terse." "..."       # replace the built-in system prompt
+hukix --append-system-prompt-file extra.md "..."   # append after the memory file
+hukix --session-token-budget 200000 "..."  # cap cumulative session tokens (warns at 80%, stops cleanly at the budget)
+hukix --output-format json "..."            # one-shot; single JSON result object at exit
+hukix --output-format stream-json "..."     # one-shot; NDJSON events as they happen
 ```
 
 For headless use, `--output-format` picks the one-shot output format:
@@ -117,18 +117,18 @@ with (`completed`, `step_cap`, `provider_error`, `interrupted`,
 `malformed_call`, `budget_cap`, `token_limit` — surfaced verbatim in
 `--json` as `stop_reason`, in automation run logs and in detached run
 records), and the exact `--output-format` / `--json` shapes are documented in
-[docs/cli-reference.md](docs/cli-reference.md); `nexvora --help` lists them too.
+[docs/cli-reference.md](docs/cli-reference.md); `hukix --help` lists them too.
 
 Shell completions cover subcommands, flags, provider names and saved
 session names (for `--resume` and `sessions export`):
 
 ```bash
-eval "$(nexvora completions bash)"   # bash: add to ~/.bashrc to keep it
-eval "$(nexvora completions zsh)"    # zsh: add to ~/.zshrc, after compinit
+eval "$(hukix completions bash)"   # bash: add to ~/.bashrc to keep it
+eval "$(hukix completions zsh)"    # zsh: add to ~/.zshrc, after compinit
 ```
 
-The scripts complete both `hukix` and `nexvora`. For zsh you can also
-save the output as `_nexvora` in a directory on `$fpath` and run
+The scripts complete both `hukix` and `hukix`. For zsh you can also
+save the output as `_hukix` in a directory on `$fpath` and run
 `compinit`.
 
 Inside a session: `/help` lists every command with a one-line
@@ -141,15 +141,15 @@ the current model (with a local preset it also lists the models the
 runtime serves) and `/model <name>` switches models mid-session;
 `/clear` forgets the conversation and re-applies the memory file and
 skills and custom commands, so edits made mid-session take effect.
-Custom slash commands live in `.nexvora/commands/*.md` (`$ARGUMENTS`
+Custom slash commands live in `.hukix/commands/*.md` (`$ARGUMENTS`
 and positional `$1`..`$9` are substituted; quoted text stays one
-argument). Skills live in `.nexvora/skills/`. For skills and commands
-available across projects, use `~/.nexvora/skills/` and
-`~/.nexvora/commands/*.md`. Both skill layouts work in either location;
+argument). Skills live in `.hukix/skills/`. For skills and commands
+available across projects, use `~/.hukix/skills/` and
+`~/.hukix/commands/*.md`. Both skill layouts work in either location;
 project entries override user-level entries of the same name (the
 frontmatter `name` for skills, the filename stem for commands).
 `/skills` and `/help` label each entry as `project` or `user-level`.
-A whole repository of skills and commands can be installed as a pack with `nexvora skills install <git-url>` (into `~/.nexvora/skills/`, or the project's `.nexvora/skills/` with `--project`); `nexvora skills list` shows each pack's source URL, and `update` / `remove` manage it by name. To write your
+A whole repository of skills and commands can be installed as a pack with `hukix skills install <git-url>` (into `~/.hukix/skills/`, or the project's `.hukix/skills/` with `--project`); `hukix skills list` shows each pack's source URL, and `update` / `remove` manage it by name. To write your
 own, see [docs/writing-skills.md](docs/writing-skills.md), which
 explains the SKILL.md format, when the model loads a skill versus when
 you run a slash command, how to test a skill locally, and common
@@ -163,7 +163,7 @@ physically cannot write, because the dispatcher refuses every write
 tool for them. Your own roles are Markdown files with frontmatter
 (`name`, `description`, tool restrictions) in `.hukix/agents/*.md`,
 or `~/.hukix/agents/*.md` for every project (legacy
-`.nexvora/agents/` also works), and a file named `explore.md`,
+`.hukix/agents/` also works), and a file named `explore.md`,
 `plan.md` or `general.md` overrides the built-in of the same name.
 The main
 agent delegates to one by name with `spawn_agent` (`agent` argument),
@@ -175,17 +175,17 @@ ships in the repo's own `.hukix/agents/`. A **plugin bundle** packages
 any mix of those extensions in one installable folder: a `plugin.json`
 manifest (`name`, `version`, `description`) plus optional `commands/`,
 `agents/`, `skills/` and `hooks/` folders (hooks in `hooks/hooks.json`,
-the same name-to-command mapping as `.nexvora.json`). Drop the folder in
-the project's `.nexvora/plugins/` or in `~/.nexvora/plugins/` for every
+the same name-to-command mapping as `.hukix.json`). Drop the folder in
+the project's `.hukix/plugins/` or in `~/.hukix/plugins/` for every
 project (a project plugin overrides a user-level one of the same name);
 contained extensions register through the same loaders as their
 standalone equivalents, namespaced `<plugin>:<name>` — `/demo:review`,
 the skill `demo:checklist`, `@demo:reviewer` — so they never collide
 with standalone entries, and plugin hooks run after the configured hook
-for the same event. `nexvora plugins validate <folder>` checks a bundle
-and reports structural errors; `nexvora plugins list` shows what a
+for the same event. `hukix plugins validate <folder>` checks a bundle
+and reports structural errors; `hukix plugins list` shows what a
 session would load. Project memory is hierarchical: a user-level file
-(`~/.nexvora/NEXVORA.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
+(`~/.hukix/HUKIX.md`, or `AGENTS.md` / `CLAUDE.md`) loads for every
 project, then one memory file per parent directory from the filesystem
 root down to the project root, nearer directories later so they win on
 conflicts; the loaded set and order show in the startup banner, in
@@ -198,7 +198,7 @@ crashing.
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
 the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
-Set `NEXVORA_DEBUG=1` to print the effective system prompt to stderr
+Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
 requests/responses, retries, tool dispatch, compaction) to a plain-text
@@ -208,8 +208,8 @@ Authorization headers are redacted from the log.
 ## VS Code extension
 
 `vscode-extension/` runs the agent in VS Code's integrated terminal. It adds
-three commands: **Nexvora: Open Agent in Terminal**, **Nexvora: Review Current
-Diff** and **Nexvora: Build From a Prompt…**. Install it from source or package
+three commands: **Hukix: Open Agent in Terminal**, **Hukix: Review Current
+Diff** and **Hukix: Build From a Prompt…**. Install it from source or package
 a `.vsix`; settings and the command list are in
 [vscode-extension/README.md](vscode-extension/README.md).
 
@@ -235,10 +235,10 @@ a `.vsix`; settings and the command list are in
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
-| `remember` | Save one distilled project fact to auto-memory (`.nexvora/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
+| `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `search_code` | Regex search via ripgrep (pure-Python fallback); file:line matches with one line of context, optional glob, respects `.gitignore`, capped at 100 matches |
-| `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition or references of the symbol at a 1-based line/column, or a file's diagnostics; locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `NEXVORA_LSP_PYTHON`) — without one it returns a clear error naming what to install |
+| `lsp` | Ask a Python language server (pyright or jedi-language-server, started lazily on first use and shut down with the session) for the definition or references of the symbol at a 1-based line/column, or a file's diagnostics; locations come back as file:line:column with the source line, capped at 100. Needs a server installed (`pip install pyright` or `pip install jedi-language-server`; override the command with `HUKIX_LSP_PYTHON`) — without one it returns a clear error naming what to install |
 | `run_shell` | Shell commands — approval first unless allowed by config; `run_in_background` starts a long command (dev server, build, watcher) and returns a task id at once. Secret-looking environment variables are scrubbed from the command's environment (allowlist by name with `shell_env_allowlist` / `--allow-shell-env`), and `--no-network` blocks outbound network access where the platform supports it |
 | `task_output` / `task_stop` | Read a background shell task's output incrementally (pass back the returned offset) and stop a running one; tasks still running when the session ends are killed and their final output is summarised into the saved transcript |
 | `shell_session` / `write_stdin` | Persistent interactive session that stays alive across calls — a Python REPL, a database console, a debugger, a dev server that asks questions. `shell_session` opens (default: an interactive shell, so cwd and environment persist), lists or closes a session; `write_stdin` sends input verbatim (a line, a bare newline, or Ctrl+C to interrupt without killing the session; empty input polls) and returns the output since the last read. Opening is approved like a `run_shell` command; sessions are reaped after sitting idle (`shell_session_idle_timeout`, default 900s) and always when the agent session ends |
@@ -253,10 +253,10 @@ a `.vsix`; settings and the command list are in
 | `spawn_agent` | Delegate one self-contained sub-task to a fresh sub-agent with its own clean context (same project, same tools); returns only its final summary. Pass `agent` to run it as a named sub-agent definition (see below). Pass `isolation: worktree` to run the child in a temporary git worktree on a scratch branch, so parallel children editing the same file cannot corrupt each other; its changes come back as a patch (or are discarded with `on_complete: discard`) and the worktree is removed afterwards. For several at once, use `spawn_agents` |
 | `spawn_agents` | Run several independent sub-tasks concurrently, one sub-agent per task (configurable concurrency cap), and get one aggregated result back labelled per task; a failing child reports its error in its own slot without failing the others. Pass `isolation: worktree` to give each child its own temporary git worktree, as for `spawn_agent` |
 | `loophalt_scan` | Security-scan code with Loophalt and return findings |
-| `make_automation` | Create a scheduled automation (spec in `.nexvora/automations/`) |
+| `make_automation` | Create a scheduled automation (spec in `.hukix/automations/`) |
 | `list_automations` | List automations and their latest outcomes, or view a job's run history |
 | `remove_automation` | Delete an automation by name |
-| `use_skill` | Load a skill's full instructions by name — skills live in `~/.nexvora/skills/` or the project's `.nexvora/skills/` (project names win) and are listed in the system prompt with a one-line description each |
+| `use_skill` | Load a skill's full instructions by name — skills live in `~/.hukix/skills/` or the project's `.hukix/skills/` (project names win) and are listed in the system prompt with a one-line description each |
 | `make_audio` | Generate narration audio (MP3) from text with a local TTS engine (`edge-tts`); needs the engine installed |
 | `make_video` | Build a finished vertical video (MP4, subtitles burned in) from a narration script file using ReelForge |
 
@@ -272,17 +272,17 @@ made by another process in between is still overwritten.
 
 ## Automations
 
-Nexvora can create its own recurring jobs. Ask in plain words — in a
+Hukix can create its own recurring jobs. Ask in plain words — in a
 session ("check for new PRs every 15 minutes and merge the verified
 ones") or in one shot:
 
 ```bash
-nexvora --automate "check for new PRs every 15 minutes, verify each one, merge the green ones and report"
+hukix --automate "check for new PRs every 15 minutes, verify each one, merge the green ones and report"
 ```
 
 The model designs the job (name, schedule, task) and it is saved —
 through the same validation as the `make_automation` tool — as a JSON
-spec in `.nexvora/automations/<name>.json`:
+spec in `.hukix/automations/<name>.json`:
 
 ```json
 {"name": "pr-watch", "schedule": "15m", "task": "Check for new PRs…",
@@ -293,14 +293,14 @@ A schedule is an **interval** (`15m`, `1h`, `2h`, `1d`) or a **daily
 local time** (`09:30`) — a deliberately tiny language, not cron syntax.
 Names are slug-safe (`pr-watch`, `seo-crawl`).
 
-Nexvora does not daemonise. Point cron, Task Scheduler or a systemd
+Hukix does not daemonise. Point cron, Task Scheduler or a systemd
 timer at the runner; each invocation executes every due job once
 through the normal agent loop, appends a line to
-`.nexvora/automations/logs/<name>.log`, and stamps `last_run` (also on
+`.hukix/automations/logs/<name>.log`, and stamps `last_run` (also on
 failure, so a broken job cannot hot-loop):
 
 ```bash
-*/15 * * * *  cd /path/to/project && nexvora --run-automations
+*/15 * * * *  cd /path/to/project && hukix --run-automations
 ```
 
 Each automation spec keeps its 50 most recent runs, including start and
@@ -312,11 +312,11 @@ Disabled jobs never run. With no model provider configured,
 `--automate` and `--run-automations` fail with a clear error and save
 nothing — an automation is never fabricated.
 
-Sessions auto-save (`last`) and can be named; `nexvora sessions search <query>` (or `/sessions search <query>` in
+Sessions auto-save (`last`) and can be named; `hukix sessions search <query>` (or `/sessions search <query>` in
 the REPL) searches message text across saved sessions and prints
 matching names with context snippets and the `--resume` command that
 reopens each one; writes/edits snapshot to
-a checkpoint stack (`/undo`); `.nexvora.json` configures provider,
+a checkpoint stack (`/undo`); `.hukix.json` configures provider,
 model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
 (`PreToolUse` can block a call by exiting 2, `PostToolUse`,
@@ -324,25 +324,25 @@ model, shell allowlist prefixes, the shell environment allowlist,
 on stdin). `docs/hooks.md` documents the event contract, which events
 can block, and three complete, tested recipes in `examples/hooks/`
 (dangerous-command validator, auto-format on edit, scan on write). Run
-`nexvora config validate` to check that file without starting a
+`hukix config validate` to check that file without starting a
 session; invalid values fail before provider or MCP startup. It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
 and optional `headers`; plus an optional per-call `timeout` in
 seconds, default 60). A remote server behind OAuth declares an
 `oauth` block instead of a static `Authorization` header: run
-`nexvora mcp login <name>` once (authorisation-code flow with PKCE
+`hukix mcp login <name>` once (authorisation-code flow with PKCE
 in your browser) and the token is kept in
-`~/.nexvora/credentials.json` — never in project config — sent as a
+`~/.hukix/credentials.json` — never in project config — sent as a
 Bearer header and refreshed once on a 401 before asking you to log
-in again; `nexvora mcp logout <name>` removes it. Servers are
+in again; `hukix mcp logout <name>` removes it. Servers are
 managed from the CLI instead of by hand-editing config:
-`nexvora mcp add <name> -- <command...>` (or `--url` for a remote
+`hukix mcp add <name> -- <command...>` (or `--url` for a remote
 server) writes to a shareable project `.mcp.json`
 (`{"mcpServers": {...}}`, same per-server shape), and `mcp list` /
 `mcp get` / `mcp remove` inspect and remove entries; `/mcp` in the
 REPL shows each server's connection status. A name declared in
-`.nexvora.json` wins over the same name in `.mcp.json`, and `$VAR` /
+`.hukix.json` wins over the same name in `.mcp.json`, and `$VAR` /
 `${VAR}` in server commands, URLs, headers and env values expand
 from the environment when the servers load. A server's
 resources are listed and read through
@@ -359,12 +359,12 @@ skipped with a per-server error naming the URL and the status. Long sessions
 are protected by a context guard that trims stale tool output instead
 of dropping messages, and provider calls retry with backoff on
 429/5xx. Oversized tool results (over `max_tool_output_chars` in
-`.nexvora.json`, default 8000 chars) are spilled in full to a file
+`.hukix.json`, default 8000 chars) are spilled in full to a file
 under the session directory, with only the head and tail kept in the
 transcript. The guard's budget follows the provider: 150k tokens for hosted
 models, 24k for the local presets (Ollama, LM Studio, llama.cpp, vLLM).
-If your local model is configured with a larger context, set `NEXVORA_CONTEXT_BUDGET`
-to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
+If your local model is configured with a larger context, set `HUKIX_CONTEXT_BUDGET`
+to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 
 ## The family
 
@@ -374,7 +374,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
   triage for maintainers: slop scoring, duplicate-PR detection
 - **[loophalt/seo-agent-tools](https://github.com/loophalt/seo-agent-tools)**
   — the SEO analyzer suite whose data trains this agent
-- **Nexvora** (this repo) — the agent that uses all of it
+- **Hukix** (this repo) — the agent that uses all of it
 
 ## Development
 

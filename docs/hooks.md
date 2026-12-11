@@ -2,7 +2,7 @@
 
 Hooks let you run your own commands at agent lifecycle points — validate
 a shell command before it runs, format a file after an edit, scan a file
-after a write. They are configured in `.nexvora.json` under `hooks`, a
+after a write. They are configured in `.hukix.json` under `hooks`, a
 mapping from hook name to a command string:
 
 ```json
@@ -14,7 +14,7 @@ mapping from hook name to a command string:
 }
 ```
 
-Run `nexvora config validate` to check the mapping without starting a
+Run `hukix config validate` to check the mapping without starting a
 session; unknown hook names warn, and a non-empty command string is
 required for each entry.
 
@@ -27,11 +27,11 @@ project with hooks, Hukix lists the hooks (with their commands) plus
 anything else the project wants to load — MCP servers, memory files,
 commands, skills, agents, plugins — and asks whether to trust the
 folder. A yes is remembered per
-directory in `~/.nexvora/trusted-folders.json`; anything else runs the
+directory in `~/.hukix/trusted-folders.json`; anything else runs the
 session with built-in tools only and the hooks never fire.
 
-- `nexvora trust` shows the folder's trust status and what it would load.
-- `nexvora trust allow` trusts the folder; `nexvora trust revoke` removes trust.
+- `hukix trust` shows the folder's trust status and what it would load.
+- `hukix trust allow` trusts the folder; `hukix trust revoke` removes trust.
 - `--yes` trusts the folder for that session only and never remembers it.
 - A run that cannot ask (stdin is not a terminal, machine-readable
   output, or `CI` set) stays untrusted unless the folder is already
@@ -43,7 +43,7 @@ configured command for the same event — several plugins may hook one
 event, and none replaces the configured hook — their JSON event
 carries a `plugin` field naming the plugin, and a blocking
 `PreToolUse` plugin hook names its plugin in the reason shown to the
-model. `nexvora plugins validate <folder>` checks the file.
+model. `hukix plugins validate <folder>` checks the file.
 
 ## The event contract
 

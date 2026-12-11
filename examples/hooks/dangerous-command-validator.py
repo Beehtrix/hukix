@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PreToolUse hook recipe: block dangerous shell commands (issue #72).
 
-Wire it in .nexvora.json::
+Wire it in .hukix.json::
 
     {"hooks": {"PreToolUse": "python3 examples/hooks/dangerous-command-validator.py"}}
 

@@ -29,6 +29,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 import zlib
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -1005,6 +1006,95 @@ class TestBackgroundShell(unittest.TestCase):
     def test_task_output_unknown_id(self):
         out = la.run_tool(self.ctx, "task_output", {"task_id": "bg-99"})
         self.assertIn("no background task", out)
+
+
+class TestServeSite(unittest.TestCase):
+    """serve_site previews a built site on a free port (#95)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        (self.root / "index.html").write_text(
+            "<html><body>preview-marker</body></html>", encoding="utf-8")
+
+    def tearDown(self):
+        la.finish_background_tasks(self.ctx)
+        self.tmp.cleanup()
+
+    def _fetch(self, url):
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return resp.read().decode("utf-8", "replace")
+
+    def test_registered_in_specs_and_funcs(self):
+        self.assertIn("serve_site", la.TOOL_FUNCS)
+        names = [s["name"] for s in la.all_tool_specs()]
+        self.assertIn("serve_site", names)
+
+    def test_serves_the_built_page_and_reports_the_port(self):
+        out = la.run_tool(self.ctx, "serve_site", {})
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        port = int(match.group(1))
+        self.assertIn("preview-marker", self._fetch("http://127.0.0.1:%d/" % port))
+        self.assertIn("task bg-1", out)
+        self.assertEqual(self.ctx.background_tasks["bg-1"]["status"], "running")
+
+    def test_uses_the_next_free_port_when_the_preferred_one_is_taken(self):
+        taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        self.addCleanup(taken.close)
+        busy = taken.getsockname()[1]
+        out = la.run_tool(self.ctx, "serve_site", {"port": busy})
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        port = int(match.group(1))
+        self.assertNotEqual(port, busy)
+        self.assertIn("Port %d was taken" % busy, out)
+        self.assertIn("preview-marker", self._fetch("http://127.0.0.1:%d/" % port))
+
+    def test_refuses_a_directory_without_index_html(self):
+        sub = self.root / "dist"
+        sub.mkdir()
+        out = la.run_tool(self.ctx, "serve_site", {"path": "dist"})
+        self.assertIn("no index.html", out)
+        self.assertEqual(self.ctx.background_tasks, {})
+
+    def test_refuses_a_missing_directory(self):
+        out = la.run_tool(self.ctx, "serve_site", {"path": "nope"})
+        self.assertIn("needs a directory", out)
+
+    def test_session_end_stops_the_preview(self):
+        out = la.run_tool(self.ctx, "serve_site", {})
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+        self.assertIsNotNone(match, out)
+        port = int(match.group(1))
+        task = self.ctx.background_tasks["bg-1"]
+        la.finish_background_tasks(self.ctx)
+        self.assertIsNotNone(task["proc"].poll())
+        # The socket is released asynchronously, so poll instead of
+        # asserting on one immediate attempt.
+        deadline = time.time() + 3.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+            except OSError:
+                break
+            if time.time() > deadline:
+                self.fail("preview on port %d still answers after the "
+                          "session ended" % port)
+            time.sleep(0.05)
+
+    def test_refused_in_no_network_mode(self):
+        ctx = la.Context(self.root, auto_yes=True, no_network=True,
+                         print_fn=lambda s: None)
+        out = la.run_tool(ctx, "serve_site", {})
+        self.assertIn("--no-network", out)
+        self.assertEqual(ctx.background_tasks, {})
 
 
 class TestReadManyFiles(unittest.TestCase):

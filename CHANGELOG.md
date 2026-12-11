@@ -22,6 +22,30 @@
   repositories and cover discovery, listing, refusal/`--force`,
   update, removal, invalid packs and name traversal (681 total).
 
+- Plugin bundles: commands, agents, skills and hooks in one
+  installable folder (fixes #70). A plugin is a folder with a
+  `plugin.json` manifest (`name`, `version`, `description`) plus
+  optional `commands/`, `agents/`, `skills/` and `hooks/` folders
+  (hooks in `hooks/hooks.json`, the same name-to-command mapping as
+  `.nexvora.json`), installed in the project's `.nexvora/plugins/`
+  or `~/.nexvora/plugins/` — a project plugin overrides a user-level
+  one of the same name. Contained extensions register through the
+  same loaders as their standalone equivalents, namespaced
+  `<plugin>:<name>` (`/demo:review`, the skill `demo:checklist`,
+  `@demo:reviewer`), so they never collide with standalone entries
+  or built-in agents; plugin hooks run after the configured hook
+  for the same event, carry a `plugin` field in their JSON event,
+  and a blocking `PreToolUse` plugin hook names its plugin.
+  `nexvora plugins validate <folder>` reports structural errors
+  (missing/malformed manifest, missing fields, description-less
+  skills/agents, unknown hook names) with exit 2, or a namespaced
+  entry summary with exit 0; `nexvora plugins list` shows the
+  installed set, and shell completions cover both. A broken bundle
+  is skipped at session load instead of breaking startup. 11 new
+  selftests load a fixture plugin exercising all four kinds through
+  the real loaders, discovery/precedence, collision namespacing and
+  the validate error cases (692 total).
+
 - Built-in sub-agent roles: explore, plan and general (fixes #61).
   The three roles ship with the agent and appear in the sub-agents
   catalogue (and `/agents`, labelled `built-in`) alongside user

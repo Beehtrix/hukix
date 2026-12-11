@@ -8805,7 +8805,7 @@ class OpenAIProvider:
         """A provider of the same kind talking to another model (issue #12).
 
         Keeps the endpoint, the preset name (moonshot, groq, openrouter,
-        mistral, or a local runtime) and the local context budget, so a
+        mistral, deepseek, or a local runtime) and the local context budget, so a
         cheap-model clone behaves exactly like the original except for
         the model id. The original provider is untouched.
         """
@@ -9530,6 +9530,17 @@ def make_provider(provider_name=None, model=None):
         prov = OpenAIProvider(key, model or _model_env() or "codestral-latest",
                               "https://api.mistral.ai/v1")
         prov.name = "mistral"
+        return prov
+    if provider_name == "deepseek":
+        # DeepSeek — an OpenAI-compatible API on its own host.
+        key = os.environ.get("DEEPSEEK_API_KEY")
+        if not key:
+            key = _connector_key("custom.deepseek")
+        if not key:
+            raise ToolError("DEEPSEEK_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env() or "deepseek-chat",
+                              "https://api.deepseek.com/v1")
+        prov.name = "deepseek"
         return prov
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
@@ -13057,7 +13068,7 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
-                    "moonshot", "groq", "openrouter", "mistral"}
+                    "moonshot", "groq", "openrouter", "mistral", "deepseek"}
 
 
 def _config_value_summary(value):
@@ -13764,6 +13775,7 @@ PROVIDER_KEY_ENVS = {
     "groq": ("GROQ_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "mistral": ("MISTRAL_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),

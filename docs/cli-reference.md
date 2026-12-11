@@ -23,6 +23,8 @@ nexvora doctor                                  # run the setup checkup without 
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
 nexvora completions bash                      # print a bash completion script (zsh and fish also available)
 nexvora mcp login remote                      # OAuth login for a remote MCP server (nexvora mcp logout remote removes the token)
+nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
+nexvora mcp list                              # list configured MCP servers and where each is defined
 nexvora sessions search bakery menu           # search saved sessions by message text (see below)
 ```
 
@@ -77,7 +79,7 @@ interactive session.
 
 | Subcommand | Flags | Effect |
 |------------|-------|--------|
-| `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
+| `nexvora config validate` | `--cwd PATH` (default `.`) | Validate `<cwd>/.nexvora.json` and a project `<cwd>/.mcp.json` (when present) without starting a session. Exit 0 when the config is valid (or no config file exists — defaults are valid); exit 2 when validation errors are found. Unknown keys warn but do not fail. |
 | `nexvora doctor` | `--cwd PATH` (default `.`) | Run the setup checkup without starting a session (see Doctor below). Exit 0 when every check passes (warnings allowed); exit 1 when any check fails, so it can gate scripts. |
 | `nexvora run <task...>` | `--detach`, `--cwd PATH` (default `.`) | Run one task: in the foreground exactly like a bare one-shot prompt, or detached in the background with `--detach` (see Detached background runs below). Exit 2 when no provider can be built. |
 | `nexvora runs list` | `--cwd PATH` (default `.`) | List detached background runs, newest first, with status, start time and task. |
@@ -88,6 +90,10 @@ interactive session.
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
 | `nexvora mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.nexvora.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.nexvora/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `nexvora mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
 | `nexvora mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
+| `nexvora mcp add <name> -- <command...>` | `--url` `URL`, `--transport` `streamable-http`\|`sse`, `--env` `KEY=VALUE` (repeatable), `--header` `"Name: value"` (repeatable), `--timeout` `SECONDS`, `--main-config`, `--force`, `--cwd` `PATH` (default `.`) | Add an MCP server: a stdio server takes its command after `--` (e.g. `nexvora mcp add docs -- npx -y some-mcp-server`), a remote server takes `--url` `URL` (with `--transport` and `--header` for its HTTP setup). `--env` sets environment variables for a stdio server; `--timeout` sets the per-call timeout in seconds. Writes to the project `.mcp.json` by default (`--main-config` writes to `.nexvora.json` instead). Refuses a name that already exists unless `--force` is given (which also drops a shadowed entry for the same name from the other file). Exit 0 on success, 2 for a bad flag, a missing command, or a duplicate name. |
+| `nexvora mcp list` | `--json`, `--cwd` `PATH` (default `.`) | List every configured MCP server (from `.mcp.json` and `.nexvora.json`, merged) with its source file and transport. `--json` prints the merged servers and their sources as JSON. Exit 0, even when nothing is configured. |
+| `nexvora mcp get <name>` | `--cwd` `PATH` (default `.`) | Show one MCP server's entry (as stored, with the file it came from). Exit 0 on success, 2 for an unknown server. |
+| `nexvora mcp remove <name>` | `--cwd` `PATH` (default `.`) | Remove an MCP server from whichever file defines it (both, when it is defined in both). Exit 0 on success, 2 for an unknown server. |
 | `nexvora sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 
 ## REPL commands
@@ -99,6 +105,7 @@ session itself.
 |---------|--------|
 | `/help` | List all REPL commands with one-line descriptions. |
 | `/doctor` | Run the setup checkup (same checks as `nexvora doctor` below). |
+| `/mcp` | List MCP servers (from `.mcp.json` and `.nexvora.json`, merged) with their connection status — connected servers show tool, resource and prompt counts. |
 | `/clear` | Forget the conversation (memory file and skills re-applied). |
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
@@ -142,7 +149,27 @@ file with `nexvora config validate`.
 | `shell_env_allowlist` | array of environment variable names | `[]` | Exact variable names child processes may see even though they look secret (see `--allow-shell-env`). Everything secret-looking that is not listed is scrubbed. |
 | `no_network` | boolean | `false` | Block outbound network access for shell commands, hooks and web tools (see `--no-network` for exactly what is and is not blocked). |
 | `hooks` | object mapping hook names to non-empty command strings | `{}` | Commands run at agent lifecycle hook points. |
-| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `nexvora mcp login`) | `{}` | MCP servers to connect to at startup. |
+| `mcp_servers` | object mapping server names to server objects (`command`: non-empty array of strings, `env`: object of string values, `timeout`: positive number; remote servers use `url`, `transport`, `headers` and an optional `oauth` block — see `nexvora mcp login`) | `{}` | MCP servers to connect to at startup. A project `.mcp.json` declares more servers in the same shape (see Project `.mcp.json` below); when both files declare the same name, this file wins. |
+
+## Project `.mcp.json`
+
+A shareable, committable project-level MCP file in the ecosystem
+format — `{"mcpServers": {"docs": {"command": ["npx", "-y",
+"some-mcp-server"]}}}` — with the same per-server shape as
+`mcp_servers` in `.nexvora.json` (`command` / `env` / `timeout` for
+stdio servers; `url` / `transport` / `headers` / `oauth` for remote
+ones). It is loaded alongside `.nexvora.json` at startup, so a team
+shares its server setup by committing the file; `nexvora mcp add`
+writes new entries here by default. Precedence: a name declared in
+`.nexvora.json` wins over the same name in `.mcp.json` — the main
+config is the explicit override, the shared file is the default.
+`$VAR` and `${VAR}` in a server's command, URL, headers and env
+values are expanded from the environment when the servers are
+loaded (an unset variable is left as-is, so a shared file can
+reference `$HOME` or a token variable without committing the value).
+A malformed `.mcp.json` is warned about and ignored at startup
+rather than failing the session; `nexvora config validate` reports
+its errors, and `nexvora doctor` fails its Config check on them.
 | `require_prior_read` | boolean | `true` | Require a file to be read before it can be edited. |
 
 ## Environment variables
@@ -249,8 +276,9 @@ and model instead of searching.
 `nexvora doctor` (or `/doctor` inside a session) turns setup problems
 into a checklist with fixes, without starting a session:
 
-- **Config** — `.nexvora.json` parses and its values validate
-  (malformed JSON or an invalid value fails with the same errors as
+- **Config** — `.nexvora.json` (and a project `.mcp.json`, when
+  present) parses and its values validate (malformed JSON or an
+  invalid value fails with the same errors as
   `nexvora config validate`).
 - **Provider credential** — the configured (or auto-detected)
   provider's API key is present. Only the variable name is printed,
@@ -263,7 +291,8 @@ into a checklist with fixes, without starting a session:
   any other failure names the network or the endpoint URL. Skipped when
   there is no provider to check.
 - **MCP servers** — every configured server starts (a server that fails
-  to start fails the check with its startup error). In a session the
+  to start fails the check with its startup error; servers from
+  `.mcp.json` count too, merged with `.nexvora.json`). In a session the
   check reports on the servers connected at startup instead of starting
   a second set.
 - **Scanner** — the Loophalt scanner is found (`--scanner`,

@@ -304,7 +304,16 @@ seconds, default 60). A remote server behind OAuth declares an
 in your browser) and the token is kept in
 `~/.nexvora/credentials.json` — never in project config — sent as a
 Bearer header and refreshed once on a 401 before asking you to log
-in again; `nexvora mcp logout <name>` removes it. A server's
+in again; `nexvora mcp logout <name>` removes it. Servers are
+managed from the CLI instead of by hand-editing config:
+`nexvora mcp add <name> -- <command...>` (or `--url` for a remote
+server) writes to a shareable project `.mcp.json`
+(`{"mcpServers": {...}}`, same per-server shape), and `mcp list` /
+`mcp get` / `mcp remove` inspect and remove entries; `/mcp` in the
+REPL shows each server's connection status. A name declared in
+`.nexvora.json` wins over the same name in `.mcp.json`, and `$VAR` /
+`${VAR}` in server commands, URLs, headers and env values expand
+from the environment when the servers load. A server's
 resources are listed and read through
 `mcp__<server>__list_resources` and `mcp__<server>__read_resource`
 (text comes through verbatim, binary content is labelled, never
@@ -339,8 +348,7 @@ to its token count; `NEXVORA_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 647 tests, no network or API key —
-                                     # a scripted mock provider drives the
+python3 -m unittest tests.selftest   # 663 tests, no network or API key —                                     # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```
 

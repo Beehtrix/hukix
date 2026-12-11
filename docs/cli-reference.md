@@ -184,6 +184,23 @@ session itself.
 | `/mcp__<server>__<prompt> [args]` | Run a connected MCP server's prompt (listed by `/help`); arguments fill the prompt's declared arguments in order, or by `name=value`. |
 | `/exit` | Save the session and quit (also `/quit`). |
 
+## Tools
+
+Most tools are described in the README's Tools table. The `lsp` tool
+asks a Python language server about a Python file: `definition` and
+`references` take a `path` plus a 1-based `line`/`character` and
+return `file:line:column` locations with the source line (capped at
+100); `diagnostics` takes a `path` and returns the severity, message
+and position of each diagnostic the server publishes for it. The
+server (`pyright-langserver --stdio` when available, else
+`jedi-language-server`; override with `NEXVORA_LSP_PYTHON`) starts
+lazily on the first `lsp` call for the project and shuts down with
+the session. With no server installed the tool returns a clear error
+naming what to install instead of guessing, and a hung or crashed
+server times out as a tool error rather than hanging the agent. It is
+a read-only tool, so it stays available in plan mode and to the
+read-only sub-agent roles.
+
 ## Configuration file (`.nexvora.json`)
 
 Read from the project root (`--cwd`). Unknown keys warn; malformed
@@ -251,6 +268,7 @@ also listed per provider in docs/providers.md.
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
 | `YEP_API_KEY` | — | API key for the web-search tool (free key: platform.yep.com). Without it (and without a connected Yep account) `web_search` falls back to keyless DuckDuckGo Lite. |
 | `NEXVORA_DDG_LITE_URL` | `https://lite.duckduckgo.com/lite/` | Override the DuckDuckGo Lite endpoint used by the `web_search` fallback (test hook for a local fake endpoint). |
+| `NEXVORA_LSP_PYTHON` | auto-detected (`pyright-langserver --stdio`, then `jedi-language-server`) | Command line for the Python language server the `lsp` tool talks to, e.g. `pyright-langserver --stdio`. When neither server is installed the tool returns an error naming what to install (`pip install pyright` or `pip install jedi-language-server`). |
 | `ANTHROPIC_API_KEY` | — | API key for the `anthropic` provider. |
 | `OPENAI_API_KEY` | — | API key for the `openai`, `openai-compatible` and `compatible` providers. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for OpenAI-compatible endpoints (OpenRouter, NVIDIA NIM, LM Studio, …). With a local preset it overrides the preset's default base URL (the per-preset variable below overrides it). |

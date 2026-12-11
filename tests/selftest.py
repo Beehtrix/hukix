@@ -3570,6 +3570,145 @@ class TestCompaction(unittest.TestCase):
         self.assertEqual(stub.calls, 0)
 
 
+class TestCompactionStateBlock(unittest.TestCase):
+    """Issue #53: compaction carries a structured state block merged
+    from live agent state, not just the prose summary."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=lambda *a: None)
+        (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.ctx.note_read(self.root / "a.py")
+        self.ctx.checkpoints.append(
+            (1, str(self.root / "exporter.py"), None))
+        self.ctx.todos = [
+            {"text": "read the spec", "status": "done"},
+            {"text": "write the exporter", "status": "in_progress"},
+            {"text": "add tests", "status": "pending"},
+        ]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _scripted_session(self):
+        msgs = [{"role": "user", "content": "Build the exporter."},
+                {"role": "assistant", "content": "On it."}]
+        msgs.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "t1", "name": "read_file",
+                                     "args": {"path": "a.py"}}]})
+        msgs.append({"role": "tool", "tool_call_id": "t1",
+                     "name": "read_file", "content": "x = 1"})
+        msgs.append({"role": "assistant",
+                     "content": "Decided to use CSV because the client "
+                                "asked for spreadsheets.",
+                     "tool_calls": [{"id": "t2", "name": "write_file",
+                                     "args": {"path": "exporter.py"}}]})
+        msgs.append({"role": "tool", "tool_call_id": "t2",
+                     "name": "write_file",
+                     "content": "error: refusing to write exporter.py: "
+                                "it has not been read in this session"})
+        msgs.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "t3", "name": "write_file",
+                                     "args": {"path": "exporter.py"}}]})
+        msgs.append({"role": "tool", "tool_call_id": "t3",
+                     "name": "write_file",
+                     "content": "wrote exporter.py"})
+        msgs.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "t4", "name": "todo_write",
+                                     "args": {"items": [
+                                         {"text": "stale plan",
+                                          "status": "pending"}]}}]})
+        msgs.append({"role": "tool", "tool_call_id": "t4",
+                     "name": "todo_write", "content": "Plan:"})
+        for i in range(12):
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"id": "f%d" % i,
+                                         "name": "read_file",
+                                         "args": {"path": "f%d.py" % i}}]})
+            msgs.append({"role": "tool", "tool_call_id": "f%d" % i,
+                         "name": "read_file", "content": "x" * 900})
+        msgs.append({"role": "user", "content": "Now the next step."})
+        msgs.append({"role": "assistant", "content": "Doing it."})
+        return msgs
+
+    def _compacted_block(self, msgs):
+        for m in msgs:
+            parsed = la._parse_state_block(m.get("content") or "")
+            if parsed is not None:
+                return parsed
+        return None
+
+    def test_block_merged_from_live_state(self):
+        msgs = self._scripted_session()
+        stub = _StubProvider()
+        self.assertTrue(la._compact_context(stub, "sys", msgs,
+                                            budget=100, ctx=self.ctx))
+        block = self._compacted_block(msgs)
+        self.assertIsNotNone(block)
+        self.assertEqual(block["task"], "Build the exporter.")
+        self.assertIn("a.py", block["files_read"])
+        self.assertIn("exporter.py", block["files_changed"])
+        self.assertTrue(any("CSV" in d for d in block["decisions"]),
+                        block["decisions"])
+        self.assertTrue(any("resolved" in e for e in block["errors"]),
+                        block["errors"])
+        # Live todos win over the stale todo_write in the transcript.
+        self.assertEqual(block["todos"], self.ctx.todos)
+        self.assertEqual([t["text"] for t in block["open_todos"]],
+                         ["write the exporter", "add tests"])
+
+    def test_todos_and_read_registry_survive_exactly(self):
+        import copy
+        todos_before = copy.deepcopy(self.ctx.todos)
+        registry_before = dict(self.ctx.read_registry)
+        msgs = self._scripted_session()
+        self.assertTrue(la._compact_context(
+            _StubProvider(), "sys", msgs, budget=100, ctx=self.ctx))
+        self.assertEqual(self.ctx.todos, todos_before)
+        self.assertEqual(self.ctx.read_registry, registry_before)
+
+    def test_fallback_emits_same_block_shape(self):
+        msgs = self._scripted_session()
+        self.assertTrue(la._compact_context(
+            _StubProvider(fail=True), "sys", msgs, budget=100,
+            ctx=self.ctx))
+        content = msgs[2]["content"]
+        self.assertIn("structural summary", content)
+        block = la._parse_state_block(content)
+        self.assertIsNotNone(block)
+        self.assertEqual(block["task"], "Build the exporter.")
+        self.assertEqual(block["todos"], self.ctx.todos)
+        for header in ("files_read:", "files_changed:", "decisions:",
+                       "errors:", "todos:", "open_todos:"):
+            self.assertIn(header, content)
+
+    def test_block_round_trips_every_field(self):
+        state = {
+            "task": "Build the exporter.",
+            "files_read": ["a.py", "docs/spec.md"],
+            "files_changed": ["exporter.py"],
+            "decisions": ["Decided to use CSV because spreadsheets."],
+            "errors": ["error: boom -> unresolved"],
+            "open_todos": [{"text": "add tests", "status": "pending"}],
+            "todos": [{"text": "read the spec", "status": "done"},
+                      {"text": "add tests", "status": "pending"}],
+        }
+        parsed = la._parse_state_block(la._render_state_block(state))
+        self.assertEqual(parsed, state)
+
+    def test_without_ctx_todos_come_from_transcript(self):
+        msgs = self._scripted_session()
+        self.assertTrue(la._compact_context(
+            _StubProvider(), "sys", msgs, budget=100))
+        block = self._compacted_block(msgs)
+        self.assertIsNotNone(block)
+        self.assertEqual(block["todos"],
+                         [{"text": "stale plan", "status": "pending"}])
+        self.assertIn("a.py", block["files_read"])
+
+
 class TestSmallModelRouting(unittest.TestCase):
     """Cheap-model routing for compaction and sub-agents (issue #12)."""
 

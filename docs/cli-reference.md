@@ -170,7 +170,7 @@ session itself.
 | `/undo` | Revert the last file change. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
 | `/rewind [id]` | List conversation checkpoints, or rewind messages and files to one. |
-| `/compact [focus]` | Summarise old context into a short summary. |
+| `/compact [focus]` | Summarise old context into a short summary plus a structured state block (task, files read/changed, decisions, errors, todos) merged from live agent state. |
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.nexvora/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.nexvora/memory.md`) and their origin. |

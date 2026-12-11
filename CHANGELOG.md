@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- DeepSeek provider preset (fixes #277). `nexvora --provider deepseek`
+  now resolves with only `DEEPSEEK_API_KEY` set, following the
+  moonshot/groq/mistral pattern: `https://api.deepseek.com/v1` with
+  default model `deepseek-chat` (`deepseek-reasoner` via `--model`
+  for reasoning, noting it does not support tool calling), a
+  `DEEPSEEK_API_KEY` entry in `PROVIDER_KEY_ENVS` so `/doctor`
+  reports the key, the VS Code extension provider enum, and a
+  `docs/providers.md` guide section. 1 new selftest (737 total).
+
 - Persistent shell sessions: `shell_session` + `write_stdin`
   (fixes #18). Every `run_shell` call used to start a fresh process,
   so the agent could not drive interactive programs. `shell_session`

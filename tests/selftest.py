@@ -10513,6 +10513,114 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("+v2", out)
         self.assertIn("+fresh", out)
 
+    def _init_git_repo(self):
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
+                       timeout=60)
+        for key, value in (("user.email", "t@t"), ("user.name", "t")):
+            subprocess.run(["git", "-C", str(self.root), "config", key,
+                            value], check=True, timeout=60)
+
+    def _git_out(self, *args):
+        return subprocess.run(["git", "-C", str(self.root)] + list(args),
+                              check=True, capture_output=True, text=True,
+                              timeout=60).stdout
+
+    def test_commit_confirmed_commits_only_session_files(self):
+        # Issue #281: /commit drafts from the session diff and, after
+        # confirmation, commits only the session-changed files.
+        self._init_git_repo()
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        (self.root / "other.txt").write_text("x\n", encoding="utf-8")
+        self._git_out("add", ".")
+        self._git_out("commit", "-qm", "init")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        # Unrelated change, already staged: reported, never included.
+        (self.root / "other.txt").write_text("y\n", encoding="utf-8")
+        self._git_out("add", "other.txt")
+        provider = ScriptedProvider(
+            [{"text": "feat: update a\n\nSession edit.", "tool_calls": []}])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit update a", session, input_fn=lambda prompt: "y"))
+        out = buf.getvalue()
+        self.assertIn("feat: update a", out)
+        self.assertIn("Unrelated dirty files (not included): other.txt",
+                      out)
+        self.assertIn("Committed", out)
+        self.assertEqual(self._git_out("log", "-1", "--format=%s").strip(),
+                         "feat: update a")
+        shown = self._git_out("show", "--name-only", "--format=", "HEAD")
+        self.assertIn("a.txt", shown)
+        self.assertNotIn("other.txt", shown)
+        # The unrelated staged change is still staged, uncommitted.
+        self.assertIn("M  other.txt", self._git_out("status", "--porcelain"))
+
+    def test_commit_declined_leaves_tree_untouched(self):
+        self._init_git_repo()
+        (self.root / "a.txt").write_text("v1\n", encoding="utf-8")
+        self._git_out("add", ".")
+        self._git_out("commit", "-qm", "init")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2\n"})
+        provider = ScriptedProvider(
+            [{"text": "feat: update a", "tool_calls": []}])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "n"))
+        self.assertIn("Commit cancelled", buf.getvalue())
+        self.assertEqual(self._git_out("log", "-1", "--format=%s").strip(),
+                         "init")
+        # Nothing staged: the edit is still a plain unstaged change.
+        self.assertIn(" M a.txt", self._git_out("status", "--porcelain"))
+
+    def test_commit_clean_errors(self):
+        # Not a git repo: clean error, provider never asked.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("not a git repository", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+        # In a repo with no session changes: nothing to commit.
+        self._init_git_repo()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("Nothing to commit", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+
+    def test_commit_git_not_on_path(self):
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(provider, self.ctx, [], {}, {},
+                                 max_steps=40)
+        buf = io.StringIO()
+        with patch.object(la.shutil, "which", return_value=None), \
+                contextlib.redirect_stdout(buf):
+            self.assertTrue(la.handle_repl_command(
+                "/commit", session, input_fn=lambda prompt: "y"))
+        self.assertIn("git is not on PATH", buf.getvalue())
+        self.assertEqual(provider.calls, 0)
+
+
 class TestPriorReadEnforcement(unittest.TestCase):
     """Issue #23: refuse to edit files the agent has not read."""
 

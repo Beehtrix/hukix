@@ -24,6 +24,7 @@ back to this guide.
 | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Model-dependent | Model-dependent |
 | `openrouter` | `OPENROUTER_API_KEY` | `nvidia/nemotron-3-ultra-550b-a55b:free` | Model-dependent | Model-dependent |
 | `mistral` | `MISTRAL_API_KEY` | `codestral-latest` | Model-dependent | Model-dependent |
+| `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` | Model-dependent | Model-dependent |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -33,7 +34,7 @@ Two columns need a footnote:
 
 - **Tool calling.** Nexvora always sends its tool definitions. The
   native Anthropic, OpenAI and Gemini providers speak each API's own
-  tool format; Moonshot, Groq, OpenRouter, Mistral, the local presets
+  tool format; Moonshot, Groq, OpenRouter, Mistral, DeepSeek, the local presets
   and generic
   OpenAI-compatible endpoints all go through the OpenAI function-calling
   format. Whether calls actually come back depends on the model you
@@ -44,7 +45,7 @@ Two columns need a footnote:
   look at a screenshot, a mockup, or an image asset — use it to
   visually verify a site after building it. Anthropic, OpenAI and
   Gemini receive the image natively; OpenAI-compatible endpoints and
-  Moonshot, Groq, OpenRouter and Mistral depend on the model you pick
+  Moonshot, Groq, OpenRouter, Mistral and DeepSeek depend on the model you pick
   (choose one that advertises vision). The local presets report no
   vision: their default models are text-only, so `view_image` refuses
   with a clear error instead of sending an image the runtime would
@@ -70,7 +71,7 @@ Precedence: `--provider` beats the config file, which beats
 works). With none of those set, Nexvora auto-detects from whichever key
 is present, in this order: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`,
 then `GEMINI_API_KEY` / `GOOGLE_API_KEY`. **Moonshot, Groq, OpenRouter,
-Mistral and the local presets are never auto-detected** — setting only
+Mistral, DeepSeek and the local presets are never auto-detected** — setting only
 `GROQ_API_KEY` and running plain `nexvora` still ends with "no provider
 available", so select those explicitly.
 
@@ -108,8 +109,8 @@ and changes nothing.
 
 Inside the Muse environment, most providers can also fall back to
 a connected account when their env var is unset: OpenAI (plain `openai`
-only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter and
-Mistral. Anthropic and the local presets have no such fallback, and
+only, no custom base URL), Gemini, Moonshot, Groq, OpenRouter,
+Mistral and DeepSeek. Anthropic and the local presets have no such fallback, and
 neither does a generic OpenAI-compatible endpoint. Outside Muse,
 the env var (or no key, for a local preset) is the only route.
 
@@ -418,6 +419,40 @@ Troubleshooting:
   budget in the console.
 - **Model not found:** HTTP 404 — check the name against the families
   your account can list (codestral, mistral-medium, ministral), and
+  check `NEXVORA_MODEL` for leftovers.
+
+## DeepSeek
+
+- **Get a key:** create one in the DeepSeek platform
+  (https://platform.deepseek.com/api_keys).
+- **Configure:**
+
+  ```bash
+  export DEEPSEEK_API_KEY=...
+  nexvora --provider deepseek     # never auto-detected
+  ```
+
+- **Endpoint / default model:** `https://api.deepseek.com/v1`
+  (OpenAI-compatible), default model `deepseek-chat`, DeepSeek's
+  general chat model. `deepseek-reasoner` is available with
+  `--model deepseek-reasoner` when you want step-by-step reasoning,
+  but it does not support tool calling — the agent cannot touch
+  files on that model, so keep `deepseek-chat` for agent work.
+  Inside Muse, a connected DeepSeek account is used
+  when `DEEPSEEK_API_KEY` is unset.
+- **Limitations:** DeepSeek is pay-as-you-go — an "Insufficient
+  Balance" error means the account needs a top-up in the platform
+  console, not a bad key.
+
+Troubleshooting:
+
+- **Auth:** `DEEPSEEK_API_KEY is not set`, or HTTP 401 for a rejected
+  key. "No provider available" with the key set means auto-detection
+  did not pick DeepSeek (it never does) — add `--provider deepseek`.
+- **Rate limit:** HTTP 429 is retried with backoff. HTTP 402 means
+  the balance ran out; top up the account in the platform console.
+- **Model not found:** HTTP 404 — check the name against the models
+  your account can list (`deepseek-chat`, `deepseek-reasoner`), and
   check `NEXVORA_MODEL` for leftovers.
 
 ## Local presets (no key): Ollama, LM Studio, llama.cpp, vLLM

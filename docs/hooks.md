@@ -18,6 +18,24 @@ Run `nexvora config validate` to check the mapping without starting a
 session; unknown hook names warn, and a non-empty command string is
 required for each entry.
 
+## Folder trust
+
+Hooks run project-supplied commands, so they only load in a trusted
+folder (issue #86) — that includes hooks shipped in a project plugin
+bundle; user-level plugin hooks still load. On the first run in a
+project with hooks, Hukix lists the hooks (with their commands) plus
+anything else the project wants to load — MCP servers, memory files,
+commands, skills, agents, plugins — and asks whether to trust the
+folder. A yes is remembered per
+directory in `~/.nexvora/trusted-folders.json`; anything else runs the
+session with built-in tools only and the hooks never fire.
+
+- `nexvora trust` shows the folder's trust status and what it would load.
+- `nexvora trust allow` trusts the folder; `nexvora trust revoke` removes trust.
+- `--yes` trusts the folder for that session only and never remembers it.
+- A run that cannot ask (stdin is not a terminal, machine-readable
+  output, or `CI` set) stays untrusted unless the folder is already
+  remembered — see `docs/cli-reference.md` (Folder trust).
 Plugin bundles can ship hooks too: a plugin's `hooks/hooks.json` uses
 the same mapping (see Plugin bundles in
 [cli-reference.md](cli-reference.md)). Plugin hooks run after the

@@ -1931,6 +1931,100 @@ class TestV03Features(unittest.TestCase):
             self.assertIn("refusing to overwrite", out)
             self.assertEqual(list(Path(outside).iterdir()), [])
 
+    def test_new_templates_registered(self):
+        # Issue #93: the four site templates are selectable by name in
+        # the tool schema and present in TEMPLATES.
+        spec = [t for t in la.all_tool_specs()
+                if t["name"] == "scaffold_project"][0]
+        enum = spec["input_schema"]["properties"]["template"]["enum"]
+        for name in ("portfolio", "blog", "dashboard", "docs"):
+            self.assertIn(name, enum)
+            self.assertIn(name, la.TEMPLATES)
+
+    def test_new_templates_scaffold_and_pass_site_check(self):
+        # Issue #93: each template scaffolds, carries realistic copy
+        # (no lorem ipsum) and passes the standard post-build scan
+        # (site_check) with zero findings.
+        for name in ("portfolio", "blog", "dashboard", "docs"):
+            out = la.run_tool(self.ctx, "scaffold_project",
+                              {"template": name, "name": "Site " + name,
+                               "directory": name})
+            self.assertIn("Scaffolded", out)
+            root = Path(self.tmp) / name
+            self.assertTrue((root / "index.html").is_file())
+            self.assertTrue((root / "sitemap.xml").is_file())
+            self.assertTrue((root / "robots.txt").is_file())
+            for page in root.rglob("*"):
+                if page.is_file():
+                    text = page.read_text(encoding="utf-8")
+                    self.assertNotIn("lorem", text.lower(), page)
+                    self.assertNotIn("{{NAME", text, page)
+            self.assertEqual(la.check_site(self.tmp, name), [],
+                             "%s template failed site_check" % name)
+
+    def test_blog_template_has_listing_and_post_pages(self):
+        la.run_tool(self.ctx, "scaffold_project",
+                    {"template": "blog", "name": "Field Notes"})
+        root = Path(self.tmp) / "field-notes"
+        index = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn("posts/performance-budgets.html", index)
+        self.assertIn("posts/accessible-forms.html", index)
+        post = (root / "posts" / "performance-budgets.html").read_text(
+            encoding="utf-8")
+        self.assertIn("Performance budgets", post)
+        self.assertIn('href="../index.html"', post)
+        sitemap = (root / "sitemap.xml").read_text(encoding="utf-8")
+        self.assertIn("/posts/accessible-forms.html", sitemap)
+
+    def test_dashboard_template_has_sidebar_and_chart(self):
+        la.run_tool(self.ctx, "scaffold_project",
+                    {"template": "dashboard", "name": "Shop Ops"})
+        root = Path(self.tmp) / "shop-ops"
+        index = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('class="sidebar"', index)
+        self.assertIn('id="revenue-chart"', index)
+        self.assertIn("Latest orders", index)
+        js = (root / "script.js").read_text(encoding="utf-8")
+        self.assertIn("revenue", js)
+
+    def test_docs_template_has_nav_and_content_pages(self):
+        la.run_tool(self.ctx, "scaffold_project",
+                    {"template": "docs", "name": "Widget"})
+        root = Path(self.tmp) / "widget"
+        for page in ("getting-started.html", "configuration.html",
+                     "faq.html"):
+            self.assertTrue((root / page).is_file(), page)
+        index = (root / "index.html").read_text(encoding="utf-8")
+        self.assertIn('href="getting-started.html"', index)
+        self.assertIn('href="faq.html"', index)
+
+    def test_portfolio_template_has_work_and_contact(self):
+        la.run_tool(self.ctx, "scaffold_project",
+                    {"template": "portfolio", "name": "Alex Rivers"})
+        index = (Path(self.tmp) / "alex-rivers" / "index.html").read_text(
+            encoding="utf-8")
+        self.assertIn("Selected work", index)
+        self.assertIn("Sunrise Bakery", index)
+        self.assertIn('id="contact"', index)
+
+    def test_blog_template_serves_over_http(self):
+        # Issue #93: a scaffolded template serves cleanly through the
+        # standard preview step, post pages included.
+        la.run_tool(self.ctx, "scaffold_project",
+                    {"template": "blog", "name": "Serve Me"})
+        out = la.run_tool(self.ctx, "serve_site", {"path": "serve-me"})
+        try:
+            match = re.search(r"http://127\.0\.0\.1:(\d+)/", out)
+            self.assertIsNotNone(match, out)
+            port = int(match.group(1))
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/posts/accessible-forms.html" % port,
+                    timeout=5) as resp:
+                body = resp.read().decode("utf-8", "replace")
+            self.assertIn("Accessible forms", body)
+        finally:
+            la.finish_background_tasks(self.ctx)
+
     def test_binary_read_guard(self):
         p = Path(self.tmp) / "blob.bin"
         p.write_bytes(b"\x00\x01\x02binary")

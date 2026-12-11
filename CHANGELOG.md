@@ -137,6 +137,18 @@
   `nexvora config validate` and `nexvora doctor` report its errors.
   16 new selftests drive the add→list→remove round-trip, precedence
   and env expansion (663 total).
+- Four new scaffold templates (fixes #93): `portfolio` (selected-work
+  write-ups, about, contact), `blog` (post listing, two full post
+  pages, about page), `dashboard` (sidebar layout, stat cards, a
+  canvas revenue chart fed by sample data, orders table) and `docs`
+  (sidebar navigation with overview, getting-started, configuration
+  and FAQ pages). All four are static and follow the html template's
+  SEO-ready conventions — unique title/meta per page, Open Graph,
+  canonical, JSON-LD, sitemap.xml, robots.txt — with realistic copy
+  throughout (no lorem ipsum), selectable by name in the
+  `scaffold_project` schema. 7 new selftests scaffold each template,
+  assert the structure each one promises, run the standard
+  `site_check` scan clean, and serve the blog over HTTP (720 total).
 - MCP resources and prompts support (fixes #65). A connected MCP
   server's resources are listed and read through
   `mcp__<server>__list_resources` and `mcp__<server>__read_resource`

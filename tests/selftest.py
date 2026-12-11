@@ -8171,6 +8171,24 @@ class TestMistralProvider(unittest.TestCase):
         self.assertEqual(prov.name, "mistral")
 
 
+class TestDeepseekProvider(unittest.TestCase):
+    def test_make_provider_deepseek(self):
+        saved = dict(os.environ)
+        try:
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            os.environ.pop("OPENAI_API_KEY", None)
+            os.environ.pop("GEMINI_API_KEY", None)
+            os.environ["DEEPSEEK_API_KEY"] = "k"
+            prov = la.make_provider("deepseek")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.deepseek.com/v1")
+        self.assertEqual(prov.model, "deepseek-chat")
+        self.assertEqual(prov.name, "deepseek")
+
+
 class TestLocalProviderPresets(unittest.TestCase):
     # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
     # network: env is patched and urlopen / list_local_models stubbed.
@@ -8382,6 +8400,7 @@ class TestProviderGuides(unittest.TestCase):
         "openrouter": ("OPENROUTER_API_KEY",
                        "nvidia/nemotron-3-ultra-550b-a55b:free"),
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
+        "deepseek": ("DEEPSEEK_API_KEY", "deepseek-chat"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
         "llamacpp": (None, "local-model"),

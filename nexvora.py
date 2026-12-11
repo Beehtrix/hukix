@@ -941,7 +941,7 @@ class Context:
                  append_system_prompt=None, require_prior_read=True,
                  max_tool_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS,
                  shell_env_allowlist=None, no_network=False,
-                 interactive=False, small_model=None,
+                 interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
                  shell_session_idle_timeout=900):
         self.root = Path(root).resolve()
@@ -964,6 +964,14 @@ class Context:
         self.shell_env_allowlist = list(shell_env_allowlist or [])
         self.no_network = bool(no_network)
         self.hooks = dict(hooks or {})
+        # Folder trust (issue #86): False when the project root is not
+        # (yet) trusted — build_system_prompt and the /clear reload then
+        # skip project-supplied memory, commands, skills and agents, so
+        # an untrusted project runs with built-in tools only. True by
+        # default: direct Context construction (tests, sub-agents) is the
+        # caller's explicit choice, and main() / execute_detached_run
+        # set this from check_folder_trust.
+        self.trusted = bool(trusted)
         # Permission rules (issue #6): cached by _permission_rules with
         # the file's mtime, so edits to .nexvora/permissions.json take
         # effect without restarting the session.
@@ -4255,7 +4263,11 @@ def check_permission(ctx, name, args):
         matched.append(action)
     if "deny" in matched:
         return "deny"
-    if "allow" in matched:
+    # Folder trust (issue #86): an "allow" rule in the project's own
+    # permissions.json is project-supplied auto-approval, the same
+    # class as auto_yes — it counts only in a trusted folder. Deny
+    # rules above still apply either way; they can only restrict.
+    if "allow" in matched and getattr(ctx, "trusted", True):
         return "allow"
     return "ask"
 
@@ -5333,6 +5345,10 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     require_prior_read=ctx.require_prior_read,
                     shell_env_allowlist=list(ctx.shell_env_allowlist),
                     no_network=ctx.no_network,
+                    # A worktree child is the same project as its parent,
+                    # so it inherits the parent's trust decision (issue
+                    # #86) instead of re-prompting for a new directory.
+                    trusted=getattr(ctx, "trusted", True),
                     # Sub-agents never prompt the user directly (issue
                     # #21): ask_user in a child — possibly one of several
                     # running concurrently — reports no user available.
@@ -10511,7 +10527,7 @@ def _memory_file_in(directory):
     return None
 
 
-def load_memory_files(root):
+def load_memory_files(root, include_project=True):
     """Memory files for a project, in load order (fixes #51).
 
     Returns a list of (label, text): the user-level file first
@@ -10524,6 +10540,10 @@ def load_memory_files(root):
     once. Each file's @imports are expanded and its text capped at
     12000 chars, as load_memory always did. The loaded set is
     debug-logged so the order is visible with --verbose / --debug-file.
+
+    With include_project=False (issue #86, untrusted folder) only the
+    user-level file loads — project memory is project-supplied text,
+    so an untrusted project contributes none of it.
     """
     found = []
     seen = set()
@@ -10546,6 +10566,13 @@ def load_memory_files(root):
     user_file = _memory_file_in(Path.home() / USER_MEMORY_DIR)
     if user_file is not None:
         _add(user_file, "~/%s/%s" % (USER_MEMORY_DIR, user_file.name))
+    if not include_project:
+        if found:
+            debug_log("memory", "loaded: " + ", ".join(
+                label for label, _ in found))
+        else:
+            debug_log("memory", "loaded: (none)")
+        return found
     root_path = Path(root).resolve()
     for directory in reversed([root_path, *root_path.parents]):
         candidate = _memory_file_in(directory)
@@ -10566,14 +10593,15 @@ def load_memory_files(root):
     return found
 
 
-def load_memory(root):
+def load_memory(root, include_project=True):
     """Project memory, composed hierarchically (see load_memory_files).
 
     Returns (name, text) as before: name lists every loaded file in
     load order, text joins them under per-file headers, so a single
     project file still reads exactly like it used to.
+    With include_project=False only the user-level file loads.
     """
-    entries = load_memory_files(root)
+    entries = load_memory_files(root, include_project=include_project)
     if not entries:
         return None, ""
     name = ", ".join(label for label, _ in entries)
@@ -11462,10 +11490,17 @@ def latest_session_for_root(root):
     return best[1], best[2]
 
 
-def _extension_dirs(root, kind):
-    """User extensions first, then project extensions so project names win."""
-    return [("user-level", Path.home() / ".nexvora" / kind),
-            ("project", Path(root) / ".nexvora" / kind)]
+def _extension_dirs(root, kind, include_project=True):
+    """User extensions first, then project extensions so project names win.
+
+    With include_project=False (issue #86, untrusted folder) only the
+    user-level directory is returned — project extensions are
+    project-supplied text, so an untrusted project contributes none.
+    """
+    dirs = [("user-level", Path.home() / ".nexvora" / kind)]
+    if include_project:
+        dirs.append(("project", Path(root) / ".nexvora" / kind))
+    return dirs
 
 
 # --------------------------------------------------------------------------
@@ -11570,9 +11605,15 @@ _PLUGIN_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+-]*$")
 _PLUGIN_KINDS = ("commands", "agents", "skills", "hooks")
 
 
-def _plugin_dirs(root):
-    """Plugin bundle directories, lowest precedence first."""
-    return _extension_dirs(root, "plugins")
+def _plugin_dirs(root, include_project=True):
+    """Plugin bundle directories, lowest precedence first.
+
+    With include_project=False (issue #86, untrusted folder) only
+    user-level plugins are returned — a project plugin is
+    project-supplied commands, skills, agents and hooks.
+    """
+    return _extension_dirs(root, "plugins",
+                           include_project=include_project)
 
 
 def _read_plugin_text(path, errors, where):
@@ -11744,7 +11785,7 @@ def validate_plugin(path):
     return manifest, errors, entries
 
 
-def discover_plugins(root):
+def discover_plugins(root, include_project=True):
     """Valid plugins for a project, lowest precedence first.
 
     Each immediate subfolder of ~/.nexvora/plugins/ and the project's
@@ -11756,7 +11797,7 @@ def discover_plugins(root):
     """
     by_name = {}
     order = []
-    for source, d in _plugin_dirs(root):
+    for source, d in _plugin_dirs(root, include_project=include_project):
         if not d.is_dir():
             continue
         for sub in sorted(d.iterdir()):
@@ -11798,7 +11839,8 @@ def apply_plugin_hooks(ctx):
             merged[event] = [{"command": value, "plugin": None}]
         elif value:
             merged[event] = list(value)
-    for plugin in discover_plugins(ctx.root):
+    for plugin in discover_plugins(
+            ctx.root, include_project=getattr(ctx, "trusted", True)):
         hooks_file = plugin["path"] / "hooks" / "hooks.json"
         if not hooks_file.is_file():
             continue
@@ -11847,17 +11889,21 @@ def _load_commands_dir(cmds, d, source, prefix=""):
         cmds.sources[prefix + f.stem] = source
 
 
-def load_commands(root):
+def load_commands(root, include_project=True):
     """Load user and project slash-command templates, with project precedence.
 
     Plugin commands (issue #70) register through the same directory
     loader, namespaced "<plugin>:<name>", so they cannot collide
     with standalone commands. $ARGUMENTS and $1..$9 are replaced
-    from the invocation.
+    from the invocation. With include_project=False (issue #86,
+    untrusted folder) only user-level commands, skill packs and
+    plugins load.
     """
     cmds = CommandTemplates()
-    command_dirs = dict(_extension_dirs(root, "commands"))
-    for source, skills_dir in _extension_dirs(root, "skills"):
+    command_dirs = dict(_extension_dirs(root, "commands",
+                                        include_project=include_project))
+    for source, skills_dir in _extension_dirs(
+            root, "skills", include_project=include_project):
         # Commands shipped in an installed skill pack (issue #68)
         # load first within their scope, so a loose command file of
         # the same name in the commands directory wins over the pack.
@@ -11873,7 +11919,8 @@ def load_commands(root):
             except OSError:
                 continue
             cmds.sources[name] = source
-    for plugin in discover_plugins(root):
+    for plugin in discover_plugins(root,
+                                   include_project=include_project):
         _load_commands_dir(cmds, plugin["path"] / "commands",
                            _plugin_source(plugin),
                            prefix=plugin["name"] + ":")
@@ -12071,17 +12118,20 @@ def _load_skills_dir(skills, d, source, prefix=""):
             "source": source}
 
 
-def load_skills(root):
+def load_skills(root, include_project=True):
     """Load user and project skills, with project precedence by skill name.
 
     Accepts <name>/SKILL.md folders or flat <name>.md files in either
     .nexvora/skills/ directory, plus the SKILL.md files inside an
     installed skill pack (issue #68; see _pack_contents).
     Plugin skills (issue #70) register namespaced "<plugin>:<name>".
-    Returns {name: {description, body, source}}.
+    Returns {name: {description, body, source}}. With
+    include_project=False (issue #86, untrusted folder) only
+    user-level skills, packs and plugins load.
     """
     skills = {}
-    for source, d in _extension_dirs(root, "skills"):
+    for source, d in _extension_dirs(root, "skills",
+                                     include_project=include_project):
         if not d.is_dir():
             continue
         candidates = []
@@ -12101,7 +12151,8 @@ def load_skills(root):
             skills[meta.get("name") or name] = {
                 "description": meta.get("description", ""), "body": body,
                 "source": source}
-    for plugin in discover_plugins(root):
+    for plugin in discover_plugins(root,
+                                   include_project=include_project):
         _load_skills_dir(skills, plugin["path"] / "skills",
                          _plugin_source(plugin),
                          prefix=plugin["name"] + ":")
@@ -12390,18 +12441,22 @@ def run_skills_command(ns, print_fn=print):
     return 2
 
 
-def _agent_dirs(root):
+def _agent_dirs(root, include_project=True):
     """Sub-agent definition directories, lowest precedence first.
 
     The issue names .hukix/agents (project) and ~/.hukix/agents
     (user-level); .nexvora/agents is the legacy spelling from before
     the Nexvora -> Hukix rename (#97) lands. Later entries win on a
     name clash, so a project .hukix definition beats everything else.
+    With include_project=False only the user-level directories are
+    returned (issue #86, untrusted folder).
     """
-    return [("user-level", Path.home() / ".nexvora" / "agents"),
-            ("user-level", Path.home() / ".hukix" / "agents"),
-            ("project", Path(root) / ".nexvora" / "agents"),
-            ("project", Path(root) / ".hukix" / "agents")]
+    dirs = [("user-level", Path.home() / ".nexvora" / "agents"),
+            ("user-level", Path.home() / ".hukix" / "agents")]
+    if include_project:
+        dirs.extend([("project", Path(root) / ".nexvora" / "agents"),
+                     ("project", Path(root) / ".hukix" / "agents")])
+    return dirs
 
 
 def _parse_tool_list(value):
@@ -12487,7 +12542,7 @@ BUILTIN_AGENTS = {
 }
 
 
-def load_agents(root):
+def load_agents(root, include_project=True):
     """Load sub-agent definitions, built-ins first (issues #58, #61).
 
     The catalogue always starts with the built-in explore, plan and
@@ -12506,16 +12561,18 @@ def load_agents(root):
     not built-in tools (and not ``mcp__*`` names) are kept — an MCP
     tool may not be connected yet at load time — but recorded in
     ``invalid_tools`` so a typo is visible instead of silently dropped.
+    With include_project=False only user-level definitions load.
     """
     # Fresh copies, so a caller mutating one catalogue entry cannot
     # corrupt the built-ins for the next load.
     agents = {name: dict(agent) for name, agent in BUILTIN_AGENTS.items()}
-    for source, d in _agent_dirs(root):
+    for source, d in _agent_dirs(root, include_project=include_project):
         _load_agents_dir(agents, d, source)
     # Plugin agents (issue #70) register through the same directory
     # loader, namespaced "<plugin>:<name>", so a plugin's explore
     # never overrides the built-in or a standalone definition.
-    for plugin in discover_plugins(root):
+    for plugin in discover_plugins(root,
+                                   include_project=include_project):
         _load_agents_dir(agents, plugin["path"] / "agents",
                          _plugin_source(plugin),
                          prefix=plugin["name"] + ":")
@@ -13457,6 +13514,295 @@ def _expand_mcp_server_config(cfg):
 
 
 # --------------------------------------------------------------------------
+# Folder trust (issue #86)
+#
+# Cloning a stranger's repo and running Hukix in it used to execute that
+# repo's hooks and MCP server commands without a word — arbitrary code
+# execution by configuration. A project is trusted only when the user
+# says so: on first run in a project that wants to load anything
+# project-supplied (hooks, MCP servers, memory files, commands, skills,
+# agents), Hukix lists what would load and asks. Trust is remembered per
+# resolved directory in ~/.nexvora/trusted-folders.json — outside the
+# project, so a cloned repo cannot grant itself trust — and revocable
+# with `nexvora trust revoke`.
+#
+# --yes trusts the folder for that session only (never remembered):
+# the user is present and chose auto-approval. A run that cannot ask
+# (stdin is not a tty, machine-readable output, or CI=true) stays
+# untrusted unless the folder is already remembered — the session still
+# works, with built-in tools only. `nexvora doctor`, `nexvora mcp
+# login` and `nexvora config validate` are explicit diagnostics the
+# user runs on purpose, so they are not gated here.
+# --------------------------------------------------------------------------
+
+# Config keys a project must not supply untrusted: hooks and MCP servers
+# run project commands, auto_yes auto-approves shell commands, and
+# allow_shell pre-approves shell commands without asking, and
+# shell_env_allowlist would let the project expose secret-looking
+# environment variables to its shell commands and hooks.
+UNTRUSTED_CONFIG_DROPS = ("hooks", "mcp_servers", "auto_yes",
+                          "allow_shell", "shell_env_allowlist")
+
+
+def _trust_store_path(path=None):
+    if path:
+        return Path(path)
+    env = os.environ.get("NEXVORA_TRUST_FILE")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".nexvora" / "trusted-folders.json"
+
+
+def _load_trust_store(path=None):
+    """Whole trust-store dict; {} when missing or unreadable."""
+    p = _trust_store_path(path)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_trust_store(data, path=None):
+    """Write the trust store (mode 0600, like the credentials file)."""
+    p = _trust_store_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(p.parent), 0o700)
+    except OSError:
+        pass
+    _atomic_write_text(p, json.dumps(data, indent=1) + "\n")
+    try:
+        os.chmod(str(p), 0o600)
+    except OSError:
+        pass
+    return p
+
+
+def _trust_key(root):
+    return str(Path(root).resolve())
+
+
+def is_folder_trusted(root, path=None):
+    """True when this resolved directory is in the trust store."""
+    trusted = _load_trust_store(path).get("trusted") or {}
+    return _trust_key(root) in trusted
+
+
+def set_folder_trust(root, trusted, path=None):
+    """Remember (or revoke) trust for a directory. Returns `trusted`."""
+    store = _load_trust_store(path)
+    entries = store.setdefault("trusted", {})
+    key = _trust_key(root)
+    if trusted:
+        entries[key] = {"at": datetime.now(timezone.utc).isoformat(
+            timespec="seconds")}
+    else:
+        entries.pop(key, None)
+    _write_trust_store(store, path)
+    return trusted
+
+
+def project_trust_items(root, config):
+    """What the project wants Hukix to load, as display lines.
+
+    Hooks and MCP servers (commands that would run, including any
+    declared in a project .mcp.json), project memory files (text
+    that would reach the system prompt), project commands, skills
+    and agents, project plugin bundles (with their hook commands),
+    auto-approval the project asks for (auto_yes, allow_shell,
+    permissions.json "allow" rules, shell_env_allowlist). User-level
+    files are the user's own and are not listed.
+    """
+    items = []
+    hooks = (config or {}).get("hooks") or {}
+    for name in sorted(hooks):
+        items.append("hook %s: %s" % (name, hooks[name]))
+    servers = dict((config or {}).get("mcp_servers") or {})
+    # A project .mcp.json (issue #66) declares servers too; the
+    # session config already merges them in, but `nexvora trust`
+    # passes the raw .nexvora.json, so merge here as well.
+    try:
+        merged, _src, _warn, _err = load_merged_mcp_servers(root)
+    except Exception:
+        merged = {}
+    for name, entry in merged.items():
+        servers.setdefault(name, entry)
+    for name in sorted(servers):
+        cfg = servers[name] or {}
+        if isinstance(cfg, dict) and cfg.get("command"):
+            items.append("MCP server %s: %s"
+                         % (name, " ".join(str(c) for c in cfg["command"])))
+        elif isinstance(cfg, dict) and cfg.get("url"):
+            items.append("MCP server %s: %s" % (name, cfg["url"]))
+        else:
+            items.append("MCP server %s" % name)
+    for label, _text in load_memory_files(root):
+        if label.startswith("~/"):
+            continue
+        items.append("memory file %s" % label)
+    commands = load_commands(root)
+    project_commands = sorted(
+        name for name, source in commands.sources.items()
+        if source == "project")
+    if project_commands:
+        items.append("slash commands: %s" % ", ".join(project_commands))
+    skills = load_skills(root)
+    project_skills = sorted(
+        name for name, skill in skills.items()
+        if skill.get("source") == "project")
+    if project_skills:
+        items.append("skills: %s" % ", ".join(project_skills))
+    agents = load_agents(root)
+    project_agents = sorted(
+        name for name, agent in agents.items()
+        if agent.get("source") == "project")
+    if project_agents:
+        items.append("sub-agents: %s" % ", ".join(project_agents))
+    for plugin in discover_plugins(root):
+        if plugin.get("source") != "project":
+            continue
+        kinds = ", ".join(
+            "%s: %s" % (kind, ", ".join(plugin["entries"][kind]))
+            for kind in _PLUGIN_KINDS if plugin["entries"].get(kind))
+        items.append("plugin %s (%s)" % (plugin["name"], kinds))
+        hooks_file = plugin["path"] / "hooks" / "hooks.json"
+        try:
+            plugin_hooks = json.loads(
+                hooks_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            plugin_hooks = {}
+        if isinstance(plugin_hooks, dict):
+            for name in sorted(plugin_hooks):
+                items.append("plugin %s hook %s: %s"
+                             % (plugin["name"], name,
+                                plugin_hooks[name]))
+    cfg = config or {}
+    if cfg.get("auto_yes"):
+        items.append("auto_yes: shell commands auto-approved")
+    if cfg.get("allow_shell"):
+        items.append("allow_shell: %s"
+                     % ", ".join(str(c) for c in cfg["allow_shell"]))
+    if cfg.get("shell_env_allowlist"):
+        items.append("shell_env_allowlist: %s"
+                     % ", ".join(str(c)
+                                 for c in cfg["shell_env_allowlist"]))
+    allow_rules = [rule for rule in _load_permission_rules(root)
+                   if rule[1] == "allow"]
+    if allow_rules:
+        items.append("permissions.json allow rules: %s" % ", ".join(
+            "%s%s" % (tool, " (%s)" % glob if glob else "")
+            for tool, _action, glob in allow_rules))
+    return items
+
+
+def apply_untrusted_config(config):
+    """Config with the executable project-supplied bits removed.
+
+    An untrusted project keeps its harmless settings (provider, model,
+    limits) but loses hooks, MCP servers, auto_yes and allow_shell —
+    nothing project-supplied may run a command or bypass approval.
+    """
+    return {k: v for k, v in (config or {}).items()
+            if k not in UNTRUSTED_CONFIG_DROPS}
+
+
+def check_folder_trust(root, config, *, auto_yes=False, interactive=True,
+                       input_fn=input, print_fn=print, trust_path=None):
+    """Gate a session on folder trust; returns True when the project
+    may load its hooks, MCP servers, memory files, commands, skills
+    and agents.
+
+    No project-supplied items means nothing to gate, and a remembered
+    folder passes silently. --yes trusts the folder for this session
+    only and never remembers it. A run that cannot ask (not a tty,
+    machine-readable output, or CI) stays untrusted unless remembered.
+    Otherwise the user is asked once, listing what the project wants
+    to load; a "yes" is remembered, anything else runs untrusted.
+    """
+    items = project_trust_items(root, config)
+    if not items:
+        return True
+    if is_folder_trusted(root, trust_path):
+        return True
+    if auto_yes:
+        print_fn("note: --yes trusts %s for this session only "
+                 "(project hooks, MCP servers and memory files load); "
+                 "run `nexvora trust allow` to remember it" % root)
+        return True
+    if not interactive or os.environ.get("CI"):
+        print_fn("note: %s is not a trusted folder yet, and this run "
+                 "cannot ask (non-interactive or CI) — project hooks, "
+                 "MCP servers and memory files are skipped; built-in "
+                 "tools only. Run `nexvora trust allow` in a terminal "
+                 "to trust it." % root)
+        return False
+    print_fn("This project wants Hukix to load:")
+    for item in items:
+        print_fn("  - %s" % item)
+    print_fn("Those run project-supplied commands and text. "
+             "Trust this folder?")
+    try:
+        answer = (input_fn("Trust %s? [y/N] " % root) or "").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print_fn("")
+        return False
+    if answer in ("y", "yes"):
+        set_folder_trust(root, True, trust_path)
+        print_fn("Trusted %s (stored in %s; "
+                 "`nexvora trust revoke` to undo)."
+                 % (root, _trust_store_path(trust_path)))
+        return True
+    print_fn("Not trusted — project hooks, MCP servers and memory files "
+             "are skipped; built-in tools only.")
+    return False
+
+
+def _build_trust_parser():
+    trust_ap = argparse.ArgumentParser(
+        prog="nexvora trust",
+        description="Manage folder trust (issue #86): show whether the "
+                    "project folder is trusted, trust it, or revoke "
+                    "trust. Trust is stored in "
+                    "~/.nexvora/trusted-folders.json (never in the "
+                    "project); a trusted folder loads its hooks, MCP "
+                    "servers, memory files, commands, skills and "
+                    "agents, an untrusted one runs with built-in tools "
+                    "only.")
+    trust_ap.add_argument("action", nargs="?", default="status",
+                          choices=("status", "allow", "revoke"),
+                          help="status (default), allow, or revoke")
+    trust_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    return trust_ap
+
+
+def run_trust_command(action, cwd=".", trust_path=None, print_fn=print):
+    """`nexvora trust [status|allow|revoke]`; returns an exit code."""
+    root = Path(cwd).resolve()
+    if action == "allow":
+        set_folder_trust(root, True, trust_path)
+        print_fn("Trusted %s." % root)
+        return 0
+    if action == "revoke":
+        set_folder_trust(root, False, trust_path)
+        print_fn("Trust revoked for %s." % root)
+        return 0
+    print_fn("Folder: %s" % root)
+    print_fn("Trusted: %s" % ("yes" if is_folder_trusted(root, trust_path)
+                              else "no"))
+    _path, config, _warnings, _errors = _read_config_file(root)
+    items = project_trust_items(root, config or {})
+    if items:
+        print_fn("This project would load:")
+        for item in items:
+            print_fn("  - %s" % item)
+    else:
+        print_fn("This project loads nothing project-supplied.")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Doctor (issue #47): /doctor and `nexvora doctor`
 #
 # A checkup that turns setup problems into a checklist with fixes:
@@ -13831,7 +14177,8 @@ def build_system_prompt(ctx):
     """
     base = getattr(ctx, "system_prompt", None)
     system = base if base is not None else SYSTEM_PROMPT
-    mem_name, mem_text = load_memory(ctx.root)
+    mem_name, mem_text = load_memory(
+        ctx.root, include_project=getattr(ctx, "trusted", True))
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
@@ -14108,9 +14455,14 @@ def handle_repl_command(line, session, input_fn=None):
     if line == "/clear":
         session.messages.clear()
         ctx.conversation_checkpoints = []
-        ctx.skills = load_skills(ctx.root)
-        ctx.agents = load_agents(ctx.root)
-        session.commands = load_commands(ctx.root)
+        ctx.skills = load_skills(ctx.root,
+                                 include_project=getattr(ctx, "trusted",
+                                                       True))
+        ctx.agents = load_agents(ctx.root,
+                                 include_project=getattr(ctx, "trusted",
+                                                       True))
+        session.commands = load_commands(
+            ctx.root, include_project=getattr(ctx, "trusted", True))
         apply_plugin_hooks(ctx)  # reload plugin hooks too (issue #70)
         session.system = build_system_prompt(ctx)
         _debug_system_prompt(session.system)
@@ -14840,7 +15192,7 @@ _nexvora_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -14871,6 +15223,12 @@ _nexvora_complete() {
         runs)
             if [[ $COMP_CWORD -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "list logs attach stop" -- "$cur") )
+            fi
+            return 0
+            ;;
+        trust)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "status allow revoke" -- "$cur") )
             fi
             return 0
             ;;
@@ -14938,7 +15296,8 @@ _nexvora() {
             'completions:print shell completion scripts' \
             'plugins:validate and list plugin bundles' \
             'mcp:log in to a remote MCP server (OAuth)' \
-            'skills:install and manage skill packs from a git URL'
+            'skills:install and manage skill packs from a git URL' \
+            'trust:manage folder trust'
         return
     fi
     case "$words[2]" in
@@ -14966,6 +15325,19 @@ _nexvora() {
             return
             ;;
         doctor)
+            _arguments \\
+                '--cwd[project root]:path:_files -/' \\
+                '--help[show help]'
+            return
+            ;;
+        trust)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'trust action' \\
+                    'status:show whether the folder is trusted' \\
+                    'allow:trust the folder' \\
+                    'revoke:revoke trust for the folder'
+                return
+            fi
             _arguments \\
                 '--cwd[project root]:path:_files -/' \\
                 '--help[show help]'
@@ -15058,12 +15430,13 @@ def _fish_completions_script():
     for cmd in ("nexvora", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills' -a 'completions config doctor mcp plugins run runs sessions skills'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills trust' -a 'completions config doctor mcp plugins run runs sessions skills trust'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from skills' -a 'install list update remove'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from plugins' -a 'list validate'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from trust' -a 'status allow revoke'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'" % cmd,
             "complete -c %s -l provider -a '%s'" % (cmd, providers),
             "complete -c %s -l resume -a '(__nexvora_sessions)'" % cmd,
@@ -15291,11 +15664,22 @@ def execute_detached_run(ctx, provider, record):
     messages = []
     try:
         cfg = load_config(ctx.root)
-        ctx.skills = load_skills(ctx.root)
-        ctx.agents = load_agents(ctx.root)
-        load_commands(ctx.root)
+        # Folder trust (issue #86): a detached run cannot ask, so it
+        # loads project-supplied config only when the folder is already
+        # remembered trusted; otherwise it runs untrusted, built-in
+        # tools only. ctx.trusted is set before build_system_prompt
+        # so project memory follows the same decision.
+        trusted = check_folder_trust(ctx.root, cfg, interactive=False)
+        if not trusted:
+            cfg = apply_untrusted_config(cfg)
+        ctx.trusted = trusted
+        ctx.skills = load_skills(ctx.root, include_project=trusted)
+        load_commands(ctx.root, include_project=trusted)
+        ctx.agents = load_agents(ctx.root, include_project=trusted)
         # Config hooks plus plugin hooks (issue #70), merged before
-        # SessionStart fires below.
+        # SessionStart fires below. cfg already had project hooks
+        # dropped when untrusted, and apply_plugin_hooks likewise
+        # skips project plugins then (issue #86).
         ctx.hooks = dict(cfg.get("hooks") or {})
         if hasattr(ctx, "_base_hooks"):
             del ctx._base_hooks
@@ -15566,6 +15950,9 @@ def main(argv=None):
             return 2
         skills_ns = _build_skills_parser().parse_args(args[1:])
         return run_skills_command(skills_ns)
+    if args[:1] == ["trust"]:
+        trust_ns = _build_trust_parser().parse_args(args[1:])
+        return run_trust_command(trust_ns.action, trust_ns.cwd)
     if args[:1] == ["doctor"]:
         doctor_ns = _build_doctor_parser().parse_args(args[1:])
         return run_doctor_command(doctor_ns.cwd)
@@ -15694,6 +16081,21 @@ def main(argv=None):
     except ToolError as e:
         print("error: %s" % e, file=sys.stderr)
         return 2
+    # Folder trust (issue #86): a project that wants to load hooks,
+    # MCP servers, memory files, commands, skills or agents is gated
+    # here, before any of it can execute. Only the CLI --yes flag
+    # counts as session-only trust — auto_yes from the project config
+    # itself must never auto-trust, or a cloned repo could grant
+    # itself trust. The gate prints to stderr in machine mode, where
+    # stdout must stay machine-readable.
+    _trust_print = ((lambda msg: print(msg, file=sys.stderr))
+                    if machine_mode else print)
+    trusted = check_folder_trust(
+        ns.cwd, cfg, auto_yes=ns.yes,
+        interactive=(not machine_mode and sys.stdin.isatty()),
+        print_fn=_trust_print)
+    if not trusted:
+        cfg = apply_untrusted_config(cfg)
     try:
         system_prompt = _load_prompt_override(
             ns.system_prompt, ns.system_prompt_file, ns.cwd, "--system-prompt")
@@ -15740,7 +16142,8 @@ def main(argv=None):
                   interactive=(not ns.prompt and ns.review is None
                                and ns.automate is None
                                and not ns.run_automations
-                               and ns.rewind is None))
+                               and ns.rewind is None),
+                  trusted=trusted)
 
     def _stdout_stream(chunk):
         sys.stdout.write(chunk)
@@ -15822,15 +16225,16 @@ def main(argv=None):
         cfg.get("fallback_models"), provider,
         warn_fn=lambda msg: print("warning: %s" % msg, file=sys.stderr))
 
-    commands = load_commands(ctx.root)
-    ctx.skills = load_skills(ctx.root)
-    ctx.agents = load_agents(ctx.root)
+    commands = load_commands(ctx.root, include_project=trusted)
+    ctx.skills = load_skills(ctx.root, include_project=trusted)
+    ctx.agents = load_agents(ctx.root, include_project=trusted)
     # Plugin hooks merge onto the config hooks before SessionStart
     # fires below (issue #70); the loaders above already registered
     # plugin commands, skills and agents, namespaced by plugin.
+    # Untrusted folders get user-level plugins only (issue #86).
     apply_plugin_hooks(ctx)
     ctx.session_name = ns.resume or "last"
-    mem_name, _mem_text = load_memory(ctx.root)
+    mem_name, _mem_text = load_memory(ctx.root, include_project=trusted)
     system = build_system_prompt(ctx)
     _debug_system_prompt(system)
 

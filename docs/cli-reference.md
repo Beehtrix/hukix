@@ -23,6 +23,7 @@ nexvora doctor                                  # run the setup checkup without 
 nexvora sessions export my-session            # render a saved session as Markdown (see below)
 nexvora completions bash                      # print a bash completion script (zsh and fish also available)
 nexvora mcp login remote                      # OAuth login for a remote MCP server (nexvora mcp logout remote removes the token)
+nexvora trust                                 # show whether this folder is trusted (allow / revoke to change it)
 nexvora mcp add docs -- npx -y some-mcp-server # add a stdio MCP server to .mcp.json (list / get / remove manage entries)
 nexvora mcp list                              # list configured MCP servers and where each is defined
 nexvora plugins validate ./my-plugin          # check a plugin bundle folder (nexvora plugins list shows installed plugins)
@@ -95,6 +96,7 @@ interactive session.
 | `nexvora completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.nexvora/sessions` at completion time; it completes both `hukix` and `nexvora`. Install with `eval "$(nexvora completions bash)"` (bash), after `compinit` (zsh — or save the output as `_nexvora` on `$fpath`), or `nexvora completions fish | source` (fish — or save it to `~/.config/fish/completions/nexvora.fish`). |
 | `nexvora mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.nexvora.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.nexvora/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `nexvora mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
 | `nexvora mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
+| `nexvora trust [status\|allow\|revoke]` | `--cwd PATH` (default `.`) | Manage folder trust (see Folder trust below). `status` (default) shows whether the folder is trusted and what it would load; `allow` trusts it; `revoke` removes trust. Exit 0. |
 | `nexvora mcp add <name> -- <command...>` | `--url` `URL`, `--transport` `streamable-http`\|`sse`, `--env` `KEY=VALUE` (repeatable), `--header` `"Name: value"` (repeatable), `--timeout` `SECONDS`, `--main-config`, `--force`, `--cwd` `PATH` (default `.`) | Add an MCP server: a stdio server takes its command after `--` (e.g. `nexvora mcp add docs -- npx -y some-mcp-server`), a remote server takes `--url` `URL` (with `--transport` and `--header` for its HTTP setup). `--env` sets environment variables for a stdio server; `--timeout` sets the per-call timeout in seconds. Writes to the project `.mcp.json` by default (`--main-config` writes to `.nexvora.json` instead). Refuses a name that already exists unless `--force` is given (which also drops a shadowed entry for the same name from the other file). Exit 0 on success, 2 for a bad flag, a missing command, or a duplicate name. |
 | `nexvora mcp list` | `--json`, `--cwd` `PATH` (default `.`) | List every configured MCP server (from `.mcp.json` and `.nexvora.json`, merged) with its source file and transport. `--json` prints the merged servers and their sources as JSON. Exit 0, even when nothing is configured. |
 | `nexvora mcp get <name>` | `--cwd` `PATH` (default `.`) | Show one MCP server's entry (as stored, with the file it came from). Exit 0 on success, 2 for an unknown server. |
@@ -271,7 +273,9 @@ also listed per provider in docs/providers.md.
 | `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `NEXVORA_SMALL_MODEL` is unset. |
 | `NEXVORA_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
 | `NEXVORA_CREDENTIALS_FILE` | `~/.nexvora/credentials.json` | Where MCP OAuth tokens are stored (see `nexvora mcp login`). |
+| `NEXVORA_TRUST_FILE` | `~/.nexvora/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |
 | `NEXVORA_DEBUG` | unset | When set, retry and debug diagnostics are also written to stderr. |
+| `CI` | unset | When set, a run never prompts for folder trust: an unremembered folder runs untrusted, built-in tools only (see Folder trust below). |
 | `LOOPHALT_SCANNER` | auto-detected | Path to `loophalt.py`; the `--scanner` flag overrides it. |
 | `SHELL` | `/bin/sh` | Interactive shell started by `shell_session` when no command is given. |
 | `REELFORGE_PATH` | auto-detected | Path to `reelforge.py` for the video tool. |
@@ -438,6 +442,47 @@ into a checklist with fixes, without starting a session:
 Each failing check prints a `fix:` line with the concrete next step.
 Exit 0 when every check passes (warnings allowed); exit 1 when any
 check fails, so `nexvora doctor` can gate scripts.
+
+## Folder trust
+
+Cloning a stranger's repo and running Hukix in it used to execute that
+repo's hooks and MCP server commands without a word — arbitrary code
+execution by configuration. A project is trusted only when you say so.
+
+On the first run in a project that wants to load anything
+project-supplied, Hukix lists what would load — hooks with their
+commands (including plugin hooks), MCP servers with their commands or
+URLs (including any declared in a project `.mcp.json`), project memory
+files, project slash commands, skills, sub-agents and plugin bundles,
+and any auto-approval the project asks for (`auto_yes`, `allow_shell`,
+`permissions.json` "allow" rules, `shell_env_allowlist`) — and asks
+`Trust <folder>? [y/N]`. Answering yes remembers the folder; anything
+else runs the session untrusted: hooks, MCP servers, `auto_yes`,
+`allow_shell` and `shell_env_allowlist` are dropped from the project
+config, project memory, commands, skills, agents and plugins are not
+loaded, and `permissions.json` "allow" rules do not auto-approve
+anything (deny rules still apply). User-level commands, skills,
+agents and plugins still load. The session still works, with built-in
+tools only. A project with nothing project-supplied to load never
+prompts.
+
+Trust is remembered per directory in `~/.nexvora/trusted-folders.json`
+(mode 0600, outside the project, so a cloned repo cannot grant itself
+trust; `NEXVORA_TRUST_FILE` overrides the path). Manage it with:
+
+- `nexvora trust` — show whether the folder is trusted and what it would load.
+- `nexvora trust allow` — trust the folder.
+- `nexvora trust revoke` — remove trust for the folder.
+
+`--yes` trusts the folder for that session only and never remembers
+it. A run that cannot ask — stdin is not a terminal, `--output-format
+json` / `stream-json`, or `CI` set — stays untrusted unless the folder
+is already remembered. Detached runs (`nexvora run --detach`) cannot
+ask either, so they load project-supplied config only in an already
+trusted folder. `nexvora doctor`, `nexvora mcp login` and `nexvora
+config validate` are explicit diagnostics you run on purpose, so they
+are not gated.
+
 ## Detached background runs
 
 Long tasks (big refactors, full test-fix loops) hold the terminal

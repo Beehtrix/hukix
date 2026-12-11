@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Trusted-folder prompt before loading project config, hooks and MCP servers (fixes #86). On first run in a project that wants to load anything project-supplied — hooks, MCP servers, memory files, commands, skills, agents — Hukix lists what would load and asks whether to trust the folder. Trust is remembered per directory in `~/.nexvora/trusted-folders.json` (mode 0600, outside the project) and revocable with `nexvora trust revoke`; `nexvora trust` shows the status, `nexvora trust allow` trusts the folder. `--yes` trusts the folder for that session only, and runs that cannot ask (non-tty, machine-readable output, `CI` set, detached runs) stay untrusted unless the folder is already remembered. Untrusted projects still work with built-in tools only: hooks, MCP servers, `auto_yes` and `allow_shell` are dropped from the project config and project memory, commands, skills, agents and plugin bundles are not loaded, MCP servers declared in a project `.mcp.json` are gated the same way, `permissions.json` "allow" rules do not auto-approve anything, and `shell_env_allowlist` is dropped. 21 new selftests (758 total).
 - DeepSeek provider preset (fixes #277). `nexvora --provider deepseek`
   now resolves with only `DEEPSEEK_API_KEY` set, following the
   moonshot/groq/mistral pattern: `https://api.deepseek.com/v1` with

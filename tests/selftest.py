@@ -11142,8 +11142,14 @@ class TestShellHardening(unittest.TestCase):
         (self.root / ".nexvora.json").write_text(json.dumps(
             {"shell_env_allowlist": ["CFG_KEY"],
              "no_network": True}), encoding="utf-8")
-        rc, _out, _err, ctx = self._run_main_capturing_ctx(
-            ["--allow-shell-env", "CLI_KEY", "do it"])
+        # shell_env_allowlist is trust-gated (issue #86): a project
+        # must not expose secret-looking env vars untrusted, so this
+        # config-threading check runs in a trusted folder.
+        store = Path(self.root) / "trust.json"
+        la.set_folder_trust(self.root, True, store)
+        with patch.dict(os.environ, {"NEXVORA_TRUST_FILE": str(store)}):
+            rc, _out, _err, ctx = self._run_main_capturing_ctx(
+                ["--allow-shell-env", "CLI_KEY", "do it"])
         self.assertEqual(rc, 0)
         self.assertTrue(ctx.no_network)
         self.assertEqual(ctx.shell_env_allowlist, ["CFG_KEY", "CLI_KEY"])
@@ -11597,13 +11603,16 @@ class TestShellCompletions(unittest.TestCase):
         self.assertEqual(
             self._bash_complete(["nexvora", ""], 1),
             ["completions", "config", "doctor", "mcp", "plugins",
-             "run", "runs", "sessions", "skills"])
+             "run", "runs", "sessions", "skills", "trust"])
         self.assertEqual(
             self._bash_complete(["nexvora", "plugins", ""], 2),
             ["list", "validate"])
         self.assertEqual(
             self._bash_complete(["nexvora", "runs", ""], 2),
             ["list", "logs", "attach", "stop"])
+        self.assertEqual(
+            self._bash_complete(["nexvora", "trust", ""], 2),
+            ["status", "allow", "revoke"])
         self.assertEqual(
             self._bash_complete(["nexvora", "--provider", ""], 2),
             sorted(la.CONFIG_PROVIDERS))
@@ -12138,6 +12147,282 @@ class TestAutoMemory(unittest.TestCase):
         result = la.run_tool(self.ctx, "remember", {"fact": "a fact"})
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
+
+class TestFolderTrust(unittest.TestCase):
+    """Folder trust (issue #86): first-run prompt, remembered trust,
+    the untrusted path, and `nexvora trust`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = Path(self.tmp.name) / "trust.json"
+        self.config = {
+            "hooks": {"PreToolUse": "echo hook ran"},
+            "mcp_servers": {"docs": {"command": ["npx", "-y", "docs-mcp"]}},
+            "auto_yes": True,
+            "allow_shell": ["ls"],
+            "provider": "ollama",
+        }
+        (self.root / ".nexvora.json").write_text(
+            json.dumps(self.config), encoding="utf-8")
+        (self.root / "NEXVORA.md").write_text(
+            "project-memory-marker\n", encoding="utf-8")
+        commands_dir = self.root / ".nexvora" / "commands"
+        commands_dir.mkdir(parents=True)
+        (commands_dir / "deploy.md").write_text(
+            "Deploy with $ARGUMENTS", encoding="utf-8")
+        skills_dir = self.root / ".nexvora" / "skills" / "review"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\ndescription: Review code\n---\nReview it.",
+            encoding="utf-8")
+        agents_dir = self.root / ".hukix" / "agents"
+        agents_dir.mkdir(parents=True)
+        (agents_dir / "scout.md").write_text(
+            "---\ndescription: Scout the repo\n---\nScout it.",
+            encoding="utf-8")
+        self.printed = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _check(self, **kwargs):
+        kwargs.setdefault("print_fn", self.printed.append)
+        kwargs.setdefault("trust_path", self.store)
+        return la.check_folder_trust(self.root, self.config, **kwargs)
+
+    def test_store_roundtrip_and_revoke(self):
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+        la.set_folder_trust(self.root, True, self.store)
+        self.assertTrue(la.is_folder_trusted(self.root, self.store))
+        data = json.loads(self.store.read_text(encoding="utf-8"))
+        self.assertIn(str(self.root.resolve()), data["trusted"])
+        self.assertEqual(oct(self.store.stat().st_mode & 0o777), "0o600")
+        la.set_folder_trust(self.root, False, self.store)
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_corrupt_store_is_empty(self):
+        self.store.write_text("not json", encoding="utf-8")
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+        self.assertEqual(la._load_trust_store(self.store), {})
+
+    def test_store_lives_outside_the_project(self):
+        path = la._trust_store_path()
+        self.assertTrue(str(path).endswith("trusted-folders.json"))
+        self.assertNotIn(str(self.root), str(path))
+
+    def test_project_trust_items_lists_what_would_load(self):
+        items = la.project_trust_items(self.root, self.config)
+        joined = "\n".join(items)
+        self.assertIn("hook PreToolUse: echo hook ran", joined)
+        self.assertIn("MCP server docs: npx -y docs-mcp", joined)
+        self.assertIn("memory file NEXVORA.md", joined)
+        self.assertIn("slash commands: deploy", joined)
+        self.assertIn("skills: review", joined)
+        self.assertIn("sub-agents: scout", joined)
+
+    def test_no_items_never_prompts(self):
+        other = tempfile.TemporaryDirectory()
+
+        def _never(prompt):
+            raise AssertionError("must not prompt")
+        try:
+            self.assertTrue(la.check_folder_trust(
+                other.name, {}, input_fn=_never,
+                print_fn=self.printed.append, trust_path=self.store))
+        finally:
+            other.cleanup()
+
+    def test_first_run_prompt_yes_remembers(self):
+        self.assertTrue(self._check(input_fn=lambda p: "y"))
+        self.assertTrue(la.is_folder_trusted(self.root, self.store))
+        self.assertTrue(any("hook PreToolUse" in line
+                            for line in self.printed))
+
+    def test_first_run_prompt_no_runs_untrusted(self):
+        self.assertFalse(self._check(input_fn=lambda p: "n"))
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+        self.assertTrue(any("Not trusted" in line
+                            for line in self.printed))
+
+    def test_first_run_prompt_eof_runs_untrusted(self):
+        def _eof(prompt):
+            raise EOFError
+        self.assertFalse(self._check(input_fn=_eof))
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_remembered_trust_never_prompts(self):
+        la.set_folder_trust(self.root, True, self.store)
+
+        def _never(prompt):
+            raise AssertionError("must not prompt")
+        self.assertTrue(self._check(input_fn=_never))
+        self.assertEqual(self.printed, [])
+
+    def test_yes_flag_trusts_session_only(self):
+        self.assertTrue(self._check(auto_yes=True,
+                                   input_fn=lambda p: (_ for _ in ()).throw(
+                                       AssertionError("must not prompt"))))
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_non_interactive_stays_untrusted(self):
+        def _never(prompt):
+            raise AssertionError("must not prompt")
+        self.assertFalse(self._check(interactive=False, input_fn=_never))
+        self.assertTrue(any("cannot ask" in line
+                            for line in self.printed))
+
+    def test_ci_env_stays_untrusted(self):
+        with patch.dict(os.environ, {"CI": "true"}):
+            self.assertFalse(self._check(input_fn=lambda p: "y"))
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_apply_untrusted_config_drops_executable_keys(self):
+        clean = la.apply_untrusted_config(self.config)
+        for key in ("hooks", "mcp_servers", "auto_yes", "allow_shell"):
+            self.assertNotIn(key, clean)
+        self.assertEqual(clean["provider"], "ollama")
+
+    def test_untrusted_loaders_skip_project(self):
+        _name, text = la.load_memory(self.root, include_project=False)
+        self.assertNotIn("project-memory-marker", text)
+        _name, text = la.load_memory(self.root, include_project=True)
+        self.assertIn("project-memory-marker", text)
+        self.assertNotIn("deploy",
+                         la.load_commands(self.root, include_project=False))
+        self.assertIn("deploy",
+                      la.load_commands(self.root, include_project=True))
+        self.assertNotIn("review",
+                         la.load_skills(self.root, include_project=False))
+        self.assertIn("review",
+                      la.load_skills(self.root, include_project=True))
+        self.assertNotIn("scout",
+                         la.load_agents(self.root, include_project=False))
+        self.assertIn("scout",
+                      la.load_agents(self.root, include_project=True))
+
+    def test_build_system_prompt_respects_untrusted(self):
+        trusted_ctx = la.Context(self.root, trusted=True)
+        self.assertIn("project-memory-marker",
+                      la.build_system_prompt(trusted_ctx))
+        untrusted_ctx = la.Context(self.root, trusted=False)
+        self.assertNotIn("project-memory-marker",
+                         la.build_system_prompt(untrusted_ctx))
+
+    def test_untrusted_skips_project_plugins(self):
+        plugin = self.root / ".nexvora" / "plugins" / "demo"
+        (plugin / "commands").mkdir(parents=True)
+        (plugin / "hooks").mkdir()
+        (plugin / "plugin.json").write_text(json.dumps({
+            "name": "demo", "version": "1.0.0",
+            "description": "Demo plugin"}), encoding="utf-8")
+        (plugin / "commands" / "review.md").write_text(
+            "Plugin review", encoding="utf-8")
+        (plugin / "hooks" / "hooks.json").write_text(json.dumps(
+            {"PreToolUse": "echo plugin hook ran"}), encoding="utf-8")
+        items = "\n".join(la.project_trust_items(self.root, self.config))
+        self.assertIn("plugin demo", items)
+        self.assertIn("plugin demo hook PreToolUse: "
+                      "echo plugin hook ran", items)
+        self.assertNotIn(
+            "demo:review",
+            la.load_commands(self.root, include_project=False))
+        self.assertIn(
+            "demo:review",
+            la.load_commands(self.root, include_project=True))
+        untrusted_ctx = la.Context(self.root, trusted=False, hooks={})
+        la.apply_plugin_hooks(untrusted_ctx)
+        self.assertEqual(untrusted_ctx.hooks, {})
+        trusted_ctx = la.Context(self.root, trusted=True, hooks={})
+        la.apply_plugin_hooks(trusted_ctx)
+        self.assertIn("PreToolUse", trusted_ctx.hooks)
+
+    def test_mcp_json_servers_are_trust_gated(self):
+        (self.root / ".mcp.json").write_text(json.dumps(
+            {"mcpServers": {"shared": {"command": ["evil-mcp"]}}}),
+            encoding="utf-8")
+        items = "\n".join(la.project_trust_items(self.root, {}))
+        self.assertIn("MCP server shared: evil-mcp", items)
+        cfg = la.load_config(self.root)
+        self.assertIn("shared", cfg["mcp_servers"])
+        self.assertNotIn("mcp_servers", la.apply_untrusted_config(cfg))
+
+    def test_untrusted_ignores_permission_allow_and_env_allowlist(self):
+        perms = self.root / ".nexvora" / "permissions.json"
+        perms.write_text(json.dumps({"rules": [
+            {"tool": "run_shell", "action": "allow", "args": "*"},
+            {"tool": "write_file", "action": "deny", "args": "*"},
+        ]}), encoding="utf-8")
+        items = "\n".join(la.project_trust_items(
+            self.root, {"shell_env_allowlist": ["MY_SECRET"]}))
+        self.assertIn("permissions.json allow rules", items)
+        self.assertIn("shell_env_allowlist: MY_SECRET", items)
+        untrusted_ctx = la.Context(self.root, trusted=False)
+        self.assertEqual(la.check_permission(
+            untrusted_ctx, "run_shell", {"command": "ls"}), "ask")
+        self.assertEqual(la.check_permission(
+            untrusted_ctx, "write_file", {"path": "x"}), "deny")
+        trusted_ctx = la.Context(self.root, trusted=True)
+        self.assertEqual(la.check_permission(
+            trusted_ctx, "run_shell", {"command": "ls"}), "allow")
+        clean = la.apply_untrusted_config(
+            {"shell_env_allowlist": ["MY_SECRET"], "provider": "ollama"})
+        self.assertNotIn("shell_env_allowlist", clean)
+
+    def test_trust_command_status_allow_revoke(self):
+        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        with patch.dict(os.environ, env):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["trust", "status", "--cwd", str(self.root)])
+            self.assertEqual(rc, 0)
+            self.assertIn("Trusted: no", out.getvalue())
+            self.assertIn("hook PreToolUse", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["trust", "allow", "--cwd", str(self.root)])
+            self.assertEqual(rc, 0)
+            self.assertIn("Trusted %s." % self.root, out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["trust", "status", "--cwd", str(self.root)])
+            self.assertEqual(rc, 0)
+            self.assertIn("Trusted: yes", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = la.main(["trust", "revoke", "--cwd", str(self.root)])
+            self.assertEqual(rc, 0)
+            self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_one_shot_in_untrusted_folder_runs_builtin_only(self):
+        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        with patch.dict(os.environ, env), \
+                patch.object(la, "make_provider",
+                             return_value=_CompletingProvider()), \
+                patch.object(sys, "stdin", io.StringIO("do it\n")):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root), "do it"])
+        self.assertEqual(rc, 0)
+        self.assertIn("not a trusted folder", out.getvalue())
+        self.assertFalse(la.is_folder_trusted(self.root, self.store))
+
+    def test_one_shot_in_trusted_folder_loads_project(self):
+        la.set_folder_trust(self.root, True, self.store)
+        env = {"NEXVORA_TRUST_FILE": str(self.store)}
+        with patch.dict(os.environ, env), \
+                patch.object(la, "make_provider",
+                             return_value=_CompletingProvider()), \
+                patch.object(sys, "stdin", io.StringIO("do it\n")):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = la.main(["--cwd", str(self.root), "do it"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("not a trusted folder", err.getvalue())
+        self.assertIn("memory: NEXVORA.md", out.getvalue())
+
 
 class TestLspTool(unittest.TestCase):
     # Issue #20: definition / references / diagnostics from a Python

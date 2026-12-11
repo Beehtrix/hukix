@@ -6,37 +6,20 @@
 // open it, review the current diff, or start a one-prompt build.
 
 const vscode = require("vscode");
-
-function shellQuote(text) {
-  if (process.platform === "win32") {
-    return "'" + text.replace(/'/g, "''") + "'";
-  }
-  return "'" + text.replace(/'/g, "'\\''") + "'";
-}
+const { launchArgs, shellQuote } = require("./helpers");
 
 function workspaceCwd() {
   const folders = vscode.workspace.workspaceFolders;
   return folders && folders.length ? folders[0].uri.fsPath : undefined;
 }
 
-function baseArgs() {
-  const cfg = vscode.workspace.getConfiguration("nexvora");
-  const args = [];
-  const provider = cfg.get("provider");
-  const model = cfg.get("model");
-  if (provider) args.push("--provider", provider);
-  if (model) args.push("--model", model);
-  return args;
-}
-
 function launch(extraArgs, name) {
   const cfg = vscode.workspace.getConfiguration("nexvora");
-  const command = cfg.get("command") || "nexvora";
   const terminal = vscode.window.createTerminal({
     name: name || "Nexvora",
     cwd: workspaceCwd(),
   });
-  const parts = [command].concat(baseArgs(), extraArgs || []);
+  const parts = launchArgs(cfg.get("command"), cfg, extraArgs || []);
   terminal.sendText(parts.join(" "));
   terminal.show();
   return terminal;

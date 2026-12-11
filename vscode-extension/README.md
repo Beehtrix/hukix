@@ -29,3 +29,12 @@ REPL already work exactly as designed.
 Copy this folder into your VS Code extensions directory
 (`~/.vscode/extensions/loophalt.nexvora-0.1.0/`) and reload the window,
 or package it with `vsce package` and install the `.vsix`.
+
+## Tests
+
+The extension's quoting and launch-argument helpers use Node's built-in test runner and need no
+dependencies:
+
+```console
+$ npm test
+```

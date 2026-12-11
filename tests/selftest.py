@@ -7308,6 +7308,124 @@ class TestProviderErrors(unittest.TestCase):
         self.assertIn("/compact", str(ctx_err.exception))
 
 
+class TestProviderFallback(unittest.TestCase):
+    # Issue #15: a fallback chain in config (ordered model list).
+    # The classifier, retry backoff and compact-and-retry already exist;
+    # these tests cover the missing piece — falling back to the next
+    # configured model on rate-limit / transient failures, never on auth.
+
+    class _FailingProvider:
+        name = "mock-fail"
+        model = "mock-model"
+        api_key = None
+
+        def __init__(self, kind):
+            self.kind = kind
+            self.calls = 0
+
+        def chat(self, system, messages):
+            self.calls += 1
+            raise la.ProviderError(self.kind, "simulated %s" % self.kind)
+
+    def test_parse_fallback_models(self):
+        class Primary:
+            name = "openai"
+        self.assertEqual(
+            la._parse_fallback_models(
+                ["openai:gpt-4.1-mini", "qwen2.5-coder", "  ",
+                 "gemini:gemini-3-flash-preview"],
+                Primary()),
+            [("openai", "gpt-4.1-mini"), ("openai", "qwen2.5-coder"),
+             ("gemini", "gemini-3-flash-preview")])
+
+    def test_fallback_chain_skips_unconstructible(self):
+        # Anthropic needs a key that is not set here; ollama needs none.
+        class Primary:
+            name = "openai"
+        warnings = []
+        with patch.dict(os.environ):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            chain = la._fallback_providers(
+                ["anthropic:claude-sonnet-4-5", "ollama:qwen2.5-coder"],
+                Primary(), warn_fn=warnings.append)
+        self.assertEqual([p.name for p in chain], ["ollama"])
+        self.assertEqual(chain[0].model, "qwen2.5-coder")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("anthropic:claude-sonnet-4-5", warnings[0])
+
+    def _turn_with_fallback(self, primary_kind, fallback_script):
+        tmp = tempfile.mkdtemp()
+        try:
+            printed = []
+            ctx = la.Context(tmp, print_fn=printed.append)
+            primary = self._FailingProvider(primary_kind)
+            fallback = ScriptedProvider(fallback_script)
+            ctx.fallback_providers = [fallback]
+            final = la.agent_turn(primary, ctx, [], "hi", system="sys")
+            return primary, fallback, printed, ctx, final
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_falls_back_on_rate_limit(self):
+        primary, fallback, printed, ctx, final = self._turn_with_fallback(
+            "rate-limit",
+            [{"text": "done via fallback", "tool_calls": [], "usage": {}}])
+        self.assertEqual(final, "done via fallback")
+        self.assertEqual(primary.calls, 1)
+        self.assertEqual(fallback.calls, 1)
+        self.assertIs(ctx.provider, fallback)
+        self.assertTrue(any("falling back to mock/" in p for p in printed),
+                        printed)
+
+    def test_never_falls_back_on_auth(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            printed = []
+            ctx = la.Context(tmp, print_fn=printed.append)
+            primary = self._FailingProvider("auth")
+            fallback = ScriptedProvider(
+                [{"text": "must not run", "tool_calls": [], "usage": {}}])
+            ctx.fallback_providers = [fallback]
+            with self.assertRaises(la.ProviderError) as err:
+                la.agent_turn(primary, ctx, [], "hi", system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(err.exception.kind, "auth")
+        self.assertEqual(fallback.calls, 0)
+        self.assertFalse(any("falling back" in p for p in printed), printed)
+
+    def test_fallback_exhausted_raises(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, print_fn=lambda s: None)
+            primary = self._FailingProvider("rate-limit")
+            fallback = self._FailingProvider("rate-limit")
+            ctx.fallback_providers = [fallback]
+            with self.assertRaises(la.ProviderError) as err:
+                la.agent_turn(primary, ctx, [], "hi", system="sys")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(err.exception.kind, "rate-limit")
+        self.assertEqual(primary.calls, 1)
+        self.assertEqual(fallback.calls, 1)
+
+    def test_config_validation_accepts_fallback_models(self):
+        warnings, errors = la.validate_config_data(
+            {"fallback_models": ["openai:gpt-4.1-mini", "qwen2.5-coder"]})
+        self.assertEqual(warnings, [])
+        self.assertEqual(errors, [])
+
+    def test_config_validation_rejects_bad_fallback_models(self):
+        _w, errors = la.validate_config_data(
+            {"fallback_models": "openai:gpt-4.1-mini"})
+        self.assertTrue(errors)
+        _w, errors = la.validate_config_data(
+            {"fallback_models": ["nosuchprovider:model-x"]})
+        self.assertTrue(errors)
+        _w, errors = la.validate_config_data({"fallback_models": ["  "]})
+        self.assertTrue(errors)
+
+
 class TestDebugLogging(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

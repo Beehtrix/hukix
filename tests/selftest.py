@@ -415,6 +415,37 @@ class ToolTest(unittest.TestCase):
         self.assertIn("keep.py", out)
         self.assertNotIn("junk.js", out)
 
+    def test_repo_digest_packs_and_skips(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "src/app.py", "content": "print('hi')\n"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "README.md", "content": "# Demo\n"})
+        (self.root / ".env").write_text("SECRET=1\n")
+        (self.root / "logo.png").write_bytes(b"\x89PNG\x00\x01")
+        out = la.run_tool(self.ctx, "repo_digest", {})
+        self.assertIn("Repository digest", out)
+        self.assertIn("FILE: src/app.py", out)
+        self.assertIn("print('hi')", out)
+        self.assertIn("FILE: README.md", out)
+        self.assertNotIn("SECRET=1", out)
+        self.assertIn(".env (secret-looking)", out)
+        self.assertIn("logo.png (binary)", out)
+        self.assertIn("tokens", out)
+        self.assertIn("repo_digest", la.READ_ONLY_TOOLS)
+
+    def test_repo_digest_budget_omits_and_pattern_filters(self):
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.py", "content": "x" * 900})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.md", "content": "y" * 900})
+        out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 1000})
+        self.assertIn("Omitted", out)
+        out = la.run_tool(self.ctx, "repo_digest", {"pattern": "*.py"})
+        self.assertIn("FILE: a.py", out)
+        self.assertNotIn("FILE: b.md", out)
+        out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 10})
+        self.assertIn("at least 1000", out)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,

@@ -385,6 +385,23 @@ TOOL_SPECS = [
         "required": [],
     },
     {
+        "name": "repo_digest",
+        "description": ("Pack a project directory into one prompt-ready text digest: a summary "
+                        "(file count, bytes, estimated tokens), the directory tree, then each "
+                        "text file's contents under a clear delimiter. Respects .gitignore, "
+                        "skips binary files and secret-looking files (.env, *.pem, *.key), and "
+                        "stops at max_chars naming the files it left out. Use it to load a "
+                        "whole small project or one subdirectory into context in a single call "
+                        "instead of many read_file calls; for large repos pass a narrower path "
+                        "or a glob pattern."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root"},
+            "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
+            "max_chars": {"type": "integer", "description": "Character budget for file contents (default 60000)"},
+        },
+        "required": [],
+    },
+    {
         "name": "grep",
         "description": "Search the project for a regular expression. Returns matching lines as path:line: text, capped at 200 matches.",
         "properties": {
@@ -2166,6 +2183,95 @@ def tool_list_files(ctx, path=".", pattern=None, include_ignored=False):
         out = out[:_LIST_FILES_CAP]
         out.append("... [listing capped at %d files]" % _LIST_FILES_CAP)
     return "\n".join(out) or "(no files)"
+
+
+_DIGEST_SECRET_NAMES = {".env", "credentials", "credentials.json", "id_rsa",
+                        "id_ed25519", ".netrc", ".npmrc", ".pypirc"}
+_DIGEST_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_DIGEST_BINARY_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip",
+    ".gz", ".tar", ".xz", ".bz2", ".7z", ".exe", ".dll", ".so", ".dylib",
+    ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".mov", ".wav",
+    ".db", ".sqlite", ".pyc", ".class", ".jar", ".bin", ".dat")
+_DIGEST_DEFAULT_MAX_CHARS = 60000
+
+
+def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None):
+    """Pack a directory into one prompt-ready text digest.
+
+    Summary + tree + delimited file contents, in that order, so a reader
+    (human or model) knows the size before the bulk. `.gitignore` is
+    respected, binary and secret-looking files are skipped and named,
+    and the character budget stops content cleanly with the omitted
+    files listed instead of truncating mid-file silently.
+    """
+    base = _resolve(ctx, path)
+    if not base.is_dir():
+        raise ToolError("not a directory: %s" % path)
+    try:
+        budget = int(max_chars) if max_chars else _DIGEST_DEFAULT_MAX_CHARS
+    except (TypeError, ValueError):
+        raise ToolError("max_chars must be an integer")
+    if budget < 1000:
+        raise ToolError("max_chars must be at least 1000")
+    listing = tool_list_files(ctx, path=path, pattern=pattern)
+    rels = [ln for ln in listing.splitlines()
+            if ln and not ln.startswith("... [listing capped")]
+    capped = listing != "\n".join(rels) and "(no files)" not in listing
+    included, skipped, omitted = [], [], []
+    total_bytes = 0
+    used = 0
+    for rel in rels:
+        name = rel.rsplit("/", 1)[-1].lower()
+        if (name in _DIGEST_SECRET_NAMES or name.startswith(".env.")
+                or name.endswith(_DIGEST_SECRET_SUFFIXES)):
+            skipped.append("%s (secret-looking)" % rel)
+            continue
+        if name.endswith(_DIGEST_BINARY_SUFFIXES):
+            skipped.append("%s (binary)" % rel)
+            continue
+        f = ctx.root / rel
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            skipped.append("%s (unreadable)" % rel)
+            continue
+        if b"\x00" in raw[:8192]:
+            skipped.append("%s (binary)" % rel)
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        if used + len(text) > budget:
+            omitted.append(rel)
+            continue
+        used += len(text)
+        total_bytes += len(raw)
+        included.append((rel, text))
+    est_tokens = used // 4
+    lines = [
+        "Repository digest: %s" % (path or "."),
+        "Files included: %d of %d listed" % (len(included), len(rels)),
+        "Content: %d bytes, ~%d tokens (chars/4 estimate)"
+        % (total_bytes, est_tokens),
+    ]
+    if capped:
+        lines.append("Note: file listing hit its cap; narrow path/pattern "
+                     "for the rest.")
+    if skipped:
+        lines.append("Skipped: %s" % ", ".join(skipped))
+    if omitted:
+        lines.append("Omitted (over the %d-char budget): %s"
+                     % (budget, ", ".join(omitted)))
+    lines.append("")
+    lines.append("Directory tree:")
+    for rel, _ in included:
+        lines.append("  " + rel)
+    for rel, text in included:
+        lines.append("")
+        lines.append("=" * 60)
+        lines.append("FILE: %s" % rel)
+        lines.append("=" * 60)
+        lines.append(text.rstrip("\n"))
+    return "\n".join(lines)
 
 
 def _check_grep_pattern(pattern):
@@ -5967,6 +6073,7 @@ TOOL_FUNCS = {
     "move_file": tool_move_file,
     "remember": tool_remember,
     "list_files": tool_list_files,
+    "repo_digest": tool_repo_digest,
     "grep": tool_grep,
     "search_code": tool_search_code,
     "lsp": tool_lsp,
@@ -6007,7 +6114,7 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "grep",
+    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
 })

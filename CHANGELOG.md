@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- New read-only `repo_digest` tool: packs a project directory (or one
+  subdirectory, optionally glob-filtered) into a single prompt-ready
+  text digest — summary with file count, bytes and estimated tokens,
+  the directory tree, then each text file under a clear delimiter.
+  Respects `.gitignore`, skips binary and secret-looking files
+  (`.env`, `*.pem`, `*.key`, credentials) and names what it skipped,
+  and honours a `max_chars` budget by listing omitted files instead
+  of truncating silently. Pattern learned from gitingest (MIT);
+  implementation is Hukix's own. Follow-ups filed as #297 (architecture
+  diagram), #298 (setup manual), #299 (repo wiki), #300 (remote
+  digest by URL). 2 new selftests.
 - Renamed Nexvora to Hukix everywhere: `hukix` command, `hukix.py`, `.hukix/` project folder, `HUKIX.md`, `HUKIX_*` env vars, docs and VS Code extension.
 
 - Trusted-folder prompt before loading project config, hooks and MCP servers (fixes #86). On first run in a project that wants to load anything project-supplied — hooks, MCP servers, memory files, commands, skills, agents — Hukix lists what would load and asks whether to trust the folder. Trust is remembered per directory in `~/.hukix/trusted-folders.json` (mode 0600, outside the project) and revocable with `hukix trust revoke`; `hukix trust` shows the status, `hukix trust allow` trusts the folder. `--yes` trusts the folder for that session only, and runs that cannot ask (non-tty, machine-readable output, `CI` set, detached runs) stay untrusted unless the folder is already remembered. Untrusted projects still work with built-in tools only: hooks, MCP servers, `auto_yes` and `allow_shell` are dropped from the project config and project memory, commands, skills, agents and plugin bundles are not loaded, MCP servers declared in a project `.mcp.json` are gated the same way, `permissions.json` "allow" rules do not auto-approve anything, and `shell_env_allowlist` is dropped. 21 new selftests (758 total).

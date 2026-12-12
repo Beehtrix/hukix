@@ -396,6 +396,9 @@ TOOL_SPECS = [
                         "or a glob pattern."),
         "properties": {
             "path": {"type": "string", "description": "Directory relative to the project root"},
+            "url": {"type": "string", "description": ("Digest a remote repository instead: github.com/owner/repo, "
+                                                      "with an optional /tree/<branch>/<subdir>. Shallow-cloned to a "
+                                                      "temp dir that is always removed again")},
             "pattern": {"type": "string", "description": "Glob pattern matched against project-relative paths, e.g. src/**/*.py"},
             "max_chars": {"type": "integer", "description": "Character budget for file contents (default 60000)"},
         },
@@ -2196,7 +2199,87 @@ _DIGEST_BINARY_SUFFIXES = (
 _DIGEST_DEFAULT_MAX_CHARS = 60000
 
 
-def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None):
+_DIGEST_URL_MAX_BYTES = 200 * 1024 * 1024
+
+
+def _digest_url_parts(url):
+    """(clone_url, branch, subdir) for a github.com or file:// URL."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "file":
+        local = Path(urllib.parse.unquote(parsed.path))
+        if not str(local).strip("/"):
+            raise ToolError("file:// URL has no path")
+        return str(local), None, None
+    host = (parsed.netloc or "").lower()
+    if (parsed.scheme not in ("https", "http")
+            or host not in ("github.com", "www.github.com")):
+        raise ToolError("only github.com URLs are supported, got %s" % url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 2:
+        raise ToolError("expected https://github.com/owner/repo, got %s" % url)
+    owner, repo = parts[0], parts[1]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    branch = subdir = None
+    if len(parts) >= 3:
+        if parts[2] not in ("tree", "blob") or len(parts) < 4:
+            raise ToolError("expected /tree/<branch>/<subdir> after the repo, "
+                            "got %s" % url)
+        branch = parts[3]
+        subdir = "/".join(parts[4:]) or None
+    return "https://github.com/%s/%s.git" % (owner, repo), branch, subdir
+
+
+def _tree_bytes(root):
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
+    return total
+
+
+def _digest_remote(ctx, url, pattern, max_chars):
+    """Shallow-clone url to a temp dir and digest it with the local path."""
+    clone_url, branch, subdir = _digest_url_parts(url)
+    tmpdir = Path(tempfile.mkdtemp(prefix="hukix-digest-"))
+    try:
+        target = tmpdir / "repo"
+        cmd = ["git", "clone", "--depth", "1", "--quiet"]
+        if branch:
+            cmd += ["--branch", branch]
+        cmd += [clone_url, str(target)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=180)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ToolError("clone failed: %s" % exc)
+        if proc.returncode != 0:
+            lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise ToolError("clone failed: %s"
+                            % (lines[-1] if lines
+                               else "git exited %d" % proc.returncode))
+        size = _tree_bytes(target)
+        if size > _DIGEST_URL_MAX_BYTES:
+            raise ToolError("repository is %d bytes, over the %d byte cap for "
+                            "remote digests" % (size, _DIGEST_URL_MAX_BYTES))
+        base = target / subdir if subdir else target
+        if not base.is_dir():
+            raise ToolError("no such directory in the repository: %s" % subdir)
+        # A fresh context rooted at the clone: the local digest then runs
+        # exactly as it does for a project, .gitignore and all.
+        sub_ctx = Context(root=str(base), trusted=False)
+        digest = tool_repo_digest(sub_ctx, path=".", pattern=pattern,
+                                  max_chars=max_chars)
+        return digest.replace("Repository digest: .",
+                              "Repository digest: %s" % url, 1)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None, url=None):
     """Pack a directory into one prompt-ready text digest.
 
     Summary + tree + delimited file contents, in that order, so a reader
@@ -2205,6 +2288,10 @@ def tool_repo_digest(ctx, path=".", pattern=None, max_chars=None):
     and the character budget stops content cleanly with the omitted
     files listed instead of truncating mid-file silently.
     """
+    if url:
+        if path not in (None, "", ".", "./"):
+            raise ToolError("pass path or url, not both")
+        return _digest_remote(ctx, url, pattern, max_chars)
     base = _resolve(ctx, path)
     if not base.is_dir():
         raise ToolError("not a directory: %s" % path)

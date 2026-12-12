@@ -446,6 +446,51 @@ class ToolTest(unittest.TestCase):
         out = la.run_tool(self.ctx, "repo_digest", {"max_chars": 10})
         self.assertIn("at least 1000", out)
 
+    def test_repo_digest_remote_url(self):
+        work = Path(tempfile.mkdtemp(prefix="hukix-selftest-src-"))
+        try:
+            src = work / "repo"
+            (src / "src").mkdir(parents=True)
+            (src / "src" / "app.py").write_text("print('hi')\n")
+            (src / "README.md").write_text("# Demo\n")
+            (src / ".env").write_text("SECRET=1\n")
+            git = lambda *a: subprocess.run(["git", *a], check=True,
+                                            capture_output=True)
+            git("init", "-q", "-b", "main", str(src))
+            git("-C", str(src), "add", "-A")
+            git("-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                "commit", "-qm", "init")
+            bare = work / "repo.git"
+            git("clone", "-q", "--bare", str(src), str(bare))
+            url = bare.as_uri()
+
+            before = set(Path(tempfile.gettempdir()).glob("hukix-digest-*"))
+            out = la.run_tool(self.ctx, "repo_digest", {"url": url})
+            self.assertIn("FILE: src/app.py", out)
+            self.assertIn("print('hi')", out)
+            self.assertIn("FILE: README.md", out)
+            self.assertNotIn("SECRET=1", out)
+            self.assertIn(".env (secret-looking)", out)
+            self.assertIn(url, out)
+            # The temp clone is gone again, and the project root is untouched.
+            self.assertEqual(set(Path(tempfile.gettempdir()).glob("hukix-digest-*")), before)
+            self.assertNotIn("src/app.py", la.run_tool(self.ctx, "list_files", {}))
+
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": url, "path": "src"})
+            self.assertIn("pass path or url, not both", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://example.com/a/b"})
+            self.assertIn("only github.com", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://github.com/only-one"})
+            self.assertIn("owner/repo", out)
+            out = la.run_tool(self.ctx, "repo_digest",
+                              {"url": "https://github.com/o/r/tree/main/nope"})
+            self.assertEqual(len(la.READ_ONLY_TOOLS & {"repo_digest"}), 1)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def test_shell_declined_without_approval(self):
         answers = iter(["n"])
         ctx = la.Context(self.root, auto_yes=False,

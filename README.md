@@ -75,7 +75,7 @@ a session, bare `/model` lists the models the local runtime reports
 switches to one of them.
 
 Anthropic and OpenAI are only two of the providers — Gemini,
-Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek and Cerebras are built in too, plus
+Moonshot (Kimi), Groq, OpenRouter, Mistral, DeepSeek, Cerebras and IteraCompute are built in too, plus
 the four local presets above and any OpenAI-compatible endpoint via
 `OPENAI_BASE_URL`. The full
 per-provider setup guides — where to get a key, which env vars each
@@ -381,7 +381,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 792 tests, no network or API key —
+python3 -m unittest tests.selftest   # 793 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

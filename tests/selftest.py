@@ -8523,6 +8523,36 @@ class TestCerebrasProvider(unittest.TestCase):
         self.assertEqual(prov.name, "cerebras")
 
 
+class TestIteraComputeProvider(unittest.TestCase):
+    # Issue #251: opt-in IteraCompute preset, never auto-detected.
+    def test_make_provider_iteracompute(self):
+        saved = dict(os.environ)
+        try:
+            for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+                        "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                        "HUKIX_PROVIDER", "LOOPHALT_AGENT_PROVIDER",
+                        "ITERACOMPUTE_API_KEY"):
+                os.environ.pop(var, None)
+            with patch.object(la, "_connector_key", return_value=None):
+                with self.assertRaises(la.ToolError) as caught:
+                    la.make_provider("iteracompute")
+            self.assertIn("ITERACOMPUTE_API_KEY is not set",
+                          str(caught.exception))
+            os.environ["ITERACOMPUTE_API_KEY"] = "k"
+            # The key alone never auto-detects the preset.
+            with self.assertRaises(la.ToolError) as caught:
+                la.make_provider()
+            self.assertIn("no provider available", str(caught.exception))
+            prov = la.make_provider("iteracompute")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url, "https://api.iteracompute.com/v1")
+        self.assertEqual(prov.model, "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(prov.name, "iteracompute")
+
+
 class TestLocalProviderPresets(unittest.TestCase):
     # Issue #32: lmstudio / llamacpp / vllm / ollama presets. No
     # network: env is patched and urlopen / list_local_models stubbed.
@@ -8742,6 +8772,8 @@ class TestProviderGuides(unittest.TestCase):
         "mistral": ("MISTRAL_API_KEY", "codestral-latest"),
         "deepseek": ("DEEPSEEK_API_KEY", "deepseek-chat"),
         "cerebras": ("CEREBRAS_API_KEY", "gpt-oss-120b"),
+        "iteracompute": ("ITERACOMPUTE_API_KEY",
+                         "deepseek/deepseek-v4.1-flash"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
         "llamacpp": (None, "local-model"),

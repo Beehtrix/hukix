@@ -9282,7 +9282,7 @@ class OpenAIProvider:
         """A provider of the same kind talking to another model (issue #12).
 
         Keeps the endpoint, the preset name (moonshot, groq, openrouter,
-        mistral, deepseek, cerebras, or a local runtime) and the local context budget, so a
+        mistral, deepseek, cerebras, iteracompute, or a local runtime) and the local context budget, so a
         cheap-model clone behaves exactly like the original except for
         the model id. The original provider is untouched.
         """
@@ -10032,6 +10032,23 @@ def make_provider(provider_name=None, model=None):
         prov = OpenAIProvider(key, model or _model_env() or "gpt-oss-120b",
                               "https://api.cerebras.ai/v1")
         prov.name = "cerebras"
+        return prov
+    if provider_name == "iteracompute":
+        # IteraCompute — a pay-as-you-go multi-model gateway with an
+        # OpenAI-compatible API on its own host (issue #251). Opt-in
+        # only: like the other hosted presets it is never
+        # auto-detected from ITERACOMPUTE_API_KEY alone. The default
+        # model is the gateway catalogue example from the issue;
+        # pick any other catalogue id with --model.
+        key = os.environ.get("ITERACOMPUTE_API_KEY")
+        if not key:
+            key = _connector_key("custom.iteracompute")
+        if not key:
+            raise ToolError("ITERACOMPUTE_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env()
+                              or "deepseek/deepseek-v4.1-flash",
+                              "https://api.iteracompute.com/v1")
+        prov.name = "iteracompute"
         return prov
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
@@ -13721,7 +13738,7 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
                     "moonshot", "groq", "openrouter", "mistral", "deepseek",
-                    "cerebras"}
+                    "cerebras", "iteracompute"}
 
 
 def _config_value_summary(value):
@@ -14720,6 +14737,7 @@ PROVIDER_KEY_ENVS = {
     "mistral": ("MISTRAL_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "cerebras": ("CEREBRAS_API_KEY",),
+    "iteracompute": ("ITERACOMPUTE_API_KEY",),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),

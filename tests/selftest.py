@@ -3743,6 +3743,95 @@ class TestSessionExport(unittest.TestCase):
         self.assertTrue(result)
         self.assertIn("No such saved session.", out.getvalue())
 
+    def test_render_todos_task_list(self):
+        # Issue #395: a payload carrying the saved todo plan renders
+        # it as a task list; unknown statuses read as pending and
+        # malformed entries are skipped, not crashed on.
+        payload = self._fixture()
+        payload["todos"] = [
+            {"text": "plan it", "status": "done"},
+            {"text": "build it", "status": "in_progress"},
+            {"text": "ship it", "status": "pending"},
+            {"text": "mystery", "status": "weird"},
+            {"no_text": True},
+            42,
+        ]
+        text = la.render_session_markdown(payload, name="work")
+        self.assertIn("## Todos", text)
+        self.assertIn("- [x] plan it", text)
+        self.assertIn("- [ ] build it (in progress)", text)
+        self.assertIn("- [ ] ship it", text)
+        self.assertIn("- [ ] mystery", text)
+        # The task list sits between the header and the conversation.
+        self.assertLess(text.index("## Todos"), text.index("## User"))
+        # No todos recorded: no section (old sessions unchanged).
+        self.assertNotIn("## Todos",
+                         la.render_session_markdown(self._fixture()))
+
+    def test_render_structured_content_and_image_placeholders(self):
+        # Issue #395: list content blocks render as readable text,
+        # and image payloads (block or attached tool image) become
+        # placeholders naming the media type, never the payload.
+        payload = {"messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "hello list"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png",
+                    "data": "BLOCKPAYLOAD123"}},
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "plain reply"}]},
+            {"role": "tool", "name": "view_image",
+             "content": "saw the image",
+             "image": {"media_type": "image/webp",
+                       "data": "TOOLPAYLOAD456"}},
+        ]}
+        text = la.render_session_markdown(payload, name="blocks")
+        self.assertIn("hello list", text)
+        self.assertIn("plain reply", text)
+        self.assertIn("[image: image/png]", text)
+        self.assertIn("[image: image/webp]", text)
+        self.assertNotIn("BLOCKPAYLOAD123", text)
+        self.assertNotIn("TOOLPAYLOAD456", text)
+        self.assertNotIn('"type": "text"', text)
+
+    def test_cli_export_output_dirs_and_unwritable(self):
+        # Issue #395: --output creates missing parent directories,
+        # and an unwritable target is a clean exit 2, not a traceback.
+        la.save_session("work", self._fixture()["messages"],
+                        root=self.root)
+        nested = self.root / "notes" / "deep" / "out.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(nested)])
+        self.assertEqual(rc, 0)
+        self.assertIn("## User", nested.read_text(encoding="utf-8"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = la.main(["sessions", "export", "work",
+                          "--output", str(self.root)])
+        self.assertEqual(rc, 2)
+        self.assertIn("could not write export", err.getvalue())
+
+    def test_repl_export_includes_live_todos(self):
+        # Issue #395: /export of the current session carries the
+        # live todo plan, like a saved session's payload does.
+        ctx = la.Context(self.tmp, auto_yes=True,
+                         print_fn=lambda *a: None)
+        ctx.skills = {}
+        ctx.todos = [{"text": "write the export", "status": "done"},
+                     {"text": "read it back", "status": "pending"}]
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        session = la.ReplSession(
+            provider, ctx, [{"role": "user", "content": "hello"}],
+            la.build_system_prompt(ctx), {}, max_steps=40)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(la.handle_repl_command("/export", session))
+        text = (self.root / "last.md").read_text(encoding="utf-8")
+        self.assertIn("- [x] write the export", text)
+        self.assertIn("- [ ] read it back", text)
+
 
 class TestSessionSearch(unittest.TestCase):
     # Issue #54: full-text search over saved sessions — hits, misses,

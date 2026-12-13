@@ -352,8 +352,10 @@ nothing — an automation is never fabricated.
 Sessions auto-save (`last`) and can be named; `hukix sessions search <query>` (or `/sessions search <query>` in
 the REPL) searches message text across saved sessions and prints
 matching names with context snippets and the `--resume` command that
-reopens each one; if a run ends abnormally — step/budget/token cap, loop
-detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix also
+reopens each one; `hukix sessions export <name>` (or `/export` in the
+REPL) renders a session as a Markdown transcript with the todo plan
+and images replaced by placeholders; if a run ends abnormally — step/budget/token cap,
+loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix also
 writes a run report (`~/.hukix/sessions/<name>.run-report.json`) with the
 task, the stop reason, the files changed in the session with a diff
 summary, and the last known todo state, and the next `--resume` /

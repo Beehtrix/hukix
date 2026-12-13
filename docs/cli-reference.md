@@ -97,7 +97,7 @@ interactive session.
 | `hukix runs logs <id>` | `--cwd PATH` (default `.`), `--tail` `N` | Print a run's log — the same events the REPL shows. `--tail` `N` prints only the last `N` lines. Exit 2 for an unknown run id. |
 | `hukix runs attach <id>` | `--cwd PATH` (default `.`) | Print a run's log and follow it until the run finishes, then print the stop reason and the session name. Ctrl-C stops following; the run keeps going. Exit 2 for an unknown run id. |
 | `hukix runs stop <id>` | `--cwd PATH` (default `.`) | Stop a running detached run (signals its whole process group). Stopping a finished run just reports its status. Exit 2 for an unknown run id. |
-| `hukix sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output`. Exit 2 when no such saved session exists. See Session export below. |
+| `hukix sessions export [name]` | `--output PATH` | Render a saved session (default `last`) as a Markdown transcript to stdout, or to `PATH` with `--output` (parent directories are created). Exit 2 when no such saved session exists or `PATH` cannot be written. See Session export below. |
 | `hukix completions <shell>` | — | Print an installable completion script for `bash`, `zsh` or `fish` (exit 2 for any other shell). It completes subcommands, flags, provider names (`--provider`) and saved session names (`--resume`, `sessions export`), reading session names from `~/.hukix/sessions` at completion time; it completes both `hukix` and `hukix`. Install with `eval "$(hukix completions bash)"` (bash), after `compinit` (zsh — or save the output as `_hukix` on `$fpath`), or `hukix completions fish | source` (fish — or save it to `~/.config/fish/completions/hukix.fish`). |
 | `hukix mcp login <server>` | `--cwd PATH` (default `.`), `--no-browser` | Run the OAuth authorisation-code flow (PKCE) for a remote MCP server whose `.hukix.json` entry has an `oauth` block (`client_id`, `authorization_url`, `token_url`, optional `scope`, `client_secret_env`, `redirect_port`). Opens the authorisation page in the browser (`--no-browser` prints the URL instead) and waits on a loopback redirect. The token is stored in `~/.hukix/credentials.json` (mode 0600, never in project config) and sent as a Bearer header; a 401 triggers one refresh attempt, then a clear "run `hukix mcp login <server>` again" error. Exit 0 on success, 1 when login fails, 2 for an unknown server or missing `oauth` config. |
 | `hukix mcp logout <server>` | `--cwd PATH` (default `.`) | Remove the stored OAuth token for a remote MCP server. Exit 0 whether or not a token was stored. |
@@ -401,7 +401,12 @@ counts toward the rule total there).
 `hukix sessions export <name>` renders a saved session as a clean
 Markdown transcript instead of the raw session JSON: a header (date,
 provider, model, project, token usage), then user turns, assistant
-text, tool calls with their arguments, and tool results. Long tool
+text, tool calls with their arguments, and tool results. A session
+with a recorded todo plan gets a task-list section (`- [x]` done,
+`- [ ]` pending or in progress) between the header and the turns.
+Structured content blocks render as their text, and image payloads
+become `[image: <media-type>]` placeholders naming the type without
+embedding the image data. Long tool
 results and arguments are truncated with a note saying how much was
 cut. Secrets are redacted with the same redactor the debug log uses
 (environment values whose names look secret, plus `Authorization` /
@@ -412,7 +417,8 @@ same way the terminal display strips them.
   Prints the transcript to stdout; exit 2 when no such saved session
   exists.
 - `--output PATH` — write the transcript to `PATH` instead of
-  stdout.
+  stdout, creating parent directories as needed; exit 2 with a clean
+  error (no traceback) when `PATH` cannot be written.
 - `/export [name]` in the REPL — writes `<name>.md` into the project
   root and prints the path. With no name it exports the current live
   session as `last.md`; with a name it exports that saved session.

@@ -622,6 +622,7 @@ to tell success from failure without parsing output.
 | 3 | `step_cap` | The turn stopped after `--max-steps` without finishing. Raise `--max-steps` or split the task and retry. |
 | 3 | `budget_cap` | The turn stopped because estimated spend reached `--max-budget-usd` / `max_budget_usd`. The work done so far is preserved; raise the cap or split the task and retry. |
 | 3 | `token_limit` | The turn stopped because cumulative session tokens reached `--session-token-budget` / `session_token_budget` (warned first at the warn threshold, default 80%). The work done so far is preserved and the session stays resumable; raise the budget or split the task and retry. |
+| 3 | `loop_detected` | The turn stopped because the model repeated the identical tool call (same tool, same arguments) 5 times in one run; the 3rd repeat already carried a corrective observation. Change approach or split the task and retry. |
 | 130 | `interrupted` | The user pressed Ctrl-C during the run (the usual shell convention for SIGINT). |
 
 Interactive sessions always exit 0 on a clean `/exit` or EOF; these codes
@@ -645,7 +646,7 @@ Using a non-text format without a prompt, or combining `--json` with
 `--output-format text` / `stream-json`, is a usage error (exit 2). In
 both machine formats the human-readable output (the banner, the agent's
 working notes, error messages) goes to stderr, and the result object is
-emitted on every path — completed, step/budget/token cap, provider error and
+emitted on every path — completed, step/budget/token/loop cap, provider error and
 interrupted alike.
 
 The `json` result object (also the final `result` event in
@@ -657,7 +658,8 @@ The `json` result object (also the final `result` event in
 
 Every run ends with exactly one structured stop reason, from the
 enumerated set `completed`, `step_cap`, `provider_error`,
-`interrupted`, `malformed_call`, `budget_cap`, `token_limit`
+`interrupted`, `malformed_call`, `budget_cap`, `token_limit`,
+`loop_detected`
 (see the exit-code table above). `outcome` carries that reason and
 `stop_reason` repeats it verbatim; `exit_code` is the matching numeric
 code and `text` is the agent's final message (empty when the run failed

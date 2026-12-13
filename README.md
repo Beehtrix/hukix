@@ -112,9 +112,10 @@ session id; `--json` is an alias), or `stream-json` (newline-delimited
 JSON events — `turn_start`, `tool_call`, `tool_result`, and a final
 `result` — flushed as they happen). Exit codes for one-shot runs
 (0 completed, 1 provider error, 3 step/budget/
-token cap, 130 interrupted), the structured stop reasons every run ends
-with (`completed`, `step_cap`, `provider_error`, `interrupted`,
-`malformed_call`, `budget_cap`, `token_limit` — surfaced verbatim in
+token/loop cap, 130 interrupted), the structured stop reasons every
+run ends with (`completed`, `step_cap`, `provider_error`,
+`interrupted`, `malformed_call`, `budget_cap`, `token_limit`,
+`loop_detected` — surfaced verbatim in
 `--json` as `stop_reason`, in automation run logs and in detached run
 records), and the exact `--output-format` / `--json` shapes are documented in
 [docs/cli-reference.md](docs/cli-reference.md); `hukix --help` lists them too.
@@ -404,7 +405,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 832 tests, no network or API key —
+python3 -m unittest tests.selftest   # 839 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

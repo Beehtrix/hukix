@@ -121,13 +121,17 @@ TURN_BUDGET_CAP = "budget_cap"
 # Issue #56: the run stopped because cumulative session tokens reached
 # the --session-token-budget cap. Reported like budget_cap (exit 3).
 TURN_TOKEN_LIMIT = "token_limit"
+# Issue #7: the run stopped because the model repeated the identical
+# (tool, arguments) call LOOP_STOP_AT times in one run. Reported like
+# step_cap (exit code 3).
+TURN_LOOP_DETECTED = "loop_detected"
 # Default fraction of the session token budget at which the user is
 # warned (issue #56); override with token_budget_warn_threshold.
 DEFAULT_TOKEN_BUDGET_WARN_THRESHOLD = 0.8
 STOP_REASONS = frozenset({
     TURN_COMPLETED, TURN_STEP_CAP, TURN_PROVIDER_ERROR,
     TURN_INTERRUPTED, TURN_MALFORMED_CALL, TURN_BUDGET_CAP,
-    TURN_TOKEN_LIMIT,
+    TURN_TOKEN_LIMIT, TURN_LOOP_DETECTED,
 })
 
 
@@ -174,6 +178,17 @@ class TurnResult(str):
 # whose arguments were not valid JSON. The model gets a targeted correction
 # each time; once the cap is spent the turn fails with TURN_MALFORMED_CALL.
 MAX_REQUERIES = 2
+
+# Loop detection (fixes #7): identical (tool, arguments) calls are counted
+# per run — one agent_turn invocation, so a sub-agent's counters are its
+# own and never shared with the parent run. The 3rd identical call still
+# runs but its result carries a corrective observation telling the model
+# it is looping; the 5th is not executed and stops the run instead
+# (TURN_LOOP_DETECTED). Counts accumulate for the whole run: interleaving
+# different calls does not reset a signature's count, so an A/B/A/B/A
+# cycle is caught just like A/A/A.
+LOOP_WARN_AT = 3
+LOOP_STOP_AT = 5
 
 SYSTEM_PROMPT = """You are Hukix, a coding agent working in the user's project directory from their terminal. Your headline job: take one prompt and deliver a complete, working website or app — plan it, write all the files, run the build, fix what breaks, and prove the result works.
 
@@ -12093,6 +12108,68 @@ def _malformed_call_message(tc):
             % (tc["name"], tc["args_error"], expected, raw))
 
 
+def _canonical_value(value, depth=0):
+    """Hashable canonical form of a tool-call argument value.
+
+    Dict key order must not matter ({"a": 1, "b": 2} is the same call as
+    {"b": 2, "a": 1}), and values that are not JSON — tuples, sets, bytes,
+    arbitrary objects a provider or test hands over — must canonicalise
+    safely instead of raising. Types are tagged so 1, "1", True and 1.0
+    stay distinct calls. Nesting is depth-capped so a self-referential
+    structure terminates (as a truncated marker) instead of recursing
+    forever.
+    """
+    if depth > 50:
+        return ("truncated", type(value).__name__)
+    if value is None or isinstance(value, (bool, int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, float):
+        # repr keeps nan/inf/-0.0 distinct and hashable-stable
+        return ("float", repr(value))
+    if isinstance(value, dict):
+        items = [(_canonical_value(k, depth + 1),
+                  _canonical_value(v, depth + 1))
+                 for k, v in value.items()]
+        return ("dict", tuple(sorted(items, key=repr)))
+    if isinstance(value, (list, tuple)):
+        return ("seq", tuple(_canonical_value(v, depth + 1) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted(
+            (_canonical_value(v, depth + 1) for v in value), key=repr)))
+    if isinstance(value, (bytes, bytearray)):
+        return ("bytes", bytes(value))
+    try:
+        rendered = repr(value)
+    except Exception:
+        rendered = "<unrepresentable>"
+    return ("object", type(value).__name__, rendered)
+
+
+def _tool_call_signature(name, args):
+    """Identity of a tool call for loop detection: (tool, canonical args)."""
+    return (name, _canonical_value({} if args is None else args))
+
+
+def _loop_warning_message(name, count):
+    """Corrective observation injected on the LOOP_WARN_AT-th repeat."""
+    return ("[system observation: loop detected — you have now called %s "
+            "with exactly the same arguments %d times in this run. "
+            "Repeating the identical call will not change the result. "
+            "Stop and change approach: use different arguments, a "
+            "different tool, or finish with what you already have. If "
+            "the identical call reaches %d times, this run will be "
+            "stopped.]" % (name, count, LOOP_STOP_AT))
+
+
+def _loop_stop_message(name, count):
+    """Clear stop message when a signature reaches LOOP_STOP_AT."""
+    return ("stopped: loop detected — %s was called with exactly the "
+            "same arguments %d times in this run, so the run was "
+            "stopped instead of repeating the identical call again. "
+            "Change approach or split the task and retry."
+            % (name, count))
+
+
 def _emit_event(ctx, event):
     """Deliver one headless-output event dict (issue #40), if wired.
 
@@ -12123,8 +12200,9 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     mapped: "completed", "step_cap" (stopped after ``max_steps``),
     "malformed_call" (tool calls still unparseable after
     MAX_REQUERIES requeries; ``ctx.last_turn_requeries`` counts them),
-    "budget_cap", "token_limit", "provider_error" and
-    "interrupted". Provider
+    "budget_cap", "token_limit", "loop_detected" (the same
+    (tool, arguments) call reached LOOP_STOP_AT repeats in this run),
+    "provider_error" and "interrupted". Provider
     failures and KeyboardInterrupt still raise, but only after the
     result (empty text, steps/usage so far) is recorded — except a
     context-overflow (ProviderError kind "context-overflow"), which
@@ -12157,6 +12235,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     ctx.last_turn_outcome = TURN_COMPLETED
     ctx.last_turn_requeries = 0
     final_text = ""
+    # Loop detection counters for THIS run only (fixes #7). They live in
+    # a local, not on ctx, so a sub-agent — which re-enters agent_turn
+    # through _run_child_agent — gets fresh counters and can neither
+    # inherit the parent's counts nor pollute them.
+    call_counts = {}
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
     steps_used = 0
@@ -12389,6 +12472,7 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             if not resp["tool_calls"]:
                 break
             malformed = []
+            loop_stop = None
             for tc in resp["tool_calls"]:
                 # Issue #40: stream-json tool_call / tool_result pair for
                 # every call, malformed ones included (their result is
@@ -12398,18 +12482,53 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if tc.get("args_error"):
                     call_event["args_error"] = tc["args_error"]
                 _emit_event(ctx, call_event)
-                if tc.get("args_error"):
+                if loop_stop is not None:
+                    # The run is stopping (loop detected below): this
+                    # call does not execute either, but it still gets a
+                    # paired tool result (and tool_result event) so the
+                    # transcript never carries an orphan tool call into
+                    # the next turn or a resumed session.
+                    result = "error: not executed — %s" % loop_stop
+                elif tc.get("args_error"):
                     # Unparseable call: not a tool execution error. Do not run
                     # it; tell the model exactly what was wrong and requery.
+                    # Malformed calls are not loop-counted: their args are
+                    # a placeholder, and the requery cap bounds them.
                     malformed.append(tc)
                     result = _redact_secrets(
                         _malformed_call_message(tc), _provider_keys)
                     debug_log("malformed call", "%s: %s" % (tc["name"], tc["args_error"]))
                 else:
-                    ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
-                    result = run_tool(ctx, tc["name"], tc["args"])
-                    result = _redact_secrets(result, _provider_keys)
-                    result = _bound_tool_output(ctx, tc["name"], result)
+                    signature = _tool_call_signature(tc["name"], tc["args"])
+                    count = call_counts.get(signature, 0) + 1
+                    call_counts[signature] = count
+                    if count >= LOOP_STOP_AT:
+                        loop_stop = _loop_stop_message(tc["name"], count)
+                        debug_log("loop detected",
+                                  "%s x%d" % (tc["name"], count))
+                        result = "error: not executed — %s" % loop_stop
+                    else:
+                        ctx.print_fn("  → %s" % _describe_call(tc["name"], tc["args"]))
+                        result = run_tool(ctx, tc["name"], tc["args"])
+                        result = _redact_secrets(result, _provider_keys)
+                        result = _bound_tool_output(ctx, tc["name"], result)
+                        if count >= LOOP_WARN_AT:
+                            # Corrective observation, delivered inside
+                            # the tool result (appended after redaction
+                            # and output bounding so it always reaches
+                            # the model intact): the neutral transcript
+                            # has no system role (providers convert
+                            # user/assistant/tool only), so this is the
+                            # channel that reaches every provider.
+                            result = "%s\n\n%s" % (
+                                result,
+                                _loop_warning_message(tc["name"], count))
+                            debug_log("loop warning",
+                                      "%s x%d" % (tc["name"], count))
+                            ctx.print_fn(
+                                "  (loop warning: %s called %d times "
+                                "with identical arguments)"
+                                % (tc["name"], count))
                 _emit_event(ctx, {"type": "tool_result", "name": tc["name"],
                                   "id": tc["id"], "content": result})
                 tool_msg = {"role": "tool", "tool_call_id": tc["id"],
@@ -12423,6 +12542,11 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
                 if image is not None and tc["name"] == "view_image":
                     tool_msg["image"] = image
                 messages.append(tool_msg)
+            if loop_stop is not None:
+                ctx.last_turn_outcome = TURN_LOOP_DETECTED
+                final_text = loop_stop
+                ctx.print_fn("(%s)" % loop_stop)
+                break
             if malformed:
                 if ctx.last_turn_requeries >= MAX_REQUERIES:
                     ctx.last_turn_outcome = TURN_MALFORMED_CALL
@@ -17346,7 +17470,7 @@ def _build_main_parser():
         prog="hukix",
         description="Hukix — terminal coding agent with the Loophalt security scanner built in.",
         epilog=("Exit codes (one-shot mode): 0 completed, 1 provider error, "
-                "2 usage or config error, 3 step/budget/token cap reached, "
+                "2 usage or config error, 3 step/budget/token/loop cap reached, "
                 "130 interrupted (Ctrl-C). "
                 "With --output-format json (or its --json alias) the same "
                 "outcome is printed as a JSON object; stream-json emits "
@@ -18015,6 +18139,10 @@ def execute_detached_run(ctx, provider, record):
             status, exit_code = "completed", EXIT_OK
         elif outcome == TURN_STEP_CAP:
             status, exit_code = "step_cap", EXIT_STEP_CAP
+        elif outcome == TURN_LOOP_DETECTED:
+            # Issue #7: like step_cap, a budget-style stop (exit 3)
+            # with its own status; stop_reason carries it verbatim.
+            status, exit_code = "loop_detected", EXIT_STEP_CAP
         else:
             # Malformed-call / budget-cap stop: ended without finishing.
             status, exit_code = "error", EXIT_PROVIDER_ERROR
@@ -18640,7 +18768,7 @@ def main(argv=None):
                   file=sys.stderr if machine_mode else sys.stdout)
     if ns.prompt:
         # One-shot mode: the exit code is part of the CLI contract.
-        # 0 = completed, 1 = provider error, 3 = step/budget cap,
+        # 0 = completed, 1 = provider error, 3 = step/budget/token/loop cap,
         # 130 = interrupted. The json / stream-json formats report
         # the same outcome verbatim as both "outcome" and
         # "stop_reason" (issues #40/#57), with steps and usage from
@@ -18673,6 +18801,10 @@ def main(argv=None):
             elif outcome == TURN_TOKEN_LIMIT:
                 # Issue #56: the token limit likewise shares exit 3
                 # with its own distinct outcome.
+                exit_code = EXIT_STEP_CAP
+            elif outcome == TURN_LOOP_DETECTED:
+                # Issue #7: loop detection is likewise a budget-style
+                # stop sharing exit 3, with its own distinct outcome.
                 exit_code = EXIT_STEP_CAP
             elif outcome == TURN_MALFORMED_CALL:
                 exit_code = EXIT_PROVIDER_ERROR
@@ -18743,6 +18875,10 @@ def main(argv=None):
                      getattr(ctx, "usage_input", 0)
                      + getattr(ctx, "usage_output", 0), outcome),
                   file=sys.stderr)
+        elif outcome == TURN_LOOP_DETECTED:
+            print("error: stopped — loop detected (identical tool call "
+                  "repeated %d times) (stop_reason: %s)"
+                  % (LOOP_STOP_AT, outcome), file=sys.stderr)
         elif exit_code == EXIT_STEP_CAP:
             print("error: stopped after %d steps without finishing "
                   "(stop_reason: %s)" % (max_steps, outcome),

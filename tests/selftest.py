@@ -13768,5 +13768,93 @@ class TestLspTool(unittest.TestCase):
         self.assertIn("helper.py:1:5", result)
 
 
+class TestRepoStyle(unittest.TestCase):
+    """Selftests for the repo_style tool (issue #345)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_repo_style_empty_repo(self):
+        """Empty repo produces no summary from repo_style tool."""
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertEqual(result, "")
+
+    def test_repo_style_with_python_files(self):
+        """Repo with Python files infers naming conventions."""
+        (self.root / "app.py").write_text(
+            "def calculate_total(items):\n    return sum(items)\n"
+            "MAX_ITEMS = 100\n"
+            "def process_data(name):\n    return name.strip()\n")
+        (self.root / "utils.py").write_text(
+            "CONFIG_VERSION = \"1.0.0\"\n"
+            "def helper_function():\n    pass\n")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_app.py").write_text(
+            "def test_calculate():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("Naming", result)
+        self.assertIn("snake_case", result.lower())
+        self.assertIn("UPPER_SNAKE_CASE", result)
+        self.assertIn("Tests:", result)
+
+    def test_repo_style_with_editorconfig(self):
+        """Repo with .editorconfig detects formatting conventions."""
+        (self.root / ".editorconfig").write_text(
+            "root = true\n\n[*]\nindent_style = space\nindent_size = 4\n"
+            "end_of_line = lf\n[Python]\nindent_style = space\nindent_size = 4\n")
+        (self.root / "app.py").write_text("def foo():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("editorconfig", result.lower())
+
+    def test_repo_style_with_pyproject_formatting(self):
+        """Repo with Black/Ruff in pyproject.toml detects formatting tools."""
+        (self.root / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n'
+            '[tool.black]\nline-length = 88\n'
+            '[tool.ruff]\n'
+        )
+        (self.root / "app.py").write_text("def bar():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("Black", result)
+        self.assertIn("Ruff", result)
+
+    def test_repo_style_with_github_workflows(self):
+        """Repo with CI workflows detects conventions."""
+        (self.root / ".github").mkdir(parents=True)
+        (self.root / ".github" / "workflows").mkdir(parents=True)
+        (self.root / ".github" / "workflows" / "ci.yml").write_text(
+            "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python -m pytest\n")
+        (self.root / "app.py").write_text("def baz():\n    pass\n")
+
+        result = la.run_tool(self.ctx, "repo_style", {})
+        self.assertIn("CI:", result)
+        self.assertIn("workflows", result.lower())
+
+    def test_repo_style_build_system_prompt_integration(self):
+        """repo_style summary appears in build_system_prompt."""
+        (self.root / "app.py").write_text(
+            "def calculate_total():\n    pass\n"
+        )
+        # build_system_prompt calls tool_repo_style internally
+        # We verify it doesn't crash and includes the summary
+        from hukix import build_system_prompt
+        ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+        prompt = build_system_prompt(ctx)
+        self.assertIn("Repo style conventions", prompt)
+        self.assertIn("Naming", prompt)
+
+
+def _default_root():
+    return Path(__file__).resolve().parent.parent
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

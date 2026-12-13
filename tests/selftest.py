@@ -9372,6 +9372,161 @@ class TestGitInfo(unittest.TestCase):
         self.assertIn("git_info", la.READ_ONLY_TOOLS)
 
 
+class TestReadPdf(unittest.TestCase):
+    # read_pdf tool (issue #317): text out of a local PDF with the
+    # standard library only; what it cannot read is said, not guessed.
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root, auto_yes=True, print_fn=lambda s: None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def build_pdf(pages, fonts=None, trailer_extra=b""):
+        """A small PDF from raw syntax: one Flate content stream per page.
+
+        `pages` holds each page's content stream; `fonts` maps a font
+        resource name to its dictionary body (a ToUnicode CMap may
+        follow it as the next object, referenced as `{cmap}`).
+        """
+        objects = []
+
+        def add(body):
+            objects.append(body)
+            return len(objects)
+
+        font_refs = {}
+        for name, (font, cmap) in (fonts or {}).items():
+            num = add(None)
+            if cmap is not None:
+                data = zlib.compress(cmap)
+                cmap_num = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                               % len(data) + data + b"\nendstream")
+                font = font.replace(b"{cmap}", b"%d 0 R" % cmap_num)
+            objects[num - 1] = font
+            font_refs[name] = num
+        font_dict = b" ".join(b"/%s %d 0 R" % (n.encode(), num)
+                              for n, num in font_refs.items())
+        pages_num = add(None)
+        kids = []
+        for content in pages:
+            data = zlib.compress(content)
+            stream = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n"
+                         % len(data) + data + b"\nendstream")
+            kids.append(add(b"<< /Type /Page /Parent %d 0 R /Contents %d 0 R >>"
+                            % (pages_num, stream)))
+        objects[pages_num - 1] = (
+            b"<< /Type /Pages /Resources << /Font << %s >> >> /Kids [%s] "
+            b"/Count %d >>" % (font_dict, b" ".join(b"%d 0 R" % k for k in kids),
+                               len(kids)))
+        root = add(b"<< /Type /Catalog /Pages %d 0 R >>" % pages_num)
+        out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+        offsets = []
+        for i, body in enumerate(objects, 1):
+            offsets.append(len(out))
+            out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+        xref = len(out)
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+        for off in offsets:
+            out += b"%010d 00000 n \n" % off
+        out += (b"trailer\n<< /Size %d /Root %d 0 R %s>>\nstartxref\n%d\n%%%%EOF\n"
+                % (len(objects) + 1, root, trailer_extra, xref))
+        return bytes(out)
+
+    HELVETICA = (b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                 b"/Encoding /WinAnsiEncoding >>", None)
+
+    def write(self, name, data):
+        (self.root / name).write_bytes(data)
+
+    def test_extracts_known_text_page_by_page(self):
+        self.write("spec.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf 72 720 Td (Invoice \\(draft\\) n\\351 42) Tj "
+             b"0 -14 Td [(Total) -300 (due)] TJ ET",
+             b"BT /F1 12 Tf 72 720 Td (Second page) Tj ET"],
+            {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf"})
+        self.assertIn("spec.pdf: 2 page(s)", out)
+        self.assertIn("--- page 1 ---\nInvoice (draft) n\u00e9 42\nTotal due", out)
+        self.assertIn("--- page 2 ---\nSecond page", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 2})
+        self.assertIn("showing pages 2-2", out)
+        self.assertNotIn("Invoice", out)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "spec.pdf",
+                                                 "start_page": 3})
+        self.assertIn("past the last page (2)", out)
+
+    def test_two_byte_font_is_read_through_its_tounicode_cmap(self):
+        cmap = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                b"2 beginbfchar <0003> <0020> <0010> <00E9> endbfchar\n"
+                b"1 beginbfrange <0024> <0026> <0043> endbfrange\n"
+                b"endcmap CMapName currentdict /CMap defineresource pop end end")
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H /ToUnicode {cmap} >>", cmap)
+        self.write("cid.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 1 0 0 1 72 720 Tm <0024002500260003002400100026> Tj ET"],
+            {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "cid.pdf"})
+        self.assertIn("CDE C\u00e9E", out)
+
+    def test_two_byte_font_without_mapping_is_reported_not_guessed(self):
+        font = (b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Sans "
+                b"/Encoding /Identity-H >>", None)
+        self.write("nomap.pdf", self.build_pdf(
+            [b"BT /F2 10 Tf 72 720 Td <00240025> Tj ET"], {"F2": font}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "nomap.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("no Unicode mapping", out)
+        self.assertNotIn("\x00", out)
+
+    def test_page_without_text_says_so(self):
+        self.write("scan.pdf", self.build_pdf([b"q 100 0 0 100 0 0 cm Q"]))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "scan.pdf"})
+        self.assertIn("no extractable text", out)
+        self.assertIn("scanned images", out)
+
+    def test_encrypted_garbage_and_non_pdf_give_clear_errors(self):
+        self.write("locked.pdf", self.build_pdf(
+            [b"BT /F1 12 Tf (x) Tj ET"], {"F1": self.HELVETICA},
+            trailer_extra=b"/Encrypt << /Filter /Standard /V 2 >> "))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "locked.pdf"})
+        self.assertIn("encrypted", out)
+        self.write("junk.pdf", b"%PDF-1.4\n" + bytes(range(256)) * 40)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "junk.pdf"})
+        self.assertIn("no pages found", out)
+        self.assertNotIn("Traceback", out)
+        self.write("notes.pdf", b"just some text")
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "notes.pdf"})
+        self.assertIn("not a PDF file", out)
+        damaged = self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                 {"F1": self.HELVETICA})
+        damaged = damaged.replace(b"/FlateDecode", b"/LZWDecode")
+        self.write("lzw.pdf", damaged)
+        out = la.run_tool(self.ctx, "read_pdf", {"path": "lzw.pdf"})
+        self.assertIn("/LZWDecode is not supported", out)
+
+    def test_path_outside_the_project_root_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / "secret.pdf"
+        target.write_bytes(self.build_pdf([b"BT /F1 12 Tf (secret) Tj ET"],
+                                          {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_pdf", {"path": str(target)})
+        self.assertIn("escapes the project root", out)
+        self.assertNotIn("secret)", out)
+        self.assertIn("read_pdf", la.READ_ONLY_TOOLS)
+
+    def test_read_file_points_at_read_pdf(self):
+        self.write("doc.pdf", self.build_pdf([b"BT /F1 12 Tf (x) Tj ET"],
+                                             {"F1": self.HELVETICA}))
+        out = la.run_tool(self.ctx, "read_file", {"path": "doc.pdf"})
+        self.assertIn("Use read_pdf", out)
+
+
 class TestReadmeToolsTable(unittest.TestCase):
     # README "Tools" table is the user-facing copy of TOOL_SPECS; if a
     # tool is added or renamed in code, this test fails until the table

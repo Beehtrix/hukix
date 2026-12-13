@@ -256,6 +256,7 @@ a `.vsix`; settings and the command list are in
 | Tool | What it does |
 |---|---|
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
+| `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
@@ -423,7 +424,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 886 tests, no network or API key —
+python3 -m unittest tests.selftest   # 893 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

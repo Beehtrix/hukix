@@ -227,6 +227,23 @@ repository. Outside a git repository it returns a clear error. It is
 read-only, so it stays available in plan mode and to the read-only
 sub-agent roles.
 
+The `read_pdf` tool extracts the text of a local PDF (a spec, an
+invoice, a paper) without adding a dependency. It reads the objects
+of the file (including compressed object streams), inflates
+FlateDecode streams with `zlib` (ASCII85 and ASCIIHex too), and
+decodes the text-showing operators (`Tj`, `TJ`, `'`, `"`) of each
+page through the font's `ToUnicode` CMap, or its single-byte
+encoding when there is none. The result is the page count and one
+`--- page N ---` section per page; `start_page`/`end_page` pick a
+range, at most 50 pages come back per call, and the usual tool-result
+size bound applies. The path is confined to the project root like
+`read_file`, and files over 20 MB are refused. An encrypted PDF, a
+stream filter it does not support, a PDF with only scanned images,
+or fonts with no Unicode mapping produce an error that names the
+limitation, never undecoded bytes presented as text. It is
+read-only, so it stays available in plan mode and to the read-only
+sub-agent roles.
+
 ## Configuration file (`.hukix.json`)
 
 Read from the project root (`--cwd`). Unknown keys warn; malformed

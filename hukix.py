@@ -79,6 +79,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 from pathlib import Path
 
 try:
@@ -234,6 +235,9 @@ IMAGE_MEDIA_TYPES = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_PDF_BYTES = 20 * 1024 * 1024  # refuse larger files instead of parsing them
+MAX_PDF_PAGES = 50  # pages returned by one read_pdf call
+MAX_PDF_STREAM_BYTES = 50 * 1024 * 1024  # cap on one decompressed stream
 MAX_IMAGE_DIMENSION = 1568
 RETRY_MAX_DELAY = 120.0  # seconds; no single retry wait exceeds this
 PROVIDER_CALL_BUDGET = 600.0  # seconds; overall cap on one non-streaming provider call
@@ -341,6 +345,21 @@ TOOL_SPECS = [
         "description": ("Look at a local image file (png, jpg, gif, webp) — a screenshot of the site you just built, a mockup the user provided, or an image asset in the repo — so you can see it instead of guessing from bytes. Use it to visually verify a site after building it. The image is sent to the model in the provider's native image format; images over 5 MB or with a long edge over 1568 px are downscaled when Pillow is installed, otherwise refused with the limit. Providers without vision support report a clear error instead of receiving the image."),
         "properties": {
             "path": {"type": "string", "description": "Path relative to the project root"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "read_pdf",
+        "description": ("Extract the text of a local PDF (a spec, invoice, paper or contract), page by page, "
+                        "instead of reading its bytes. Standard library only: unencrypted PDFs with "
+                        "uncompressed or Flate-compressed text. At most %d pages per call; pass "
+                        "start_page/end_page for a range. Encrypted PDFs, scanned images and fonts "
+                        "without a Unicode mapping are reported as such, never guessed."
+                        % MAX_PDF_PAGES),
+        "properties": {
+            "path": {"type": "string", "description": "Path relative to the project root"},
+            "start_page": {"type": "integer", "description": "First page to read (1-based, default 1)"},
+            "end_page": {"type": "integer", "description": "Last page to read (inclusive, default the last page)"},
         },
         "required": ["path"],
     },
@@ -1735,6 +1754,9 @@ def tool_read_file(ctx, path, start_line=None, end_line=None):
     )
     if is_binary:
         mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        if mime_type == "application/pdf":
+            return ("%s is a PDF file (%d bytes) — read_file cannot show it as text. "
+                    "Use read_pdf to extract its text." % (path, actual_size))
         if mime_type.startswith("image/"):
             return ("%s is an image file (%s, %d bytes) — read_file cannot show it as text. "
                     "Use view_image to look at it."
@@ -1989,6 +2011,711 @@ def tool_view_image(ctx, path):
             % (path, media_type, dims[0], dims[1], len(data),
                " (downscaled to fit the %d px limit)"
                % MAX_IMAGE_DIMENSION if downscaled else ""))
+
+
+class _PdfError(Exception):
+    """A PDF this reader cannot handle; the message names the limitation."""
+
+
+class _PdfRef(tuple):
+    """An indirect reference `n g R`."""
+
+    __slots__ = ()
+
+    def __new__(cls, num, gen):
+        return tuple.__new__(cls, (num, gen))
+
+
+class _PdfName(str):
+    """A PDF name (`/Font`), kept apart from string values."""
+
+    __slots__ = ()
+
+
+class _PdfOp(bytes):
+    """A bare keyword: an operator, `true`, `null`, `obj`, `stream`..."""
+
+    __slots__ = ()
+
+
+_PDF_WS = b" \t\r\n\x0c\x00"
+_PDF_DELIMS = b"()<>[]{}/%"
+_PDF_ESCAPES = {ord("n"): b"\n", ord("r"): b"\r", ord("t"): b"\t",
+                ord("b"): b"\b", ord("f"): b"\x0c", ord("("): b"(",
+                ord(")"): b")", ord("\\"): b"\\"}
+
+
+class _PdfLexer:
+    """Tokens of PDF object syntax and of content streams (ISO 32000 §7.2)."""
+
+    def __init__(self, data, pos=0):
+        self.data = data
+        self.pos = pos
+
+    def _skip_ws(self):
+        data, n = self.data, len(self.data)
+        while self.pos < n:
+            c = data[self.pos]
+            if c in _PDF_WS:
+                self.pos += 1
+            elif c == 0x25:  # % comment to end of line
+                while self.pos < n and data[self.pos] not in b"\r\n":
+                    self.pos += 1
+            else:
+                break
+
+    def next(self):
+        """Return the next (kind, value), or None at the end."""
+        self._skip_ws()
+        data, n = self.data, len(self.data)
+        if self.pos >= n:
+            return None
+        c = data[self.pos]
+        if c == 0x28:  # (
+            return "str", self._literal()
+        if c == 0x3C:  # <
+            if data[self.pos + 1:self.pos + 2] == b"<":
+                self.pos += 2
+                return "<<", None
+            return "str", self._hex()
+        if c == 0x3E:  # >
+            self.pos += 2 if data[self.pos + 1:self.pos + 2] == b">" else 1
+            return ">>", None
+        if c in b"[]{}":
+            self.pos += 1
+            return chr(c), None
+        if c == 0x2F:  # /
+            start = self.pos = self.pos + 1
+            while self.pos < n and data[self.pos] not in _PDF_WS \
+                    and data[self.pos] not in _PDF_DELIMS:
+                self.pos += 1
+            raw = data[start:self.pos]
+            name = re.sub(rb"#([0-9A-Fa-f]{2})",
+                          lambda m: bytes([int(m.group(1), 16)]), raw)
+            return "name", _PdfName(name.decode("latin-1"))
+        start = self.pos
+        while self.pos < n and data[self.pos] not in _PDF_WS \
+                and data[self.pos] not in _PDF_DELIMS:
+            self.pos += 1
+        if self.pos == start:  # a stray ")" or "}": skip it
+            self.pos += 1
+            return self.next()
+        word = data[start:self.pos]
+        if re.fullmatch(rb"[+-]?(\d+\.?\d*|\.\d+)", word):
+            text = word.decode("ascii")
+            return "num", float(text) if "." in text else int(text)
+        return "op", _PdfOp(word)
+
+    def _literal(self):
+        data, n = self.data, len(self.data)
+        self.pos += 1
+        depth, out = 1, bytearray()
+        while self.pos < n:
+            c = data[self.pos]
+            self.pos += 1
+            if c == 0x5C:  # backslash
+                if self.pos >= n:
+                    break
+                e = data[self.pos]
+                self.pos += 1
+                if e in _PDF_ESCAPES:
+                    out += _PDF_ESCAPES[e]
+                elif 0x30 <= e <= 0x37:  # \ddd octal
+                    digits = bytes([e])
+                    while len(digits) < 3 and self.pos < n \
+                            and 0x30 <= data[self.pos] <= 0x37:
+                        digits += data[self.pos:self.pos + 1]
+                        self.pos += 1
+                    out.append(int(digits, 8) & 0xFF)
+                elif e == 0x0D:  # line continuation
+                    if data[self.pos:self.pos + 1] == b"\n":
+                        self.pos += 1
+                elif e != 0x0A:
+                    out.append(e)
+            elif c == 0x28:
+                depth += 1
+                out.append(c)
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    break
+                out.append(c)
+            else:
+                out.append(c)
+        return bytes(out)
+
+    def _hex(self):
+        end = self.data.find(b">", self.pos)
+        if end < 0:
+            end = len(self.data)
+        digits = re.sub(rb"[^0-9A-Fa-f]", b"", self.data[self.pos + 1:end])
+        self.pos = end + 1
+        if len(digits) % 2:
+            digits += b"0"
+        return bytes.fromhex(digits.decode("ascii"))
+
+
+def _pdf_value(lex, tok):
+    """Parse one value whose first token is `tok`; refs `n g R` included."""
+    kind, value = tok
+    if kind == "<<":
+        out = {}
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            if tok[0] != "name":
+                continue  # malformed: skip what is not a key
+            key = tok[1]
+            tok = lex.next()
+            if tok is None or tok[0] == ">>":
+                return out
+            out[key] = _pdf_value(lex, tok)
+    if kind == "[":
+        items = []
+        while True:
+            tok = lex.next()
+            if tok is None or tok[0] == "]":
+                return items
+            items.append(_pdf_value(lex, tok))
+    if kind == "num" and isinstance(value, int) and value >= 0:
+        save = lex.pos
+        second = lex.next()
+        if second is not None and second[0] == "num" \
+                and isinstance(second[1], int):
+            third = lex.next()
+            if third is not None and third == ("op", b"R"):
+                return _PdfRef(value, second[1])
+        lex.pos = save
+    if kind == "op":
+        if value == b"true":
+            return True
+        if value == b"false":
+            return False
+        if value == b"null":
+            return None
+    return value
+
+
+def _pdf_inflate(data, limit=MAX_PDF_STREAM_BYTES):
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(data, limit)
+    except zlib.error:
+        # A stream cut short or with a bad checksum still yields what
+        # decompressed before the damage; try that once more, raw.
+        try:
+            out = zlib.decompressobj(-15).decompress(data[2:], limit)
+        except zlib.error:
+            raise _PdfError("a compressed stream is corrupt")
+    if d.unconsumed_tail:
+        raise _PdfError("a stream decompresses to more than %d bytes"
+                        % limit)
+    return out
+
+
+class _PdfDocument:
+    """Just enough of a PDF reader to pull text out of its pages."""
+
+    def __init__(self, data):
+        if not data.lstrip(_PDF_WS)[:5] == b"%PDF-":
+            raise _PdfError("not a PDF file (no %PDF- header)")
+        self.data = data
+        self.objects = {}  # num -> (value, stream start or None)
+        self.trailers = []
+        self._stream_cache = {}
+        self._fonts = {}
+        skip_until = 0
+        for m in re.finditer(rb"(?<![0-9])(\d+)\s+(\d+)\s+obj\b", data):
+            if m.start() < skip_until:
+                continue  # "n g obj" bytes inside a stream are not objects
+            lex = _PdfLexer(data, m.end())
+            tok = lex.next()
+            if tok is None:
+                continue
+            value = _pdf_value(lex, tok)
+            stream_at = None
+            after = lex.next()
+            if isinstance(value, dict) and after == ("op", b"stream"):
+                stream_at = lex.pos
+                if data[stream_at:stream_at + 2] == b"\r\n":
+                    stream_at += 2
+                elif data[stream_at:stream_at + 1] in (b"\n", b"\r"):
+                    stream_at += 1
+                end = data.find(b"endstream", stream_at)
+                skip_until = end if end >= 0 else len(data)
+            # A later definition wins, as in an incremental update.
+            self.objects[int(m.group(1))] = (value, stream_at)
+        for m in re.finditer(rb"trailer\s*<<", data):
+            lex = _PdfLexer(data, m.end() - 2)
+            self.trailers.append(_pdf_value(lex, lex.next()))
+        for num, (value, _) in list(self.objects.items()):
+            if isinstance(value, dict) and value.get("Type") == "XRef":
+                self.trailers.append(value)
+        if any(isinstance(t, dict) and "Encrypt" in t for t in self.trailers):
+            raise _PdfError("the PDF is encrypted; read_pdf only reads "
+                            "unencrypted PDFs")
+        self._load_object_streams()
+
+    def _load_object_streams(self):
+        for num, (value, stream_at) in list(self.objects.items()):
+            if not (isinstance(value, dict) and value.get("Type") == "ObjStm"):
+                continue
+            try:
+                body = self.stream(num)
+                count = int(self.resolve(value.get("N", 0)))
+                first = int(self.resolve(value.get("First", 0)))
+            except (_PdfError, TypeError, ValueError):
+                continue
+            lex = _PdfLexer(body)
+            header = []
+            for _ in range(2 * count):
+                tok = lex.next()
+                if tok is None or tok[0] != "num":
+                    break
+                header.append(int(tok[1]))
+            for i in range(0, len(header) - 1, 2):
+                obj_num, offset = header[i], header[i + 1]
+                if obj_num in self.objects:
+                    continue  # a direct definition takes precedence
+                sub = _PdfLexer(body, first + offset)
+                tok = sub.next()
+                if tok is not None:
+                    self.objects[obj_num] = (_pdf_value(sub, tok), None)
+
+    def resolve(self, value, depth=0):
+        while isinstance(value, _PdfRef) and depth < 32:
+            value = self.objects.get(value[0], (None, None))[0]
+            depth += 1
+        return value
+
+    def _stream_ref_num(self, value):
+        return value[0] if isinstance(value, _PdfRef) else None
+
+    def stream(self, num):
+        """The decoded bytes of stream object `num`."""
+        if num in self._stream_cache:
+            return self._stream_cache[num]
+        value, start = self.objects.get(num, (None, None))
+        if start is None or not isinstance(value, dict):
+            raise _PdfError("object %d is not a stream" % num)
+        data = self.data
+        length = self.resolve(value.get("Length"))
+        raw = None
+        if isinstance(length, int) and 0 <= length <= len(data) - start:
+            tail = data[start + length:start + length + 32].lstrip(_PDF_WS)
+            if tail.startswith(b"endstream"):
+                raw = data[start:start + length]
+        if raw is None:
+            end = data.find(b"endstream", start)
+            if end < 0:
+                raise _PdfError("a stream has no end")
+            raw = data[start:end]
+            if raw.endswith(b"\r\n"):
+                raw = raw[:-2]
+            elif raw.endswith((b"\n", b"\r")):
+                raw = raw[:-1]
+        filters = self.resolve(value.get("Filter"))
+        if filters is None:
+            filters = []
+        elif not isinstance(filters, list):
+            filters = [filters]
+        for f in filters:
+            f = self.resolve(f)
+            if f in ("FlateDecode", "Fl"):
+                raw = _pdf_inflate(raw)
+            elif f in ("ASCII85Decode", "A85"):
+                body = re.sub(rb"\s", b"", raw)
+                if body.startswith(b"<~"):
+                    body = body[2:]
+                body = body.split(b"~>", 1)[0]
+                try:
+                    raw = base64.a85decode(body)
+                except ValueError:
+                    raise _PdfError("an ASCII85 stream is corrupt")
+            elif f in ("ASCIIHexDecode", "AHx"):
+                digits = re.sub(rb"[^0-9A-Fa-f]", b"",
+                                raw.split(b">", 1)[0])
+                if len(digits) % 2:
+                    digits += b"0"
+                raw = bytes.fromhex(digits.decode("ascii"))
+            else:
+                raise _PdfError("stream filter /%s is not supported" % f)
+        self._stream_cache[num] = raw
+        return raw
+
+    def pages(self):
+        """Page dictionaries in order, each with its inherited resources."""
+        root = None
+        for t in reversed(self.trailers):
+            if isinstance(t, dict) and "Root" in t:
+                root = self.resolve(t["Root"])
+                break
+        if not isinstance(root, dict):
+            root = next((v for v, _ in self.objects.values()
+                         if isinstance(v, dict)
+                         and v.get("Type") == "Catalog"), None)
+        out, seen = [], set()
+
+        def walk(node, resources, depth):
+            node_id = id(node)
+            if depth > 64 or node_id in seen or not isinstance(node, dict):
+                return
+            seen.add(node_id)
+            resources = self.resolve(node.get("Resources", resources))
+            kids = self.resolve(node.get("Kids"))
+            if isinstance(kids, list):
+                for kid in kids:
+                    walk(self.resolve(kid), resources, depth + 1)
+            elif node.get("Type") == "Page" or "Contents" in node:
+                out.append((node, resources))
+
+        if isinstance(root, dict):
+            walk(self.resolve(root.get("Pages")), None, 0)
+        if not out:  # no usable page tree: fall back to file order
+            for num in sorted(self.objects):
+                value = self.objects[num][0]
+                if isinstance(value, dict) and value.get("Type") == "Page":
+                    out.append((value, self.resolve(value.get("Resources"))))
+        return out
+
+    def _font(self, ref):
+        key = ref[0] if isinstance(ref, _PdfRef) else id(ref)
+        if key not in self._fonts:
+            self._fonts[key] = _PdfFont(self, self.resolve(ref))
+        return self._fonts[key]
+
+    def page_text(self, page, resources):
+        """Return (text, undecodable) for one page."""
+        contents = page.get("Contents")
+        refs = self.resolve(contents)
+        if not isinstance(refs, list):
+            refs = [contents]
+        chunks = []
+        for ref in refs:
+            num = self._stream_ref_num(ref)
+            if num is not None:
+                chunks.append(self.stream(num))
+        fonts = {}
+        resources = self.resolve(resources)
+        if isinstance(resources, dict):
+            table = self.resolve(resources.get("Font"))
+            if isinstance(table, dict):
+                fonts = {name: ref for name, ref in table.items()}
+        return self._interpret(b"\n".join(chunks), fonts)
+
+    def _interpret(self, content, fonts):
+        lex = _PdfLexer(content)
+        operands, out = [], []
+        font = None
+        font_size = 0
+        run_chars = 0  # characters shown since the last text position
+        undecodable = False
+        last_y = None
+
+        def newline():
+            if out and not out[-1].endswith("\n"):
+                out.append("\n")
+
+        def show(raw):
+            nonlocal undecodable, run_chars
+            if font is None:
+                text = raw.decode("latin-1")
+            else:
+                text = font.decode(raw)
+            if text is None:
+                undecodable = True
+            else:
+                out.append(text)
+                run_chars += len(text)
+
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"ID":  # inline image data: skip to EI
+                m = re.compile(rb"\sEI(?=[\s]|$)").search(content, lex.pos)
+                lex.pos = m.end() if m else len(content)
+            elif op == b"Tf" and len(operands) >= 2:
+                ref = fonts.get(operands[-2])
+                font = self._font(ref) if ref is not None else None
+                if isinstance(operands[-1], (int, float)):
+                    font_size = abs(operands[-1])
+            elif op == b"Tj" and operands:
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op in (b"'", b'"') and operands:
+                newline()
+                if isinstance(operands[-1], bytes):
+                    show(operands[-1])
+            elif op == b"TJ" and operands and isinstance(operands[-1], list):
+                for item in operands[-1]:
+                    if isinstance(item, bytes):
+                        show(item)
+                    elif isinstance(item, (int, float)) and item < -250:
+                        out.append(" ")
+            elif op in (b"Td", b"TD") and len(operands) >= 2:
+                if operands[-1] != 0:
+                    newline()
+                elif out and not out[-1].endswith((" ", "\n")) \
+                        and operands[-2] > font_size * (0.5 * run_chars + 0.2):
+                    # Glyph widths are not read, so a move counts as a
+                    # word gap only when it is clearly wider than the text
+                    # shown since the last position (about half an em a
+                    # character); a kerning nudge after "T" is not one.
+                    out.append(" ")
+                run_chars = 0
+            elif op == b"Tm" and len(operands) >= 6:
+                y = operands[-1]
+                if last_y is not None and y != last_y:
+                    newline()
+                last_y = y
+                run_chars = 0
+            elif op in (b"T*", b"ET"):
+                newline()
+            operands = []
+        text = "".join(out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text, undecodable
+
+
+# Glyph names a /Differences array most often uses for ASCII punctuation.
+_PDF_GLYPHS = {
+    "space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#",
+    "dollar": "$", "percent": "%", "ampersand": "&", "quotesingle": "'",
+    "quoteright": "’", "quoteleft": "‘", "parenleft": "(",
+    "parenright": ")", "asterisk": "*", "plus": "+", "comma": ",",
+    "hyphen": "-", "period": ".", "slash": "/", "colon": ":",
+    "semicolon": ";", "less": "<", "equal": "=", "greater": ">",
+    "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\",
+    "bracketright": "]", "underscore": "_", "braceleft": "{", "bar": "|",
+    "braceright": "}", "asciitilde": "~", "endash": "–",
+    "emdash": "—", "bullet": "•", "quotedblleft": "“",
+    "quotedblright": "”", "fi": "fi", "fl": "fl",
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+
+
+class _PdfFont:
+    """Maps the byte codes of shown strings to text for one font."""
+
+    def __init__(self, doc, font):
+        self.cmap = {}
+        self.code_len = 1
+        self.composite = isinstance(font, dict) and font.get("Subtype") == "Type0"
+        self.encoding = "cp1252"
+        self.differences = {}
+        if not isinstance(font, dict):
+            return
+        to_unicode = font.get("ToUnicode")
+        if isinstance(to_unicode, _PdfRef):
+            try:
+                self._parse_cmap(doc.stream(to_unicode[0]))
+            except _PdfError:
+                self.cmap = {}
+        if self.composite and not self.cmap:
+            self.code_len = 2
+        encoding = doc.resolve(font.get("Encoding"))
+        if encoding == "MacRomanEncoding":
+            self.encoding = "mac_roman"
+        if isinstance(encoding, dict):
+            if encoding.get("BaseEncoding") == "MacRomanEncoding":
+                self.encoding = "mac_roman"
+            diffs = doc.resolve(encoding.get("Differences"))
+            code = 0
+            for item in diffs if isinstance(diffs, list) else []:
+                if isinstance(item, int):
+                    code = item
+                elif isinstance(item, _PdfName):
+                    char = _pdf_glyph_char(item)
+                    if char is not None:
+                        self.differences[code] = char
+                    code += 1
+
+    def _parse_cmap(self, data):
+        lex = _PdfLexer(data)
+        operands = []
+        lengths = set()
+        while True:
+            tok = lex.next()
+            if tok is None:
+                break
+            if tok[0] != "op":
+                operands.append(_pdf_value(lex, tok))
+                continue
+            op = tok[1]
+            if op == b"endcodespacerange":
+                lengths.update(len(o) for o in operands
+                               if isinstance(o, bytes))
+            elif op == b"endbfchar":
+                for src, dst in zip(operands[0::2], operands[1::2]):
+                    if isinstance(src, bytes) and isinstance(dst, bytes):
+                        self.cmap[src] = _pdf_utf16(dst)
+                        lengths.add(len(src))
+            elif op == b"endbfrange":
+                for i in range(0, len(operands) - 2, 3):
+                    lo, hi, dst = operands[i:i + 3]
+                    if not (isinstance(lo, bytes) and isinstance(hi, bytes)):
+                        continue
+                    width = len(lo)
+                    lengths.add(width)
+                    start = int.from_bytes(lo, "big")
+                    stop = min(int.from_bytes(hi, "big"), start + 0xFFFF)
+                    for k, code in enumerate(range(start, stop + 1)):
+                        src = code.to_bytes(width, "big")
+                        if isinstance(dst, list):
+                            if k < len(dst) and isinstance(dst[k], bytes):
+                                self.cmap[src] = _pdf_utf16(dst[k])
+                        elif isinstance(dst, bytes) and dst:
+                            base = int.from_bytes(dst, "big") + k
+                            self.cmap[src] = _pdf_utf16(
+                                base.to_bytes(len(dst), "big"))
+            if op.startswith(b"end") or op.startswith(b"begin"):
+                operands = []
+        if lengths:
+            self.code_len = max(lengths)
+
+    def decode(self, raw):
+        """Text for the bytes of one shown string; None if it has no mapping."""
+        if self.cmap:
+            out, i, n = [], 0, len(raw)
+            while i < n:
+                for width in (self.code_len, 1, 2, 3, 4):
+                    chunk = raw[i:i + width]
+                    if chunk in self.cmap:
+                        out.append(self.cmap[chunk])
+                        i += width
+                        break
+                else:
+                    i += self.code_len
+            return "".join(out)
+        if self.composite:
+            return None  # two-byte glyph ids with no Unicode mapping
+        out = []
+        for b in raw:
+            char = self.differences.get(b)
+            if char is None:
+                char = bytes([b]).decode(self.encoding, "replace")
+            out.append(char)
+        return "".join(out)
+
+
+def _pdf_utf16(dst):
+    return dst.decode("utf-16-be", "replace")
+
+
+def _pdf_glyph_char(name):
+    if len(name) == 1:
+        return name
+    if name in _PDF_GLYPHS:
+        return _PDF_GLYPHS[name]
+    m = re.fullmatch(r"uni([0-9A-Fa-f]{4})", name)
+    if m:
+        return chr(int(m.group(1), 16))
+    return None
+
+
+def _pdf_page_range(start_page, end_page, total):
+    for name, value in (("start_page", start_page), ("end_page", end_page)):
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            raise ToolError("%s must be a positive integer" % name)
+    first = start_page or 1
+    last = end_page or total
+    if first > total:
+        raise ToolError("start_page %d is past the last page (%d)"
+                        % (first, total))
+    if last < first:
+        raise ToolError("end_page must not be before start_page")
+    return first, min(last, total)
+
+
+def tool_read_pdf(ctx, path, start_page=None, end_page=None):
+    """Extract the text of a local, unencrypted PDF (issue #317).
+
+    Standard library only: objects (also inside object streams) are
+    read by scanning the file, FlateDecode streams are inflated with
+    zlib, and the text-showing operators (Tj, TJ, ', ") of each page
+    are decoded through the font's ToUnicode CMap where there is one.
+    A PDF it cannot read (encrypted, other stream filters, images
+    only, fonts with no Unicode mapping) gets an error that says so,
+    never bytes passed off as text.
+    """
+    p = _resolve(ctx, path)
+    if not p.is_file():
+        raise ToolError("no such file: %s" % path)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    if size > MAX_PDF_BYTES:
+        raise ToolError("%s is too large for read_pdf (%d bytes; limit %d)"
+                        % (path, size, MAX_PDF_BYTES))
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    try:
+        doc = _PdfDocument(data)
+        pages = doc.pages()
+    except _PdfError as e:
+        raise ToolError("cannot read %s: %s" % (path, e))
+    except (RecursionError, ValueError, IndexError) as e:
+        raise ToolError("cannot read %s: the PDF could not be parsed (%s)"
+                        % (path, type(e).__name__))
+    if not pages:
+        raise ToolError("cannot read %s: no pages found (the file may be "
+                        "damaged or not a PDF document)" % path)
+    first, last = _pdf_page_range(start_page, end_page, len(pages))
+    shown_last = min(last, first + MAX_PDF_PAGES - 1)
+    sections, any_text, skipped, errors = [], False, [], []
+    for number in range(first, shown_last + 1):
+        page, resources = pages[number - 1]
+        try:
+            text, undecodable = doc.page_text(page, resources)
+        except _PdfError as e:
+            errors.append(str(e))
+            sections.append("--- page %d ---\n[not extracted: %s]"
+                            % (number, e))
+            continue
+        except (RecursionError, ValueError, IndexError):
+            errors.append("a page could not be parsed")
+            sections.append("--- page %d ---\n[not extracted: the page "
+                            "could not be parsed]" % number)
+            continue
+        if text:
+            any_text = True
+        elif undecodable:
+            skipped.append(number)
+            text = ("[not extracted: its fonts have no Unicode mapping]")
+        else:
+            text = "[no text on this page]"
+        sections.append("--- page %d ---\n%s" % (number, text))
+    if not any_text:
+        if errors:
+            reason = errors[0]
+        elif skipped:
+            reason = "its fonts have no Unicode mapping"
+        else:
+            reason = ("it may contain only scanned images, which read_pdf "
+                      "cannot OCR")
+        raise ToolError("no extractable text in %s (pages %d-%d): %s"
+                        % (path, first, shown_last, reason))
+    header = "%s: %d page(s)" % (path, len(pages))
+    if (first, shown_last) != (1, len(pages)):
+        header += ", showing pages %d-%d" % (first, shown_last)
+    body = "\n".join([header] + sections)
+    if shown_last < last:
+        body += ("\n... [pages %d-%d not shown: read_pdf returns at most %d "
+                 "pages per call; pass start_page=%d to continue]"
+                 % (shown_last + 1, last, MAX_PDF_PAGES, shown_last + 1))
+    return _truncate(body)
 
 
 def _atomic_write_text(p, content):
@@ -8052,6 +8779,7 @@ TOOL_FUNCS = {
     "read_file": tool_read_file,
     "read_many_files": tool_read_many_files,
     "view_image": tool_view_image,
+    "read_pdf": tool_read_pdf,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "delete_file": tool_delete_file,
@@ -8104,8 +8832,8 @@ WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember"
 # built-in explore/plan roles are restricted to exactly this set, and
 # a selftest pins READ_ONLY_TOOLS and WRITE_TOOLS disjoint.
 READ_ONLY_TOOLS = frozenset({
-    "read_file", "read_many_files", "view_image", "list_files", "repo_digest", "repo_diagram",
-    "setup_manual", "grep",
+    "read_file", "read_many_files", "view_image", "read_pdf", "list_files",
+    "repo_digest", "repo_diagram", "setup_manual", "grep",
     "search_code", "lsp", "task_output", "read_url", "web_search", "site_info",
     "site_check", "loophalt_scan", "use_skill", "list_automations",
     "git_info",
@@ -11797,7 +12525,8 @@ def _provider_label(provider):
 def _describe_call(name, args):
     if name == "run_shell":
         return "$ %s" % args.get("command", "")
-    if name in ("read_file", "write_file", "edit_file", "view_image"):
+    if name in ("read_file", "write_file", "edit_file", "view_image",
+                "read_pdf"):
         return "%s %s" % (name, args.get("path", ""))
     if name == "grep":
         return "grep %r" % args.get("pattern", "")

@@ -1443,6 +1443,28 @@ class Context:
             if c.get("id", 0) <= checkpoint_id]
         return {"checkpoint": target, "undone": undone}
 
+    def undo_last_task(self):
+        """Revert every file change from the last task (fixes #383).
+
+        A task is one user turn: snapshot_conversation records the
+        file-checkpoint seq before it runs, so undoing the task means
+        undoing every file checkpoint recorded after that seq, newest
+        first — creations removed, edits and deletes restored, moves
+        moved back. Unlike rewind_to the conversation is left alone,
+        and the consumed checkpoint is dropped so calling this again
+        steps back one more task. Returns {"checkpoint": cp or None,
+        "undone": [messages]}; cp is None when no task has run yet,
+        and undone is empty when the last task changed no files.
+        """
+        if not self.conversation_checkpoints:
+            return {"checkpoint": None, "undone": []}
+        target = self.conversation_checkpoints.pop()
+        undone = []
+        while (self.checkpoints
+               and self.checkpoints[-1][0] > target.get("file_snapshot_id", 0)):
+            undone.append(self.undo_last())
+        return {"checkpoint": target, "undone": undone}
+
     def undo_last(self):
         if not self.checkpoints:
             return "nothing to undo"
@@ -17905,6 +17927,7 @@ REPL_COMMANDS = [
                       "discovered models), or switch to a named model"),
     ("/plan", "toggle plan mode (read-only until a plan is approved)"),
     ("/undo", "revert the last file change"),
+    ("/undo-task", "revert every file change from the last task (conversation kept; repeat to step back further)"),
     ("/diff", "show everything this session has changed"),
     ("/commit [hint]", "draft a commit message from the session diff and commit the session-changed files after confirmation"),
     ("/copy [code]", "copy the last response to the clipboard via OSC 52 "
@@ -18209,6 +18232,21 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/undo":
         print(ctx.undo_last())
+        return True
+    if line == "/undo-task":
+        result = ctx.undo_last_task()
+        checkpoint = result["checkpoint"]
+        if checkpoint is None:
+            print("Nothing to undo — no task has run yet.")
+        elif not result["undone"]:
+            print("Last task made no file changes — nothing to undo.")
+        else:
+            for note in result["undone"]:
+                print(note)
+            label = checkpoint.get("label") or "last task"
+            print("Undid %r: %d file change(s) reverted. Conversation "
+                  "kept; /undo-task again steps back one more task."
+                  % (label, len(result["undone"])))
         return True
     if line == "/diff":
         print(format_session_diff(ctx))

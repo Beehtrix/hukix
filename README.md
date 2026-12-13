@@ -134,7 +134,8 @@ save the output as `_hukix` in a directory on `$fpath` and run
 
 Inside a session: `/help` lists every command with a one-line
 description — `/doctor` (setup checkup), `/plan`,
-`/scan`, `/undo` (checkpoint rollback),
+`/scan`, `/undo` / `/undo-task` (checkpoint rollback of the last
+file change, or of the whole last task),
 `/save` / `/resume`, `/sessions` (list saved sessions with message
 count and model) and `/sessions search <query>` (full-text search over
 saved sessions), `/compact`, `/skills`, `/agents`, `/exit`. `/model` shows
@@ -356,8 +357,8 @@ one behind; normal completions write no failure report (and clear a
 stale one). Files changed outside the file tools (e.g. by a shell
 command) are not tracked, so they do not appear in the report.
 Writes/edits also snapshot to
-a checkpoint stack (`/undo`); `.hukix.json` configures provider,
-model, shell allowlist prefixes, the shell environment allowlist,
+a checkpoint stack (`/undo`, or `/undo-task` for a whole task);
+`.hukix.json` configures provider, model, shell allowlist prefixes, the shell environment allowlist,
 `no_network`, after-write hooks and lifecycle hooks
 (`PreToolUse` can block a call by exiting 2, `PostToolUse`,
 `UserPromptSubmit`, `Stop`, `SessionStart` — each receives a JSON event

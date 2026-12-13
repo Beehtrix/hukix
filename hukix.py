@@ -6000,6 +6000,13 @@ def _shell_has_chaining(command):
     i = 0
     while i < len(text):
         ch = text[i]
+        if ch == "\\" and not in_single:
+            # An escaped character is literal: \" does not open a quote
+            # (so the ; after it still chains), and \$(...) does not
+            # substitute. Inside single quotes backslash is literal too,
+            # so it escapes nothing there.
+            i += 2
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:

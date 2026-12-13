@@ -2772,6 +2772,22 @@ class TestV03Features(unittest.TestCase):
         out = la.run_tool(ctx, "run_shell", {"command": "echo `id`"})
         self.assertEqual(out, "user declined to run this command")
 
+    def test_shell_allowlist_escaped_quote_still_prompts(self):
+        # \" is a literal quote character, not a quote opener, so the
+        # ; after it really chains a second command and must prompt
+        # even though echo is allowlisted. Same for \'.
+        answers = iter(["n", "n"])
+        ctx = la.Context(self.tmp, auto_yes=False,
+                         input_fn=lambda prompt: next(answers),
+                         print_fn=lambda s: None,
+                         allow_shell=["echo"])
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r'echo \"; echo pwned; echo \"'})
+        self.assertEqual(out, "user declined to run this command")
+        out = la.run_tool(ctx, "run_shell",
+                          {"command": r"echo \'; echo pwned; echo \'"})
+        self.assertEqual(out, "user declined to run this command")
+
     def test_shell_allowlist_quoted_separator_stays_approved(self):
         asked = []
         ctx = la.Context(self.tmp, auto_yes=False,

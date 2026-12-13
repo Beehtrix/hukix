@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Shell allowlist: an escaped quote no longer hides a chained
+  command. `_shell_has_chaining` toggled its quote state on every
+  quote character, so `echo \"; <anything>; echo \"` looked like one
+  quoted argument and ran without the approval prompt even though
+  the shell treats `\"` as a literal quote and `;` as a separator.
+  The scanner now skips the character after a backslash (except
+  inside single quotes, where backslash is literal), which also
+  stops `echo \$(id)` prompting for a substitution that never runs.
+  1 new selftest (886 total).
+
 - Session cost accounting (fixes #35). A small built-in price table (USD per 1M tokens, per provider/model, overridable in `.hukix.json` with the `pricing` key) converts usage to an estimated USD figure; the per-turn line and the session summary (`/cost`, printed on exit, saved with the session and shown in exports) show tokens and estimated cost side by side, always labelled as an estimate. Costs accumulate across compaction (the summariser call is counted) and sub-agent runs (a child's spend rolls into the parent total), and selftests cover the arithmetic for each provider's usage shape, including cached-token pricing (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`, Gemini `cachedContentTokenCount`). 22 new selftests (875 total).
 
 - Run reports preserve partial work on fatal failure (fixes #80). When a run ends abnormally — step/budget/token cap, loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix writes a run report next to the session (`~/.hukix/sessions/<name>.run-report.json`) with the task, the stop reason, the files changed in the session with a diff summary, and the last known todo state, and saves the transcript so far; the next `--resume` / `--continue` (or `/resume`) surfaces it ("last run ended abnormally — run report available"). A provisional report is written before the turn runs and refreshed after every tool step, so even a SIGKILL mid-turn leaves one behind; normal completions write no failure report (and clear a stale one), and the machine-readable result reports the path as `run_report`. 14 new selftests (853 total).

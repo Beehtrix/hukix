@@ -2187,7 +2187,16 @@ def _gitignore_rules(root):
             line = line[:-1]
         if not line:
             continue
-        anchored = "/" in line
+        # A leading "/" anchors the pattern to the root; it is not part
+        # of the path being matched (project-relative paths have no
+        # leading slash), so strip it before compiling the glob —
+        # otherwise "/build" compiles to a regex that can never match.
+        anchored = line.startswith("/")
+        if anchored:
+            line = line[1:]
+            if not line:
+                continue
+        anchored = anchored or "/" in line
         body = _glob_to_regex(line)
         if anchored:
             # A directory-only pattern matches a directory itself or

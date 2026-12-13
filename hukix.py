@@ -146,7 +146,7 @@ class TurnResult(str):
     """
 
     def __new__(cls, text="", stop_reason=TURN_COMPLETED, steps=0,
-                usage=None, cost_usd=0.0):
+                usage=None, cost_usd=0.0, proof_receipt=None):
         if stop_reason not in STOP_REASONS:
             raise ValueError("unknown stop reason %r (expected one of %s)"
                              % (stop_reason, ", ".join(sorted(STOP_REASONS))))
@@ -154,6 +154,8 @@ class TurnResult(str):
         obj.text = str(text or "")
         obj.stop_reason = stop_reason
         obj.steps = int(steps)
+        obj.proof_receipt = proof_receipt or (
+            f"proof: stop_reason={stop_reason}, steps={steps}")
         usage = usage or {}
         obj.usage = {"input": int(usage.get("input", 0) or 0),
                      "output": int(usage.get("output", 0) or 0)}
@@ -12167,10 +12169,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
 
     def _record(stop_reason, text=""):
         """Record the structured result (issue #57) on ctx and stats."""
+        proof = f"proof: stop_reason={stop_reason}, steps={steps_used}"
         result = TurnResult(text, stop_reason=stop_reason,
                             steps=steps_used,
                             usage=_turn_usage(),
-                            cost_usd=round(turn_cost_usd, 4))
+                            cost_usd=round(turn_cost_usd, 4),
+                            proof_receipt=proof)
         ctx.last_turn_outcome = stop_reason
         ctx.last_turn_result = result
         if stats is not None:

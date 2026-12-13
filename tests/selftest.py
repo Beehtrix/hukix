@@ -5310,10 +5310,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
-self.assertIn("self-teacher", skills)
+        self.assertIn("self-teacher", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
                      "self-teacher"):
->>>>>>> b1f26f9 (fix: self Teacher, error diary that improves weekly (#362))
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5333,10 +5332,7 @@ self.assertIn("self-teacher", skills)
         self.assertIn("cache-aside", bp_body)
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
-self.assertIn("log_error", skills["self-teacher"]["body"])
-=======
         self.assertIn("log_error", skills["self-teacher"]["body"])
->>>>>>> b1f26f9 (fix: self Teacher, error diary that improves weekly (#362))
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5348,15 +5344,9 @@ self.assertIn("log_error", skills["self-teacher"]["body"])
         out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
         self.assertIn("N+1", out)
         self.assertIn("Express", out)
-out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
-        self.assertIn("log_error", out)
-        self.assertIn("diary weekly", out)
-=======
         out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
         self.assertIn("log_error", out)
         self.assertIn("diary weekly", out)
->>>>>>> b1f26f9 (fix: self Teacher, error diary that improves weekly (#362))
-
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())

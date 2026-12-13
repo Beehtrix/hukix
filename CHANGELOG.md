@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run reports preserve partial work on fatal failure (fixes #80). When a run ends abnormally — step/budget/token cap, loop detection, provider outage, crash, malformed-call stop, or Ctrl-C — Hukix writes a run report next to the session (`~/.hukix/sessions/<name>.run-report.json`) with the task, the stop reason, the files changed in the session with a diff summary, and the last known todo state, and saves the transcript so far; the next `--resume` / `--continue` (or `/resume`) surfaces it ("last run ended abnormally — run report available"). A provisional report is written before the turn runs and refreshed after every tool step, so even a SIGKILL mid-turn leaves one behind; normal completions write no failure report (and clear a stale one), and the machine-readable result reports the path as `run_report`. 14 new selftests (853 total).
+
 - New `repo_style` tool (fixes #345): samples the repo and returns a
   short style summary inferring naming conventions, formatting, and
   test placement from the existing code — layout and root files,

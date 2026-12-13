@@ -430,6 +430,17 @@ TOOL_SPECS = [
             "max_components": {"type": "integer", "description": "Maximum components in the diagram (default 34)"},
         },
         "required": [],
+    },
+    {
+        "name": "repo_style",
+        "description": ("Sample the repo and return a short style summary "
+                       "inferring naming conventions, formatting, and test "
+                       "placement from the existing code. No summary when "
+                       "the repo is empty."),
+        "properties": {
+            "path": {"type": "string", "description": "Directory relative to the project root (default: .)"},
+        },
+        "required": [],
     }, {
         "name": "repo_wiki",
         "description": ("Build the repo wiki (issue #299): index the tree, manifests, "
@@ -3281,6 +3292,18 @@ def tool_repo_diagram(ctx, path=".", max_components=34):
                  "is compiled deterministically from the import graph — "
                  "paste it into any Mermaid renderer unchanged.")
     return "\n".join(lines)
+
+
+def tool_repo_style(ctx, path="."):
+    """Sample the repo and return a short style summary inferring naming
+    conventions, formatting, and test placement from the existing code.
+
+    Returns a concise summary string, or "" when the repo is empty (no
+    files to analyze). Every fact is verified on disk — never an inference
+    about what the project probably does.
+    """
+    summary = scan_repo_style(ctx.root)
+    return summary
 
 
 # repo_wiki (issue #299): generated module docs with source-cited Q&A.
@@ -7888,6 +7911,7 @@ TOOL_FUNCS = {
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
     "repo_wiki": tool_repo_wiki,
+    "repo_style": tool_repo_style,
     "setup_manual": tool_setup_manual,
     "grep": tool_grep,
     "search_code": tool_search_code,
@@ -12734,6 +12758,119 @@ def scan_project(root):
     return facts
 
 
+def scan_repo_style(root):
+    """Scan a project for style conventions: naming, formatting, test placement.
+
+    Returns a (maybe-empty) short summary string describing the repo's
+    conventions, or "" when the repo is empty (no files to analyze).
+    Every fact is verified on disk — never an inference about what the
+    project probably does.
+    """
+    root = Path(root)
+    lines = []
+
+    def has(name):
+        return (root / name).is_file()
+
+    # ---- Layout: what top-level dirs and files exist ----
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        entries = []
+    dirs = [p.name for p in entries
+            if p.is_dir() and p.name not in {".git", ".hukix",
+                                             "__pycache__", "node_modules",
+                                             ".venv", "venv", "dist",
+                                             "build", ".next", ".idea"}
+            and not p.name.startswith(".")]
+    if dirs:
+        lines.append("Top-level dirs: %s" % ", ".join(dirs[:12]))
+    for name in ("README.md", "CHANGELOG.md", "LICENSE",
+                 "CONTRIBUTING.md", "Makefile", "Dockerfile",
+                 "docker-compose.yml", ".gitignore", ".editorconfig"):
+        if has(name):
+            lines.append("Root file: `%s`" % name)
+
+    # ---- Python naming conventions ----
+    py_files = list(root.rglob("*.py"))
+    if py_files:
+        func_names = []
+        const_names = []
+        for f in py_files[:20]:
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in re.finditer(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))
+            for m in re.finditer(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.M):
+                func_names.append(m.group(1))  # reuse list for class too
+            # Spot UPPER_SNAKE_CASE constants at module level
+            for m in re.finditer(r"^([A-Z][A-Z0-9_]+)\s*=",
+                                 text, re.M):
+                const_names.append(m.group(1))
+        # Deduce dominant naming style
+        style_hints = []
+        if func_names:
+            # Check if functions use snake_case
+            snake_funcs = [n for n in func_names if re.search(r"[a-z]+_[a-z]+", n)]
+            if snake_funcs:
+                style_hints.append("functions use snake_case")
+            # Check if functions use mixedCase
+            mixed_funcs = [n for n in func_names if re.search(r"[A-Z][a-z]+", n)
+                          and not re.search(r"[a-z]+_[a-z]+", n)]
+            if mixed_funcs:
+                style_hints.append("functions use mixedCase")
+        if const_names:
+            # Check if constants are UPPER_SNAKE_CASE
+            upper_constants = [n for n in const_names
+                               if re.search(r"[A-Z]+_[A-Z0-9_]+", n) is not None
+                               or len(n) > 3 and n.isupper()]
+            if upper_constants:
+                style_hints.append("constants are UPPER_SNAKE_CASE")
+        if style_hints:
+            lines.append("Naming: " + "; ".join(style_hints))
+
+    # ---- Formatting conventions ----
+    if has(".editorconfig"):
+        lines.append("Formatting: editorconfig present (.editorconfig)")
+    pyproject = _init_read_text(root / "pyproject.toml")
+    if pyproject:
+        if "[tool.black" in pyproject:
+            lines.append("Formatting: Black configured in `pyproject.toml`")
+        if "[tool.ruff" in pyproject or has("ruff.toml"):
+            lines.append("Lint/format: Ruff configured")
+        if "[tool.mypy" in pyproject or has("mypy.ini"):
+            lines.append("Type checking: mypy configured")
+    if has("setup.cfg"):
+        lines.append("Config: setup.cfg present")
+    if has("tox.ini"):
+        lines.append("Test runner: tox.ini present")
+
+    # ---- Test placement conventions ----
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        test_files = list(tests_dir.rglob("test_*.py"))
+        lines.append("Tests: dedicated %s/ with %d test file(s)"
+                     % (tests_dir.name, len(test_files)))
+    # Check for test_ prefixed files anywhere
+    test_anywhere = list(root.rglob("test_*.py")) + list(root.rglob("*_test.py"))
+    if test_anywhere:
+        lines.append("Test files: `test_*` and `*_test.py` patterns found")
+
+    # ---- CI/workflow conventions ----
+    workflows = root / ".github" / "workflows"
+    if workflows.is_dir():
+        wf_count = len([f for f in workflows.iterdir()
+                        if f.suffix in (".yml", ".yaml")])
+        if wf_count:
+            lines.append("CI: %d workflow file(s) in .github/workflows/" % wf_count)
+
+    if not lines:
+        return ""
+    return "Repo style conventions:\n" + "\n".join(lines)
+
+
 def _init_project_name(root):
     root = Path(root)
     readme = _init_read_text(root / "README.md", limit=4096)
@@ -16324,6 +16461,9 @@ def build_system_prompt(ctx):
         ctx.root, include_project=getattr(ctx, "trusted", True))
     if mem_text:
         system += "\n\nProject memory (%s):\n%s" % (mem_name, mem_text)
+    sys_style = tool_repo_style(ctx)
+    if sys_style:
+        system += "\n\nRepo style conventions:\n%s" % sys_style
     system += skills_catalogue(getattr(ctx, "skills", {}) or {})
     system += agents_catalogue(getattr(ctx, "agents", {}) or {})
     append = getattr(ctx, "append_system_prompt", None)

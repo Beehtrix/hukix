@@ -23,6 +23,19 @@
   in one-shot mode). Sub-agent runs get their own counters, so a
   child's repeats never count against the parent or a sibling.
   7 new selftests (839 total).
+- Task-success eval harness (fixes #13). New `evals/` folder with a
+  runner (`evals/run_evals.py`) that copies each task's fixture to a
+  temp directory, runs the agent one-shot there (configurable via
+  `--agent-cmd` template, so tests use a scripted fake agent), then
+  runs the task's checker and reports pass/fail per task with a
+  summary and exit code. Five starter tasks — fix-the-bug,
+  add-a-function, rename-across-files, write-a-test, follow-the-spec —
+  each with an instruction, a tiny fixture and a stdlib-only checker.
+  Every checker inspects the requested change itself so a no-op agent
+  fails (the rename checker verifies the old name is gone, not just
+  that behaviour still works; write-a-test re-runs the new tests
+  against a deliberately broken implementation). 6 new selftests
+  (885 total).
 
 - `backend-patterns` skill adapted for Hukix (fixes #375): a third
   worked example ships in `.hukix/skills/backend-patterns/`, adapted

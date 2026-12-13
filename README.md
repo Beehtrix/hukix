@@ -424,9 +424,9 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 893 tests, no network or API key —
-                                     # a scripted mock provider drives the
-                                     # real loop and tools end to end
+python3 -m unittest tests.selftest   # full selftest, no network or
+                                     # API key — a scripted mock provider
+                                     # drives the real loop end to end
 ```
 
 Task-success evals live in [`evals/`](evals/README.md): five small
@@ -435,6 +435,13 @@ write-a-test, follow-the-spec), each with an instruction, a fixture
 project and a checker that a no-op agent cannot pass.
 `python3 evals/run_evals.py` runs the agent against each task in a temp
 copy and reports pass/fail per task.
+
+### Contributing
+
+Add a changelog fragment `changes/<name>.md` with your PR (see
+`changes/README.md` and `CONTRIBUTING.md`). Do not edit
+`CHANGELOG.md` and do not pin test counts in the README — shared
+lines like those made every merge conflict with every other open PR.
 
 ### Continuous integration
 

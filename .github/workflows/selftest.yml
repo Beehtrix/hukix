@@ -28,6 +28,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Validate changelog fragments and counts
+        if: matrix.python-version == '3.10'
+        run: |
+          python3 scripts/collect_changelog.py --check
+          python3 scripts/check_counts.py
+
       - name: Run selftest
         run: python3 -m unittest tests.selftest
 

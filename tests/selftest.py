@@ -9539,18 +9539,19 @@ class TestReadmeToolsTable(unittest.TestCase):
 
 
 class TestReadmeSelftestCount(unittest.TestCase):
-    # README advertises how many tests the selftest has; adding a test
-    # must update that number (issue #215).
-    def test_readme_count_matches_suite(self):
+    # The README must NOT pin a selftest count: every PR adding a
+    # test used to edit that same line (and the guard test forced
+    # it), so every merge conflicted with every other open PR.
+    # The suite size is whatever unittest reports; nobody edits a
+    # shared number to keep it true.
+    def test_readme_does_not_pin_suite_count(self):
         text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         block = text[text.index("## Development"):
                      text.index("### Continuous integration")]
-        match = re.search(r"# (\d+) tests", block)
-        self.assertIsNotNone(match, "README has no selftest count")
-        source = (REPO_ROOT / "tests" / "selftest.py").read_text(
-            encoding="utf-8")
-        count = len(re.findall(r"^    def test_", source, re.MULTILINE))
-        self.assertEqual(int(match.group(1)), count)
+        self.assertIsNone(
+            re.search(r"# \d+ tests", block),
+            "README pins a selftest count again; remove the number "
+            "instead of updating it (see CONTRIBUTING.md)")
 
 
 class TestCiWorkflow(unittest.TestCase):

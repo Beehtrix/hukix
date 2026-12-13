@@ -218,6 +218,13 @@ but ignored by the checker, and `hukix doctor` re-checks the
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
 the order base, project memory, skills catalogue, sub-agents catalogue, appended text.
+The agent also keeps an error diary (`.hukix/error-diary.md`): failed
+tool calls are recorded automatically, and the `log_error` tool adds
+the lesson learned from fixing a failure. `/diary` lists it,
+`hukix diary weekly` reviews the past seven days and promotes
+recurring lessons into auto-memory, and `/diary weekly` does the
+same inside a session — run it weekly (cron works) so the agent
+improves instead of repeating the same mistakes.
 Set `HUKIX_DEBUG=1` to print the effective system prompt to stderr
 at startup and after `/clear`, for reproducibility. For a full trace,
 `--debug-file <path>` appends timestamped logs (provider
@@ -258,6 +265,7 @@ a `.vsix`; settings and the command list are in
 | `read_file` / `read_many_files` / `view_image` / `write_file` / `edit_file` / `delete_file` / `move_file` | File work, confined to the project root; deletes and moves are undoable. `read_file` renders a Jupyter notebook (`.ipynb`) cell by cell, summarising cell outputs instead of dumping them. `read_many_files` reads several files (each optionally a line range) in one call, with a per-file error section for missing or unreadable files. `view_image` shows a local image (png/jpg/gif/webp) to the model for visual verification of a site it built |
 | `read_pdf` | Extract the text of a local PDF page by page with the standard library only (Flate, ASCII85 and ASCIIHex streams, object streams, `ToUnicode` CMaps), confined to the project root like `read_file`; at most 50 pages per call, with `start_page`/`end_page` for a range. Encrypted PDFs, scanned images and fonts without a Unicode mapping get an error that says so instead of garbled text |
 | `remember` | Save one distilled project fact to auto-memory (`.hukix/memory.md`, plain Markdown) so later sessions load it into context; secret-looking facts are refused, and `/memory` lists facts with their origin |
+| `log_error` | Record a failure and the lesson learned from fixing it in the error diary (`.hukix/error-diary.md`); failed tool calls are also recorded automatically, and `hukix diary weekly` promotes recurring lessons into auto-memory so later sessions start with them loaded |
 | `list_files` / `grep` | Project navigation and regex search; `list_files` takes an optional glob pattern (e.g. `src/**/*.py`) and respects `.gitignore` unless `include_ignored` is set |
 | `repo_digest` | Pack a directory into one prompt-ready text digest: summary (files, bytes, estimated tokens), directory tree, then delimited file contents. Respects `.gitignore`, skips binary and secret-looking files (`.env`, `*.pem`, `*.key`) by name, and stops at a `max_chars` budget naming the files left out. Optional glob `pattern` |
 | `repo_diagram` | Draw a Mermaid architecture diagram from the real import graph (Python `ast`, JS/TS import/require scan), grouped by top-level directory, capped at `max_components` components (default 34). Every node links to a real file/directory path, validated before rendering; paste the output into any Mermaid renderer unchanged |

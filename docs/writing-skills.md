@@ -4,18 +4,28 @@ A skill is a reusable piece of know-how the agent pulls in when a task
 matches it: a checklist, a procedure, a house style. Skills live in the
 project, in `.hukix/skills/`, or in `~/.hukix/skills/` for use across
 projects. The model loads one on demand with
-the `use_skill` tool. This guide covers the format, the two worked
+the `use_skill` tool. This guide covers the format, the three worked
 examples that ship in this repo, how to test a skill locally, and the
 mistakes that keep a skill from ever firing.
 
-Two complete examples ship in this repo, under `.hukix/skills/`:
+Three complete examples ship in this repo, under `.hukix/skills/`:
 
 - `release-notes` — draft release notes from git history and the
   CHANGELOG when a release is cut.
 - `test-writing` — write selftests for a Hukix change with the
   scripted mock provider and a temp project root.
+- `backend-patterns` — build or review backend APIs, data access,
+  caching, auth and background jobs. This one is adapted for Hukix
+  from the ECC `backend-patterns` skill (affaan-m/ECC): the ECC
+  patterns (resource URLs, handler/service/repository layering,
+  N+1 avoidance, cache-aside, centralised errors, per-resource
+  authorisation, shared-store rate limiting, queues with backoff,
+  structured logs) rewritten for the Flask, FastAPI, Express and
+  Next.js scaffolds Hukix ships, with a Hukix verification step
+  (project tests, endpoint error paths, `loophalt_scan`) instead
+  of the ECC Node/Next-only examples.
 
-Load either one in a session with `use_skill` and read it as the
+Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.
 
 ## The SKILL.md format

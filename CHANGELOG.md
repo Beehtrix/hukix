@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `backend-patterns` skill adapted for Hukix (fixes #375): a third
+  worked example ships in `.hukix/skills/backend-patterns/`, adapted
+  from the ECC backend-patterns skill (affaan-m/ECC) for the Flask,
+  FastAPI, Express and Next.js scaffolds Hukix ships. It covers
+  resource-based API design with pagination and one JSON error
+  shape, handler/service/repository layering, boundary validation
+  with centralised errors, query discipline (needed columns only,
+  N+1 batch-fetch, indexes, parameterised queries, transactions),
+  per-resource auth checks, cache-aside with invalidation and
+  shared-store rate limiting, idempotent background jobs with
+  bounded backoff, and secret-free structured logging, ending with
+  a Hukix verification step (project tests, endpoint error paths,
+  `loophalt_scan`). `docs/writing-skills.md` and the README list it
+  alongside `release-notes` and `test-writing`, and the shipped-
+  examples selftests load it and run it through `use_skill`.
+
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the

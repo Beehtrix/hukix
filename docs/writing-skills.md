@@ -4,11 +4,11 @@ A skill is a reusable piece of know-how the agent pulls in when a task
 matches it: a checklist, a procedure, a house style. Skills live in the
 project, in `.hukix/skills/`, or in `~/.hukix/skills/` for use across
 projects. The model loads one on demand with
-the `use_skill` tool. This guide covers the format, the three worked
+the `use_skill` tool. This guide covers the format, the four worked
 examples that ship in this repo, how to test a skill locally, and the
 mistakes that keep a skill from ever firing.
 
-Three complete examples ship in this repo, under `.hukix/skills/`:
+Four complete examples ship in this repo, under `.hukix/skills/`:
 
 - `release-notes` — draft release notes from git history and the
   CHANGELOG when a release is cut.
@@ -24,6 +24,9 @@ Three complete examples ship in this repo, under `.hukix/skills/`:
   Next.js scaffolds Hukix ships, with a Hukix verification step
   (project tests, endpoint error paths, `loophalt_scan`) instead
   of the ECC Node/Next-only examples.
+- `change-impact` — perform evidence-based impact analysis for a
+  Hukix change before and after it: blast radius, rollback and
+  post-change alignment.
 
 Load any one in a session with `use_skill` and read it as the
 finished article before writing your own.

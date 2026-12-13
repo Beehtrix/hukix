@@ -38,6 +38,15 @@
   alongside `release-notes` and `test-writing`, and the shipped-
   examples selftests load it and run it through `use_skill`.
 
+- `change-impact` skill (adapted from the ECC change-impact skill).
+  `.hukix/skills/change-impact/SKILL.md` ships with the repo's other
+  skills: it performs evidence-based impact analysis for a Hukix
+  change before and after it (blast radius, affected code, data,
+  interfaces, tests, docs, rollback) using real evidence from
+  `read_file`, `grep`, `list_files`, `git grep` and `git diff`, and
+  compares the completed diff with the planned impact. The shipped
+  examples now load through the selftests, and the writing-skills
+  guide and README list it.
 - `.gitignore` leading-slash patterns now work: `/generated/` and
   `/root-only.txt` anchor to the project root (and `!/important.log`
   re-includes only the root file), as git specifies and the

@@ -5252,7 +5252,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
-        for name in ("release-notes", "test-writing", "backend-patterns"):
+        self.assertIn("change-impact", skills)
+        for name in ("release-notes", "test-writing", "backend-patterns",
+                     "change-impact"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5272,6 +5274,8 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-aside", bp_body)
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
+        self.assertIn("unverified", skills["change-impact"]["body"])
+        self.assertIn("git diff", skills["change-impact"]["body"])
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5283,6 +5287,8 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
         self.assertIn("N+1", out)
         self.assertIn("Express", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
+        self.assertIn("git diff", out)
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
@@ -5290,7 +5296,7 @@ class TestSkills(unittest.TestCase):
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
         for needle in ("release-notes", "test-writing", "backend-patterns",
-                       "frontmatter",
+                       "change-impact", "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

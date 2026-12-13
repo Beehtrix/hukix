@@ -336,6 +336,37 @@ additions block containing only the scan facts the file does not
 already state, and appends it on confirmation. Run `/init` again
 after the project changes shape to pick up new commands or layout.
 
+### `INTENT.md` and the intent drift alarm
+
+`INTENT.md` in the project root loads into every session after the
+memory files (and, like them, not at all for an untrusted folder).
+Two kinds of bullet rules are checked deterministically, with no
+model call:
+
+- Under a `Do not touch` heading, each bullet is a path glob
+  (fnmatch against the project-relative path; `secrets/`,
+  `secrets` and `secrets/**` all cover `secrets/key.txt`).
+- Under a `Must keep` heading, each bullet is
+  `<path> contains <text>`, `<path> must not contain <text>`, or
+  `<path> exists` (a bare path also means exists).
+
+The same rules can be written anywhere in the file as
+`- forbid: <glob>` and `- require: <rule>`. All other text is prose
+for the model and is ignored by the checker.
+
+After a successful `write_file`, `edit_file`, `delete_file` or
+`move_file` that conflicts with a rule, the alarm is appended to the
+tool result as `[intent drift alarm] ...` and printed as
+`warning: intent drift: ...`. The change is kept, not blocked:
+fix the change, or update `INTENT.md`. A `Must keep` rule is only
+re-checked when its own path changed, so pre-existing drift does not
+re-alarm on unrelated edits, and editing `INTENT.md` itself never
+alarms. Changes made through `run_shell` are not checked at run
+time; `hukix doctor` re-checks the `Must keep` rules against the
+files on disk whenever `INTENT.md` exists and reports drift as a
+warning (a `Do not touch` glob needs an actual change, so it only
+counts toward the rule total there).
+
 ## Session export
 
 `hukix sessions export <name>` renders a saved session as a clean

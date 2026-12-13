@@ -13179,6 +13179,160 @@ class TestAutoMemory(unittest.TestCase):
         self.assertIn("plan mode", result)
         self.assertEqual(la.load_auto_memory(self.root), [])
 
+class TestIntentDrift(unittest.TestCase):
+    """Intent drift alarm (issue #346): INTENT.md rules warn, not block."""
+
+    INTENT = ("# Intent\n\n"
+              "We keep auth mandatory and secrets out of the repo.\n\n"
+              "## Do not touch\n"
+              "- secrets/**\n"
+              "- config/prod.json\n\n"
+              "## Must keep\n"
+              "- src/auth.py contains \"require_login\"\n"
+              "- src/auth.py must not contain \"debug_bypass\"\n"
+              "- LICENSE exists\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.printed = []
+        self.ctx = la.Context(self.root, auto_yes=True,
+                              print_fn=self.printed.append)
+        (self.root / "src").mkdir(parents=True)
+        (self.root / "src" / "auth.py").write_text(
+            "def require_login():\n    pass\n", encoding="utf-8")
+        (self.root / "LICENSE").write_text("MIT\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_intent(self, text=None):
+        (self.root / "INTENT.md").write_text(
+            self.INTENT if text is None else text, encoding="utf-8")
+
+    def test_parse_sections_and_prefixes(self):
+        rules = la.parse_intent(self.INTENT)
+        self.assertEqual(rules["forbidden"],
+                         ["secrets/**", "config/prod.json"])
+        self.assertEqual(rules["required"], [
+            {"path": "src/auth.py", "kind": "contains",
+             "text": "require_login"},
+            {"path": "src/auth.py", "kind": "absent",
+             "text": "debug_bypass"},
+            {"path": "LICENSE", "kind": "exists", "text": ""}])
+        prefixed = la.parse_intent(
+            "- forbid: vendor/**\n"
+            "- require: src/auth.py contains require_login\n"
+            "- a prose bullet that is not a rule\n")
+        self.assertEqual(prefixed["forbidden"], ["vendor/**"])
+        self.assertEqual(prefixed["required"][0]["text"], "require_login")
+        self.assertIsNone(la.load_intent(self.root))
+
+    def test_no_intent_file_no_alarm(self):
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/key.txt", "content": "x"})
+        self.assertNotIn("intent drift", out)
+        self.assertEqual(la.intent_warnings(self.root), [])
+
+    def test_forbidden_write_warns_and_keeps_change(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "secrets/key.txt", "content": "x"})
+        self.assertIn("wrote secrets/key.txt", out)
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("secrets/**", out)
+        self.assertTrue((self.root / "secrets" / "key.txt").is_file())
+        self.assertTrue(any("intent drift" in line
+                            for line in self.printed), self.printed)
+
+    def test_required_contains_removed_by_edit_warns(self):
+        self._write_intent()
+        la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "src/auth.py",
+                           "old_text": "require_login",
+                           "new_text": "renamed"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("require_login", out)
+
+    def test_must_not_contain_introduced_warns(self):
+        self._write_intent()
+        la.run_tool(self.ctx, "read_file", {"path": "src/auth.py"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "src/auth.py",
+                           "old_text": "pass\n",
+                           "new_text": "pass  # debug_bypass\n"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("debug_bypass", out)
+
+    def test_required_exists_deleted_warns(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "delete_file", {"path": "LICENSE"})
+        self.assertIn("[intent drift alarm]", out)
+        self.assertIn("LICENSE", out)
+        self.assertFalse((self.root / "LICENSE").exists())
+
+    def test_move_into_forbidden_warns(self):
+        self._write_intent()
+        out = la.run_tool(self.ctx, "move_file",
+                          {"src": "LICENSE", "dst": "secrets/LICENSE"})
+        self.assertIn("[intent drift alarm]", out)
+
+    def test_unrelated_change_does_not_realarm(self):
+        self._write_intent()
+        # Pre-existing drift on a required file: an unrelated write
+        # must stay quiet instead of re-alarming on it every time.
+        (self.root / "src" / "auth.py").write_text(
+            "def renamed():\n    pass\n", encoding="utf-8")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "notes.txt", "content": "hi"})
+        self.assertNotIn("intent drift", out)
+
+    def test_editing_intent_itself_does_not_alarm(self):
+        self._write_intent("- forbid: INTENT.md\n")
+        la.run_tool(self.ctx, "read_file", {"path": "INTENT.md"})
+        out = la.run_tool(self.ctx, "edit_file",
+                          {"path": "INTENT.md",
+                           "old_text": "forbid: INTENT.md",
+                           "new_text": "forbid: other/**"})
+        self.assertNotIn("intent drift", out)
+
+    def test_prose_only_intent_produces_no_warnings(self):
+        self._write_intent("# Intent\n\nShip small changes.\n\n"
+                           "- be kind to reviewers\n")
+        out = la.run_tool(self.ctx, "write_file",
+                          {"path": "notes.txt", "content": "hi"})
+        self.assertNotIn("intent drift", out)
+        self.assertEqual(la.intent_warnings(self.root), [])
+
+    def test_intent_loads_as_memory_but_not_untrusted(self):
+        self._write_intent()
+        labels = [label for label, _ in la.load_memory_files(self.root)]
+        self.assertIn("INTENT.md", labels)
+        _name, text = la.load_memory(self.root)
+        self.assertIn("Do not touch", text)
+        labels = [label for label, _ in la.load_memory_files(
+            self.root, include_project=False)]
+        self.assertNotIn("INTENT.md", labels)
+
+    def test_doctor_reports_current_drift_only_with_intent(self):
+        def _intent_check():
+            checks = la.run_doctor_checks(self.ctx, check_endpoint=False)
+            found = [c for c in checks if c["name"] == "Intent (INTENT.md)"]
+            return found[0] if found else None
+
+        self.assertIsNone(_intent_check())
+        self._write_intent()
+        check = _intent_check()
+        self.assertEqual(check["status"], "pass")
+        (self.root / "LICENSE").unlink()
+        check = _intent_check()
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("LICENSE", check["detail"])
+        # Drift warns; it never fails the checkup by itself.
+        self.assertNotEqual(check["status"], "fail")
+
+
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,
     the untrusted path, and `hukix trust`."""

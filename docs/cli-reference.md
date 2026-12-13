@@ -66,6 +66,7 @@ interactive session.
 | `--max-budget-usd` | number (USD) | none | Hard spending cap for the session: the run stops cleanly with outcome `budget_cap` (exit 3) when estimated spend reaches it. Overrides the `max_budget_usd` config key. |
 | `--session-token-budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens: the user is warned at the warn threshold (default 80%, shown in the per-turn tokens line) and the run stops cleanly with outcome `token_limit` (exit 3) when usage reaches the budget; the saved session stays resumable. Overrides the `session_token_budget` config key. |
 | `--token-budget-warn-threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of the session token budget at which to warn. Overrides the `token_budget_warn_threshold` config key. |
+| `--text-tool-calls` | — | off | The model has no native function calling: tools are presented in the system prompt as a documented text protocol (one fenced `tool_call` JSON block per call) and calls are parsed back from its replies; history and results are rendered in the same text form. Same effect as `text_tool_calls: true` in `.hukix.json` or `HUKIX_TEXT_TOOL_CALLS=1`. Native-tool models are unaffected. |
 | `--shell-timeout` | integer (seconds) | `300` | Shell command timeout in seconds. Overrides the `shell_timeout` config key. |
 | `--scanner` | path | auto-detected | Path to `loophalt.py` for the built-in security scan. Overrides `LOOPHALT_SCANNER`. |
 | `--system-prompt` | `TEXT` | built-in prompt | Replace the built-in system prompt with `TEXT` (project memory, skills and any appended prompt still follow it). Mutually exclusive with `--system-prompt-file`. |
@@ -257,6 +258,7 @@ file with `hukix config validate`.
 | `small_model` | non-empty string | the main model | Cheap model for compaction summaries and sub-agent turns. The `--small-model` flag overrides it. |
 | `fallback_models` | array of strings | `[]` | Ordered fallback models tried in order when the primary provider fails with a rate-limit, network, model-not-found or other transient error; auth errors never fall back, and every switch is printed. Each entry is `"provider:model"` or a bare model name (same provider as the primary). Entries that cannot be constructed (e.g. a missing API key) warn and are skipped. |
 | `max_steps` | positive integer | `40` | Max model/tool steps per turn. The `--max-steps` flag overrides it. |
+| `text_tool_calls` | boolean | `false` | Mark the model as having no native function calling; use the text tool-calling protocol (see `--text-tool-calls`). |
 | `max_budget_usd` | positive number (USD) | none | Hard spending cap for the session, priced from the session's token usage. The `--max-budget-usd` flag overrides it. |
 | `session_token_budget` | positive integer (tokens) | none | Hard cap on cumulative session input+output tokens (restored on resume, so a resumed session keeps counting against it). The `--session-token-budget` flag overrides it. |
 | `token_budget_warn_threshold` | number, greater than 0 and less than 1 | `0.8` | Fraction of `session_token_budget` at which the user is warned. The `--token-budget-warn-threshold` flag overrides it. |
@@ -306,6 +308,7 @@ also listed per provider in docs/providers.md.
 | `LOOPHALT_AGENT_MODEL` | — | Fallback model name, used when `HUKIX_MODEL` is unset. |
 | `HUKIX_SMALL_MODEL` | the main model | Cheap model for compaction summaries and sub-agent turns when neither `--small-model` nor the `small_model` config key is set. |
 | `LOOPHALT_AGENT_SMALL_MODEL` | — | Fallback small-model name, used when `HUKIX_SMALL_MODEL` is unset. |
+| `HUKIX_TEXT_TOOL_CALLS` | unset | Set to `1` to use the text tool-calling protocol for models without native function calling (see `--text-tool-calls`). |
 | `HUKIX_CONTEXT_BUDGET` | `150000` (or the provider's own budget) | Token budget the context guard enforces; a positive integer overrides the default. |
 | `HUKIX_CREDENTIALS_FILE` | `~/.hukix/credentials.json` | Where MCP OAuth tokens are stored (see `hukix mcp login`). |
 | `HUKIX_TRUST_FILE` | `~/.hukix/trusted-folders.json` | Where folder trust is stored (see Folder trust below). |

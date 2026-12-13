@@ -33,6 +33,8 @@ hukix sessions rename draft final           # rename a saved session (refuses an
 hukix sessions delete old-run               # delete one saved session (see below)
 hukix skills install https://github.com/me/my-skills  # clone a skill pack into ~/.hukix/skills/ (--project for this project)
 hukix skills list                           # list installed skill packs and their source URLs (update / remove manage them)
+hukix diary                                 # list the error diary (issue #362; see below)
+hukix diary weekly                          # weekly review: promote recurring lessons to auto-memory
 ```
 
 Run `hukix --help` for the same flag list from the shell. This
@@ -113,6 +115,9 @@ interactive session.
 | `hukix sessions search <query...>` | `--limit N` (default 20) | Search message text across saved sessions (case-insensitive; every query word must appear in a session). Prints matching session names with context snippets and the `--resume` command that reopens each one. See Session search below. |
 | `hukix sessions delete <name>` | — | Delete exactly the named saved session's file; other sessions are untouched. Exit 2 with an error when no such session exists or the name is invalid. See Session delete and rename below. |
 | `hukix sessions rename <old> <new>` | — | Rename a saved session so `--resume <new>` finds it. Exit 2 when `<old>` is missing, when `<new>` already names a session (nothing is overwritten), or when either name is invalid. See Session delete and rename below. |
+| `hukix diary` / `hukix diary list` | `--cwd PATH` (default `.`) | List the error diary (`.hukix/error-diary.md`): every recorded failure with its date, category, lesson and origin. Exit 0, even when the diary is empty. See Error diary below. |
+| `hukix diary add <summary...>` | `--category` `NAME` (default `general`), `--lesson` `LESSON`, `--cwd PATH` (default `.`) | Record one failure by hand (flags come before the summary words). The `log_error` tool does the same from inside a session. Exit 2 when the summary is missing or looks like a secret. |
+| `hukix diary weekly` | `--no-promote`, `--cwd PATH` (default `.`) | Review the past seven days of the diary: per-category counts, recurring errors (the same category and summary at least twice), and the lesson candidates. By default the lessons are promoted into auto-memory (`.hukix/memory.md`); `--no-promote` only shows the review. Exit 0. |
 
 
 ## Plugin bundles
@@ -187,6 +192,7 @@ session itself.
 | `/skills` | List project skills. |
 | `/agents` | List sub-agent definitions (`.hukix/agents/*.md`, user-level `~/.hukix/agents/*.md`; legacy `.hukix/agents/` also works) with their tool restrictions and source. |
 | `/memory` | List auto-memory facts (`.hukix/memory.md`) and their origin. |
+| `/diary [weekly\|add <category> <summary>]` | List the error diary; with `weekly`, run the weekly review and promote recurring lessons to auto-memory; with `add`, record one error under a category. |
 | `/init` | Scan the project (layout, stack signals, test/build commands, conventions found in existing config) and draft a starter memory file. Shows the draft and writes `HUKIX.md` only after confirmation; when a memory file already exists, proposes additions to it instead of overwriting. See Project memory and `/init` below. |
 | `/scan [path]` | Run the Loophalt security scan on a path. |
 | `/save [name]` | Save the session (default name: `last`). |
@@ -548,6 +554,34 @@ into a checklist with fixes, without starting a session:
 Each failing check prints a `fix:` line with the concrete next step.
 Exit 0 when every check passes (warnings allowed); exit 1 when any
 check fails, so `hukix doctor` can gate scripts.
+
+## Error diary and weekly review
+
+The error diary (`.hukix/error-diary.md`, plain Markdown you can read,
+edit or delete lines from) is the Self Teacher ledger of mistakes:
+one line per failure, dated and categorised, with the lesson learned
+when there is one.
+
+- Failed tool calls are recorded automatically (category: the tool
+  name, source: the tool), best-effort, without touching the `/undo`
+  stack. Plan-mode blocks, permission refusals and hook blocks are
+  not agent mistakes and are not recorded.
+- `log_error` (tool) and `hukix diary add` (shell) record a failure
+  together with its lesson. Secret-looking text (the same denylist
+  and redactor as auto-memory) is refused on these paths and skipped
+  on the automatic one; nothing secret is stored.
+- `/diary` and `hukix diary` list the diary. `/diary add <category>
+  <summary>` records one entry in the REPL.
+- `hukix diary weekly` (or `/diary weekly`) reviews the past seven
+  days: counts by category, recurring errors (same category and
+  summary at least twice), and lesson candidates. It then promotes
+  those lessons into auto-memory under the usual remember rules
+  (duplicates are skipped, secrets refused, the store cap applies),
+  so the next session loads the lesson instead of re-learning it.
+  `--no-promote` shows the review without saving anything. Running
+  `hukix diary weekly` from cron once a week is the intended rhythm;
+  the shipped `self-teacher` skill (`.hukix/skills/self-teacher/`)
+  tells the agent when to log an error and how to phrase the lesson.
 
 ## Folder trust
 

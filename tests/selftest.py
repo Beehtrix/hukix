@@ -5310,9 +5310,9 @@ class TestSkills(unittest.TestCase):
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
         self.assertIn("backend-patterns", skills)
-        self.assertIn("change-impact", skills)
+        self.assertIn("self-teacher", skills)
         for name in ("release-notes", "test-writing", "backend-patterns",
-                     "change-impact"):
+                     "self-teacher"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
@@ -5332,8 +5332,7 @@ class TestSkills(unittest.TestCase):
         self.assertIn("cache-aside", bp_body)
         self.assertIn("loophalt_scan", bp_body)
         self.assertLessEqual(len(bp_body), 16000)
-        self.assertIn("unverified", skills["change-impact"]["body"])
-        self.assertIn("git diff", skills["change-impact"]["body"])
+        self.assertIn("log_error", skills["self-teacher"]["body"])
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5345,9 +5344,9 @@ class TestSkills(unittest.TestCase):
         out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
         self.assertIn("N+1", out)
         self.assertIn("Express", out)
-        out = la.run_tool(ctx, "use_skill", {"name": "change-impact"})
-        self.assertIn("git diff", out)
-
+        out = la.run_tool(ctx, "use_skill", {"name": "self-teacher"})
+        self.assertIn("log_error", out)
+        self.assertIn("diary weekly", out)
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
@@ -13711,8 +13710,11 @@ class TestShellCompletions(unittest.TestCase):
     def test_bash_completes_subcommands_providers_and_sessions(self):
         self.assertEqual(
             self._bash_complete(["hukix", ""], 1),
-            ["completions", "config", "doctor", "mcp", "plugins",
+            ["completions", "config", "diary", "doctor", "mcp", "plugins",
              "run", "runs", "sessions", "skills", "trust"])
+        self.assertEqual(
+            self._bash_complete(["hukix", "diary", ""], 2),
+            ["list", "add", "weekly"])
         self.assertEqual(
             self._bash_complete(["hukix", "plugins", ""], 2),
             ["list", "validate"])
@@ -14410,6 +14412,227 @@ class TestIntentDrift(unittest.TestCase):
         # Drift warns; it never fails the checkup by itself.
         self.assertNotEqual(check["status"], "fail")
 
+class TestErrorDiary(unittest.TestCase):
+    """Self Teacher (issue #362): error diary + weekly review."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ctx = la.Context(self.root)
+        self.ctx.session_name = "last"
+        self.today = datetime(2026, 12, 13)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_log_error_records_entry_with_lesson(self):
+        result = la.tool_log_error(
+            self.ctx, "Run Shell", "make test failed: missing FOO",
+            "export FOO before running tests")
+        self.assertIn("logged in .hukix/error-diary.md", result)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["category"], "run-shell")
+        self.assertEqual(entries[0]["summary"],
+                         "make test failed: missing FOO")
+        self.assertEqual(entries[0]["lesson"],
+                         "export FOO before running tests")
+        self.assertEqual(entries[0]["source"], "session last")
+        self.assertEqual(entries[0]["date"],
+                         datetime.now().strftime("%Y-%m-%d"))
+        text = (self.root / ".hukix" / "error-diary.md").read_text(
+            encoding="utf-8")
+        self.assertIn("[run-shell] make test failed: missing FOO -> "
+                      "export FOO before running tests", text)
+
+    def test_failed_tool_call_auto_recorded(self):
+        result = la.run_tool(self.ctx, "read_file",
+                             {"path": "missing.txt"})
+        self.assertTrue(result.startswith("error:"), result)
+        # A repeat failure is a second entry: repetitions are the
+        # weekly review's signal, so auto-records never dedupe.
+        la.run_tool(self.ctx, "read_file", {"path": "missing.txt"})
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["category"], "read_file")
+        self.assertIn("missing.txt", entries[0]["summary"])
+        self.assertEqual(entries[0]["lesson"], "")
+        self.assertEqual(entries[0]["source"], "tool read_file")
+        # Auto-records must not pollute the /undo checkpoint stack.
+        self.assertNotIn(
+            "error-diary.md",
+            " ".join(path for _seq, path, _old in self.ctx.checkpoints))
+
+    def test_secrets_refused_and_auto_record_skips(self):
+        for summary in ("password is hunter2hunter2",
+                        "deploy failed token=abcdefgh12345678"):
+            with self.assertRaises(la.ToolError, msg=summary):
+                la.tool_log_error(self.ctx, "tests", summary)
+        la._record_tool_error(self.ctx, "run_shell",
+                              "error: token=abcdefgh12345678 blew up")
+        self.assertEqual(la.load_error_diary(self.root), [])
+        self.assertFalse(
+            (self.root / ".hukix" / "error-diary.md").exists())
+
+    def test_duplicate_manual_entry_not_stored_twice(self):
+        kwargs = dict(category="tests", summary="suite needs FOO set",
+                      lesson="export FOO first", when="2026-12-13")
+        first = la.record_error_entry(self.root, **kwargs)
+        again = la.record_error_entry(self.root, **kwargs)
+        self.assertEqual(first, again)
+        self.assertEqual(len(la.load_error_diary(self.root)), 1)
+        with self.assertRaises(la.ToolError):
+            la.record_error_entry(self.root, "tests", "   ")
+        with self.assertRaises(la.ToolError):
+            la.record_error_entry(self.root, "tests", "x" * 301)
+
+    def test_parse_handwritten_plain_bullet(self):
+        store = self.root / ".hukix" / "error-diary.md"
+        store.parent.mkdir(parents=True)
+        store.write_text("# notes\n\n- ran an old build by hand\n"
+                         "- 2026-12-12 [tests] suite timed out -> "
+                         "raise the timeout (source: tool run_shell)\n",
+                         encoding="utf-8")
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["category"], "general")
+        self.assertEqual(entries[0]["date"], "")
+        self.assertEqual(entries[1]["lesson"], "raise the timeout")
+        self.assertEqual(entries[1]["source"], "tool run_shell")
+
+    def test_weekly_review_groups_recurring_and_window(self):
+        entries = [
+            {"date": "2026-12-13", "category": "run_shell",
+             "summary": "make test failed: missing FOO",
+             "lesson": "export FOO before running tests",
+             "source": "tool run_shell"},
+            {"date": "2026-12-12", "category": "run_shell",
+             "summary": "make test failed: missing FOO",
+             "lesson": "", "source": "tool run_shell"},
+            {"date": "2026-12-13", "category": "edit_file",
+             "summary": "edited before reading the file",
+             "lesson": "read the file before editing it",
+             "source": "session last"},
+            {"date": "2026-12-01", "category": "run_shell",
+             "summary": "old failure", "lesson": "old lesson",
+             "source": ""},
+            {"date": "", "category": "general",
+             "summary": "undated note", "lesson": "", "source": ""},
+        ]
+        review = la.weekly_error_review(entries, today=self.today)
+        self.assertEqual(review["start"], "2026-12-07")
+        self.assertEqual(review["end"], "2026-12-13")
+        self.assertEqual(review["total"], 3)
+        self.assertEqual(review["by_category"],
+                         {"run_shell": 2, "edit_file": 1})
+        self.assertEqual(len(review["recurring"]), 1)
+        self.assertEqual(review["recurring"][0]["count"], 2)
+        self.assertEqual(review["recurring"][0]["lesson"],
+                         "export FOO before running tests")
+        # The recurring lesson promotes once (not again as a single),
+        # plus the one-off recorded lesson.
+        self.assertEqual(len(review["lessons"]), 2)
+        self.assertIn("export FOO before running tests",
+                      review["lessons"][0])
+        self.assertIn("read the file before editing it",
+                      review["lessons"][1])
+        rendered = la.format_weekly_review(review)
+        self.assertIn("[run_shell] x2 make test failed", rendered)
+
+    def test_weekly_promotion_writes_auto_memory_once(self):
+        la.record_error_entry(
+            self.root, "run_shell", "make test failed: missing FOO",
+            lesson="export FOO before running tests",
+            source="tool run_shell", when="2026-12-13")
+        la.record_error_entry(
+            self.root, "run_shell", "make test failed: missing FOO",
+            source="tool run_shell", when="2026-12-12")
+        review, promoted, already = la.promote_weekly_lessons(
+            self.root, today=self.today)
+        self.assertEqual(len(promoted), 1)
+        self.assertEqual(already, [])
+        facts = la.load_auto_memory(self.root)
+        self.assertEqual(len(facts), 1)
+        self.assertIn("export FOO before running tests", facts[0]["fact"])
+        self.assertIn("error diary weekly review", facts[0]["source"])
+        _review2, promoted2, already2 = la.promote_weekly_lessons(
+            self.root, today=self.today)
+        self.assertEqual(promoted2, [])
+        self.assertEqual(len(already2), 1)
+        self.assertEqual(len(la.load_auto_memory(self.root)), 1)
+        # Promoted lessons load into later sessions like any fact.
+        _name, mem_text = la.load_memory(self.root)
+        self.assertIn("export FOO before running tests", mem_text)
+
+    def test_diary_repl_commands(self):
+        la.tool_log_error(self.ctx, "tests", "suite timed out",
+                          "raise the test timeout")
+        printed = []
+        session = la.ReplSession(None, self.ctx, [], "", {}, 40)
+        with patch("builtins.print", printed.append):
+            self.assertTrue(la.handle_repl_command("/diary", session))
+            self.assertTrue(la.handle_repl_command(
+                "/diary add edit_file edited before reading", session))
+            self.assertTrue(
+                la.handle_repl_command("/diary weekly", session))
+            self.assertTrue(la.handle_repl_command("/diary bogus",
+                                                   session))
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("suite timed out", out)
+        self.assertIn("[edit_file] edited before reading", out)
+        self.assertIn("weekly review", out.lower())
+        self.assertIn("error: /diary takes no argument", out)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["category"], "edit_file")
+
+    def test_diary_cli_add_list_weekly(self):
+        printed = []
+        rc = la.run_diary_command(
+            "add", cwd=str(self.root), category="tests",
+            summary="suite timed out", lesson="raise the test timeout",
+            print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        rc = la.run_diary_command("add", cwd=str(self.root),
+                                  summary="  ",
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 2)
+        rc = la.run_diary_command("list", cwd=str(self.root),
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        rc = la.run_diary_command("weekly", cwd=str(self.root),
+                                  promote=False, today=self.today,
+                                  print_fn=printed.append)
+        self.assertEqual(rc, 0)
+        out = "\n".join(str(p) for p in printed)
+        self.assertIn("logged in .hukix/error-diary.md", out)
+        self.assertIn("suite timed out", out)
+        self.assertEqual(la.load_auto_memory(self.root), [])
+        # Through main(): flags before the REMAINDER summary words.
+        with patch("builtins.print", printed.append):
+            rc = la.main(["diary", "add", "--cwd", str(self.root),
+                          "--category", "run_shell", "--lesson",
+                          "export FOO first", "make", "test", "failed"])
+        self.assertEqual(rc, 0)
+        entries = la.load_error_diary(self.root)
+        self.assertEqual(entries[-1]["category"], "run_shell")
+        self.assertEqual(entries[-1]["summary"], "make test failed")
+        self.assertEqual(entries[-1]["lesson"], "export FOO first")
+        # --cwd before the subcommand is honoured, not reset to ".".
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = la.main(["diary", "--cwd", str(self.root), "list"])
+        self.assertEqual(rc, 0)
+        self.assertIn("make test failed", out.getvalue())
+
+    def test_log_error_is_a_write_tool(self):
+        self.assertIn("log_error", la.WRITE_TOOLS)
+        self.assertNotIn("log_error", la.READ_ONLY_TOOLS)
+        self.ctx.plan_mode = True
+        result = la.run_tool(self.ctx, "log_error",
+                             {"category": "tests", "summary": "x broke"})
+        self.assertIn("plan mode", result)
+        self.assertEqual(la.load_error_diary(self.root), [])
 
 class TestFolderTrust(unittest.TestCase):
     """Folder trust (issue #86): first-run prompt, remembered trust,

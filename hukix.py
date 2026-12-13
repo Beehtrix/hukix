@@ -40,6 +40,7 @@ Usage:
   hukix --output-format stream-json "..."  # one-shot; NDJSON events as they happen
   hukix skills install <git-url>   # install a skill pack (list / update / remove manage it)
   hukix wiki [build|ask|status]   # generate the repo wiki under .hukix/wiki/ (overview + module pages)
+  hukix diary [list|add|weekly]   # error diary: list it, record an error, or run the weekly review
 
 Part of the Loophalt family: https://github.com/loophalt
 Scanner: https://github.com/loophalt/loophalt
@@ -416,6 +417,24 @@ TOOL_SPECS = [
             "source": {"type": "string", "description": "Where the fact came from (default: the current session)"},
         },
         "required": ["fact"],
+    },
+    {
+        "name": "log_error",
+        "description": ("Record one failure and the lesson learned from fixing it "
+                        "in the error diary (.hukix/error-diary.md, plain Markdown), "
+                        "so the weekly review can promote recurring lessons into "
+                        "auto-memory. Use it after fixing a non-trivial error or a "
+                        "repeated failure: category is the tool or area (e.g. "
+                        "run_shell, edit_file, tests), summary is what went wrong "
+                        "in one line, lesson is what to do instead next time. "
+                        "Failed tool calls are also recorded automatically, without "
+                        "a lesson. Never record secrets: flagged text is refused."),
+        "properties": {
+            "category": {"type": "string", "description": "Tool or area the error belongs to (e.g. run_shell, tests)"},
+            "summary": {"type": "string", "description": "What went wrong, in one line"},
+            "lesson": {"type": "string", "description": "What to do instead next time, in one line"},
+        },
+        "required": ["category", "summary"],
     },
     {
         "name": "list_files",
@@ -3354,6 +3373,423 @@ def _intent_alarm(ctx, name, args):
     return ("\n[intent drift alarm] %s. The change was kept (this is a "
             "warning, not a block): fix it, or update %s if the intent "
             "has changed." % (joined, INTENT_FILENAME))
+
+# --------------------------------------------------------------------------
+# Self Teacher (issue #362): an error diary that improves weekly
+#
+# Auto-memory stores facts worth keeping; it does not track mistakes.
+# The error diary (.hukix/error-diary.md) is the mistakes ledger, in the
+# same plain-Markdown style:
+#
+#   - 2026-12-13 [run_shell] make test failed: missing FOO env var -> export FOO before running tests (source: tool run_shell)
+#
+# Failed tool calls are recorded automatically (see _record_tool_error
+# in run_tool); the log_error tool records a failure together with the
+# lesson learned from fixing it. The weekly review (`hukix diary
+# weekly`, or /diary weekly) looks at the past seven days, groups
+# repeats, and promotes recurring lessons into auto-memory via the
+# remember rules, so later sessions start with the lesson loaded
+# instead of re-learning it. Secrets are handled exactly as in
+# auto-memory: flagged text is refused on a manual record and skipped
+# on an automatic one.
+# --------------------------------------------------------------------------
+
+ERROR_DIARY_REL = Path(".hukix") / "error-diary.md"
+ERROR_DIARY_MAX_ENTRIES = 500
+ERROR_DIARY_MAX_SUMMARY_CHARS = 300
+ERROR_DIARY_MAX_LESSON_CHARS = 300
+_ERROR_DIARY_LINE_RE = re.compile(
+    r"^-\s+(?P<date>\d{4}-\d{2}-\d{2})\s+\[(?P<category>[^\]]+)\]\s+"
+    r"(?P<summary>.+?)(?:\s+->\s+(?P<lesson>.+?))?"
+    r"(?:\s+\(source:\s*(?P<source>[^)]*)\))?\s*$")
+_ERROR_DIARY_CATEGORY_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _error_diary_file(root):
+    return Path(root) / ERROR_DIARY_REL
+
+
+def _normalise_error_category(category):
+    """Slug for a diary category (tool name, area, ...); 'general' when
+    nothing usable remains."""
+    slug = _ERROR_DIARY_CATEGORY_RE.sub(
+        "-", str(category or "").strip().lower()).strip("-_")
+    return slug[:40].strip("-_") or "general"
+
+
+def _error_diary_date(when=None):
+    """Diary date for `when` (a date/datetime, a YYYY-MM-DD string, or
+    None for today), as a YYYY-MM-DD string."""
+    if when is None:
+        return datetime.now().strftime("%Y-%m-%d")
+    if hasattr(when, "strftime"):
+        return when.strftime("%Y-%m-%d")
+    text = str(when).strip()
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise ToolError("error diary date must be YYYY-MM-DD, got %r"
+                        % (when,))
+
+
+def _diary_clean_text(text):
+    return " ".join(str(text or "").split()).strip()
+
+
+def _diary_check_no_secrets(*texts):
+    for text in texts:
+        if text and (_AUTO_MEMORY_DENY_RE.search(text)
+                     or _redact_secrets(text) != text):
+            raise ToolError(
+                "refusing to record that in the error diary: it looks "
+                "like it contains a secret, and secrets are never "
+                "stored there")
+
+
+def parse_error_diary(text):
+    """Entries from error-diary Markdown: [{date, category, summary,
+    lesson, source}, ...].
+
+    Lines the recorder wrote carry their date and category; a plain
+    bullet added by hand still counts, as a general entry with no
+    date, so editing the file by hand never breaks the review.
+    """
+    entries = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        match = _ERROR_DIARY_LINE_RE.match(line)
+        if match:
+            entries.append({
+                "date": match.group("date"),
+                "category": _normalise_error_category(
+                    match.group("category")),
+                "summary": match.group("summary").strip(),
+                "lesson": (match.group("lesson") or "").strip(),
+                "source": (match.group("source") or "").strip(),
+            })
+        elif line.startswith("- ") and line[2:].strip():
+            entries.append({"date": "", "category": "general",
+                            "summary": line[2:].strip(),
+                            "lesson": "", "source": ""})
+    return entries
+
+
+def load_error_diary(root):
+    """Stored error-diary entries for a project ([] when there are none)."""
+    try:
+        text = _error_diary_file(root).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_error_diary(text)
+
+
+def record_error_entry(root, category, summary, lesson=None, source=None,
+                       when=None, checkpoint_fn=None, dedupe=True):
+    """Append one entry to .hukix/error-diary.md; returns the entry.
+
+    With dedupe (the manual paths) an identical entry for the same day
+    is returned unchanged instead of stored twice; the automatic
+    recorder passes dedupe=False because repetitions are the signal
+    the weekly review counts.
+    """
+    summary = _diary_clean_text(summary)
+    lesson = _diary_clean_text(lesson)
+    if not summary:
+        raise ToolError("error diary needs a non-empty summary of what "
+                        "went wrong")
+    if len(summary) > ERROR_DIARY_MAX_SUMMARY_CHARS:
+        raise ToolError("error summary is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(summary), ERROR_DIARY_MAX_SUMMARY_CHARS))
+    if len(lesson) > ERROR_DIARY_MAX_LESSON_CHARS:
+        raise ToolError("error lesson is too long (%d chars; at most "
+                        "%d) — distil it to one line"
+                        % (len(lesson), ERROR_DIARY_MAX_LESSON_CHARS))
+    category = _normalise_error_category(category)
+    origin = _diary_clean_text(source)
+    _diary_check_no_secrets(summary, lesson, category, origin)
+    date = _error_diary_date(when)
+    entry = {"date": date, "category": category, "summary": summary,
+             "lesson": lesson, "source": origin}
+    path = _error_diary_file(root)
+    existing = load_error_diary(root)
+    if dedupe:
+        for old in existing:
+            if (old["date"] == date and old["category"] == category
+                    and old["summary"].lower() == summary.lower()
+                    and old["lesson"].lower() == lesson.lower()):
+                return old
+    if len(existing) >= ERROR_DIARY_MAX_ENTRIES:
+        raise ToolError("error diary is full (%d entries in %s) — "
+                        "delete stale lines there first"
+                        % (len(existing), ERROR_DIARY_REL))
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if not text.strip():
+        text = ("# Error diary\n\n"
+                "<!-- Mistakes the agent learned from, in date order. "
+                "Failures are added automatically; add a lesson with "
+                "the log_error tool or `hukix diary add`. The weekly "
+                "review promotes recurring lessons to auto-memory. "
+                "-->\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    line = "- %s [%s] %s" % (date, category, summary)
+    if lesson:
+        line += " -> %s" % lesson
+    if origin:
+        line += " (source: %s)" % origin
+    if checkpoint_fn is not None:
+        checkpoint_fn(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, text + line + "\n")
+    return entry
+
+
+def tool_log_error(ctx, category, summary, lesson=None):
+    """Record one failure and its lesson in the error diary (issue #362)."""
+    origin = ("session %s" % ctx.session_name
+              if getattr(ctx, "session_name", None) else "current session")
+    entry = record_error_entry(
+        ctx.root, category, summary, lesson=lesson, source=origin,
+        checkpoint_fn=ctx.checkpoint)
+    outcome = "logged in %s: [%s] %s" % (
+        ERROR_DIARY_REL, entry["category"], entry["summary"])
+    if entry["lesson"]:
+        outcome += " -> %s" % entry["lesson"]
+    return outcome
+
+
+def _record_tool_error(ctx, tool_name, result):
+    """Best-effort automatic diary entry for a failed tool call.
+
+    Never raises and never checkpoints: a diary write must not crash
+    the turn, pollute the /undo stack, or store a flagged secret.
+    """
+    if getattr(ctx, "_diary_recording", False):
+        return
+    if tool_name in ("log_error", "remember"):
+        return  # the diary/auto-memory writers are not diary material
+    root = getattr(ctx, "root", None)
+    if root is None:
+        return
+    summary = ""
+    for raw in str(result or "").splitlines():
+        summary = _diary_clean_text(raw)
+        if summary:
+            break
+    if summary.lower().startswith("error:"):
+        summary = summary[len("error:"):].strip()
+    if not summary:
+        return
+    summary = summary[:ERROR_DIARY_MAX_SUMMARY_CHARS].rstrip()
+    try:
+        ctx._diary_recording = True
+        record_error_entry(root, tool_name, summary,
+                           source="tool %s" % tool_name, dedupe=False)
+    except Exception:
+        pass
+    finally:
+        ctx._diary_recording = False
+
+
+def weekly_error_review(entries, today=None):
+    """Review the past seven days of diary entries (issue #362).
+
+    `today` is a date/datetime (default: today); the window is the
+    seven days ending on it, inclusive, and undated hand-written
+    entries fall outside it. Returns a dict with the window, the
+    entry count, per-category counts, recurring groups (same category
+    and summary seen at least twice, most frequent first) and the
+    lesson candidates to promote: a recurring group's recorded lesson
+    (or a plain-language reminder when none was recorded) and each
+    distinct lesson recorded in the window.
+    """
+    end = (today.strftime("%Y-%m-%d") if hasattr(today, "strftime")
+           else _error_diary_date(today))
+    end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    start_date = end_date - timedelta(days=6)
+    window = []
+    for entry in entries or []:
+        if not entry.get("date"):
+            continue
+        try:
+            day = datetime.strptime(entry["date"], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            continue
+        if start_date <= day <= end_date:
+            window.append(entry)
+    by_category = {}
+    groups = {}
+    for entry in window:
+        category = _normalise_error_category(entry.get("category"))
+        by_category[category] = by_category.get(category, 0) + 1
+        key = (category, _diary_clean_text(entry.get("summary")).lower())
+        group = groups.setdefault(key, {
+            "category": category,
+            "summary": _diary_clean_text(entry.get("summary")),
+            "count": 0, "lesson": ""})
+        group["count"] += 1
+        if not group["lesson"] and entry.get("lesson"):
+            group["lesson"] = _diary_clean_text(entry["lesson"])
+    recurring = sorted(
+        (g for g in groups.values() if g["count"] >= 2),
+        key=lambda g: (-g["count"], g["category"], g["summary"].lower()))
+    lessons = []
+    seen_lessons = set()
+    for group in recurring:
+        if group["lesson"]:
+            fact = ("%s (error diary [%s], seen %d times in the past "
+                    "week)" % (group["lesson"], group["category"],
+                               group["count"]))
+        else:
+            fact = ("Avoid repeating this error [%s]: %s (seen %d "
+                    "times in the past week)"
+                    % (group["category"], group["summary"],
+                       group["count"]))
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    recurring_lessons = {g["lesson"].lower() for g in recurring
+                         if g["lesson"]}
+    for entry in window:
+        lesson = _diary_clean_text(entry.get("lesson"))
+        if not lesson or lesson.lower() in recurring_lessons:
+            continue
+        fact = "%s (error diary lesson, [%s], %s)" % (
+            lesson, _normalise_error_category(entry.get("category")),
+            entry.get("date") or "")
+        fact = " ".join(fact.split())[:AUTO_MEMORY_MAX_FACT_CHARS].rstrip()
+        if fact.lower() not in seen_lessons:
+            seen_lessons.add(fact.lower())
+            lessons.append(fact)
+    return {"start": start_date.strftime("%Y-%m-%d"), "end": end,
+            "total": len(window), "by_category": by_category,
+            "recurring": recurring, "lessons": lessons,
+            "entries": window}
+
+
+def format_weekly_review(review):
+    """Plain-text weekly review: window, counts, repeats, lessons."""
+    lines = ["Error diary weekly review (%s to %s): %d entr%s in the "
+             "past seven days."
+             % (review["start"], review["end"], review["total"],
+                "y" if review["total"] == 1 else "ies")]
+    if review["by_category"]:
+        lines.append("By category: %s" % ", ".join(
+            "%s %d" % (cat, n) for cat, n in
+            sorted(review["by_category"].items(),
+                   key=lambda kv: (-kv[1], kv[0]))))
+    if review["recurring"]:
+        lines.append("Recurring errors:")
+        for group in review["recurring"]:
+            lines.append("- [%s] x%d %s" % (
+                group["category"], group["count"], group["summary"]))
+    else:
+        lines.append("No recurring errors this week.")
+    if review["lessons"]:
+        lines.append("Lessons for auto-memory:")
+        for lesson in review["lessons"]:
+            lines.append("- %s" % lesson)
+    return "\n".join(lines)
+
+
+def promote_weekly_lessons(root, today=None, ctx=None):
+    """Run the weekly review and promote its lessons to auto-memory.
+
+    Returns (review, promoted, already): the review dict from
+    weekly_error_review plus the lesson facts newly saved and the ones
+    auto-memory already held. Facts the remember rules refuse (a
+    secret shape, a full store) are skipped, never stored mangled.
+    """
+    review = weekly_error_review(load_error_diary(root), today=today)
+    ctx = ctx if ctx is not None else Context(root)
+    promoted, already = [], []
+    source = "error diary weekly review %s to %s" % (
+        review["start"], review["end"])
+    for fact in review["lessons"]:
+        try:
+            result = tool_remember(ctx, fact, source=source)
+        except ToolError:
+            continue
+        if result.startswith("already remembered"):
+            already.append(fact)
+        elif result.startswith("remembered"):
+            promoted.append(fact)
+    return review, promoted, already
+
+
+def format_error_diary(root):
+    """The full diary listing (bare `hukix diary` and /diary)."""
+    entries = load_error_diary(root)
+    if not entries:
+        return ("No error diary entries yet (%s). Failed tool calls "
+                "are recorded automatically; record a lesson with "
+                "hukix diary add or the log_error tool."
+                % ERROR_DIARY_REL)
+    lines = ["Error diary (%s) — edit or delete lines there; "
+             "`hukix diary weekly` promotes recurring lessons to "
+             "auto-memory:" % ERROR_DIARY_REL]
+    for entry in entries:
+        head = "- [%s] %s" % (entry["category"], entry["summary"])
+        if entry["date"]:
+            head = "- %s [%s] %s" % (entry["date"], entry["category"],
+                                     entry["summary"])
+        if entry["lesson"]:
+            head += " -> %s" % entry["lesson"]
+        if entry["source"]:
+            head += " (source: %s)" % entry["source"]
+        lines.append(head)
+    return "\n".join(lines)
+
+
+def run_diary_command(action, cwd=".", summary=None, category=None,
+                      lesson=None, promote=True, today=None,
+                      print_fn=print):
+    """`hukix diary [list|add|weekly]`; returns an exit code.
+
+    Exit 0 on success (weekly always succeeds, even with an empty
+    diary); 2 for a usage error such as `add` without a summary.
+    """
+    root = Path(cwd)
+    if action == "add":
+        if not summary or not str(summary).strip():
+            print_fn("error: `hukix diary add` needs a summary of what "
+                     "went wrong")
+            return 2
+        try:
+            entry = record_error_entry(
+                root, category or "general", summary, lesson=lesson,
+                source="hukix diary")
+        except ToolError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        print_fn("logged in %s: [%s] %s" % (
+            ERROR_DIARY_REL, entry["category"], entry["summary"]))
+        return EXIT_OK
+    if action == "weekly":
+        if promote:
+            review, promoted, already = promote_weekly_lessons(
+                root, today=today)
+        else:
+            review = weekly_error_review(load_error_diary(root),
+                                         today=today)
+            promoted, already = [], []
+        print_fn(format_weekly_review(review))
+        if promote and promoted:
+            print_fn("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+            for fact in promoted:
+                print_fn("- %s" % fact)
+        if promote and already:
+            print_fn("%d lesson(s) already in auto-memory."
+                     % len(already))
+        return EXIT_OK
+    print_fn(format_error_diary(root))
+    return EXIT_OK
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
@@ -9030,6 +9466,7 @@ TOOL_FUNCS = {
     "delete_file": tool_delete_file,
     "move_file": tool_move_file,
     "remember": tool_remember,
+    "log_error": tool_log_error,
     "list_files": tool_list_files,
     "repo_digest": tool_repo_digest,
     "repo_diagram": tool_repo_diagram,
@@ -9065,6 +9502,7 @@ TOOL_FUNCS = {
 }
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file", "move_file", "remember",
+               "log_error",
                "run_shell", "shell_session", "write_stdin",
                "scaffold_project", "make_audio", "make_video", "make_automation",
                "remove_automation", "repo_wiki"}
@@ -9374,9 +9812,14 @@ def run_tool(ctx, name, args):
                 pass
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
+    if isinstance(result, str) and result.startswith("error"):
+        # Self Teacher (issue #362): a failed tool call goes in the
+        # error diary (best-effort; early refusals above - plan mode,
+        # permissions, hooks - are not agent mistakes and stay out).
+        _record_tool_error(ctx, name, result)
     post = run_lifecycle_hook(ctx, "PostToolUse",
-                              {"tool_name": name, "tool_input": args or {},
-                               "tool_response": result})
+                               {"tool_name": name, "tool_input": args or {},
+                                "tool_response": result})
     if post["output"]:
         result += "\n[hook PostToolUse exit 0] %s" % post["output"][:800]
     return result
@@ -18390,6 +18833,9 @@ REPL_COMMANDS = [
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
+    ("/diary [weekly|add <category> <summary>]", "list the error diary, "
+     "run its weekly review (promoting recurring lessons to auto-memory), "
+     "or record an error"),
     ("/init", "scan the project and draft a starter memory file (HUKIX.md)"),
     ("/scan [path]", "run the Loophalt security scan on a path"),
     ("/save [name]", "save the session (default name: last)"),
@@ -18676,6 +19122,45 @@ def handle_repl_command(line, session, input_fn=None):
         return True
     if line == "/memory":
         print(format_auto_memory(ctx.root))
+        return True
+    if line == "/diary" or line.startswith("/diary "):
+        arg = line[len("/diary"):].strip()
+        if arg == "weekly":
+            review, promoted, already = promote_weekly_lessons(
+                ctx.root, ctx=ctx)
+            print(format_weekly_review(review))
+            if promoted:
+                print("Promoted to auto-memory (%s):" % AUTO_MEMORY_REL)
+                for fact in promoted:
+                    print("- %s" % fact)
+            if already:
+                print("%d lesson(s) already in auto-memory."
+                      % len(already))
+            return True
+        if arg == "add" or arg.startswith("add "):
+            parts = arg[3:].strip().split(None, 1)
+            if len(parts) < 2:
+                print("error: /diary add <category> <summary>")
+                return True
+            try:
+                record_error_entry(
+                    ctx.root, parts[0], parts[1],
+                    source=("session %s" % ctx.session_name
+                            if getattr(ctx, "session_name", None)
+                            else "current session"),
+                    checkpoint_fn=ctx.checkpoint)
+            except ToolError as e:
+                print("error: %s" % e)
+                return True
+            print("logged in %s: [%s] %s" % (
+                ERROR_DIARY_REL, _normalise_error_category(parts[0]),
+                _diary_clean_text(parts[1])))
+            return True
+        if arg:
+            print("error: /diary takes no argument, `weekly`, or "
+                  "`add <category> <summary>`")
+            return True
+        print(format_error_diary(ctx.root))
         return True
     if line == "/plan":
         ctx.plan_mode = not ctx.plan_mode
@@ -19185,6 +19670,45 @@ def _build_wiki_parser():
     return wiki_ap
 
 
+def _build_diary_parser():
+    diary_ap = argparse.ArgumentParser(
+        prog="hukix diary",
+        description="The Self Teacher error diary (issue #362): mistakes "
+                    "kept in .hukix/error-diary.md. Failed tool calls are "
+                    "recorded automatically; `add` records one by hand, "
+                    "and `weekly` reviews the past seven days and "
+                    "promotes recurring lessons into auto-memory.")
+    diary_ap.add_argument("--cwd", default=".",
+                          help="project root (default: current directory)")
+    sub = diary_ap.add_subparsers(dest="action", metavar="COMMAND")
+    list_ap = sub.add_parser(
+        "list", help="list the error diary (the default with no action)")
+    # Subparser --cwd defaults are SUPPRESS so a --cwd given before the
+    # subcommand is not overwritten by the subparser's own default.
+    list_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                         help="project root (default: current directory)")
+    add_ap = sub.add_parser(
+        "add", help="record one error and its lesson (flags before the "
+                    "summary words)")
+    add_ap.add_argument("--category", default="general", metavar="NAME",
+                        help="tool or area (default: general)")
+    add_ap.add_argument("--lesson", default=None, metavar="LESSON",
+                        help="what to do instead next time")
+    add_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                        help="project root (default: current directory)")
+    add_ap.add_argument("summary", nargs=argparse.REMAINDER,
+                        help="what went wrong, in one line")
+    weekly_ap = sub.add_parser(
+        "weekly", help="review the past seven days and promote recurring "
+                       "lessons to auto-memory")
+    weekly_ap.add_argument("--no-promote", action="store_true",
+                           help="show the review without saving lessons "
+                                "to auto-memory")
+    weekly_ap.add_argument("--cwd", default=argparse.SUPPRESS,
+                           help="project root (default: current directory)")
+    return diary_ap
+
+
 def _add_mcp_add_options(parser):
     """Options shared by `hukix mcp add` in both its parsers."""
     parser.add_argument("name", help="MCP server name")
@@ -19545,7 +20069,7 @@ _hukix_complete() {
         return 0
     fi
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "completions config doctor mcp plugins run runs sessions skills trust" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions config diary doctor mcp plugins run runs sessions skills trust" -- "$cur") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -19601,6 +20125,12 @@ _hukix_complete() {
             fi
             return 0
             ;;
+        diary)
+            if [[ $COMP_CWORD -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "list add weekly" -- "$cur") )
+            fi
+            return 0
+            ;;
     esac
     COMPREPLY=( $(compgen -W "%(flags)s" -- "$cur") )
     return 0
@@ -19644,6 +20174,7 @@ _hukix() {
             'sessions:saved session commands' \\
             'config:configuration commands' \\
             'doctor:run the setup checkup' \\
+            'diary:review the error diary and promote weekly lessons' \\
             'run:run one task (foreground or detached)' \
             'runs:manage detached background runs' \
             'completions:print shell completion scripts' \
@@ -19718,6 +20249,16 @@ _hukix() {
                 '1:plugin folder:_files -/'
             return
             ;;
+        diary)
+            if (( CURRENT == 3 )); then
+                _describe -t commands 'diary subcommand' \\
+                    'list:list the error diary' \\
+                    'add:record an error and its lesson' \\
+                    'weekly:weekly review, promoting recurring lessons'
+                return
+            fi
+            return
+            ;;
         run)
             _arguments \\
                 '--detach[start the task in the background]' \\
@@ -19783,7 +20324,8 @@ def _fish_completions_script():
     for cmd in ("hukix", "hukix"):
         lines += [
             "complete -c %s -f" % cmd,
-            "complete -c %s -n 'not __fish_seen_subcommand_from completions config doctor mcp plugins run runs sessions skills trust' -a 'completions config doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n 'not __fish_seen_subcommand_from completions config diary doctor mcp plugins run runs sessions skills trust' -a 'completions config diary doctor mcp plugins run runs sessions skills trust'" % cmd,
+            "complete -c %s -n '__fish_seen_subcommand_from diary' -a 'list add weekly'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from sessions' -a 'export'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from config' -a 'validate'" % cmd,
             "complete -c %s -n '__fish_seen_subcommand_from runs' -a 'list logs attach stop'" % cmd,
@@ -20321,6 +20863,21 @@ def main(argv=None):
             return 2
         return run_wiki_command(wiki_ns.action, wiki_ns.question,
                                 wiki_ns.cwd)
+    if args[:1] == ["diary"]:
+        diary_ns = _build_diary_parser().parse_args(args[1:])
+        _summary = getattr(diary_ns, "summary", None) or []
+        if _summary[:1] in (["-h"], ["--help"]):
+            # REMAINDER would swallow the flag as summary text.
+            print("usage: hukix diary add [--category NAME] "
+                  "[--lesson LESSON] [--cwd PATH] <summary...>")
+            return 0
+        return run_diary_command(
+            diary_ns.action or "list", cwd=diary_ns.cwd,
+            summary=" ".join(getattr(diary_ns, "summary", None) or "")
+            or None,
+            category=getattr(diary_ns, "category", None),
+            lesson=getattr(diary_ns, "lesson", None),
+            promote=not getattr(diary_ns, "no_promote", False))
     if args[:1] == ["plugins"]:
         if len(args) < 2:
             _build_plugins_parser().print_help()

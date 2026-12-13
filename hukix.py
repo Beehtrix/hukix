@@ -1095,7 +1095,7 @@ class Context:
                  shell_env_allowlist=None, no_network=False,
                  interactive=False, trusted=True, small_model=None,
                  fallback_providers=None,
-                 shell_session_idle_timeout=900):
+                 shell_session_idle_timeout=900, pricing=None):
         self.root = Path(root).resolve()
         self.auto_yes = auto_yes
         self.scanner = scanner  # explicit path to loophalt.py, or None
@@ -1211,6 +1211,23 @@ class Context:
         # as the token usage above, priced by estimate_cost_usd. The
         # --max-budget-usd cap is checked against this total.
         self.session_cost_usd = 0.0
+        # Session cost accounting (issue #35): cached input tokens are
+        # a subset of usage_input (every provider reports them inside
+        # the input count) and are billed at the cached rate; cost is
+        # accumulated in USD at the rates in force when the tokens were
+        # spent, so a mid-session /model switch prices each leg at its
+        # own model's rates. usage_cost_usd stays None until the first
+        # priced reply lands, so "priced at $0" (a local model) and
+        # "never priced" (an unknown model) stay distinguishable;
+        # usage_unpriced counts replies no price was known for. This
+        # is the honest per-model estimate shown to the user; the
+        # budget cap above keeps its own conservative pricing.
+        self.usage_cost_usd = None
+        self.usage_unpriced = 0
+        # Price overrides from .hukix.json ("pricing"); sub-agents
+        # inherit the parent's table (see _run_child_agent).
+        self.pricing = dict(pricing or {})
+        self._usage_lock = threading.Lock()
         # Session token budget (issue #56): set by agent_turn from its
         # session_token_budget / token_budget_warn_threshold arguments
         # so sub-agents can share the remaining budget. None = no cap.
@@ -1228,6 +1245,40 @@ class Context:
         # which leaves agent_turn behaviour exactly as before.
         self.stream_fn = None
         self.event_fn = None
+
+    def note_usage(self, provider_name, model, usage):
+        """Add one provider reply's usage to the session totals
+        (issue #35). Thread-safe: sub-agents roll their spend into
+        the parent concurrently (see absorb_usage)."""
+        if not isinstance(usage, dict):
+            return
+        in_n = _usage_int(usage.get("input"))
+        out_n = _usage_int(usage.get("output"))
+        cached_n = _usage_int(usage.get("cached_input"))
+        cost = estimate_cost(provider_name, model, usage, self.pricing)
+        with self._usage_lock:
+            self.usage_input += in_n
+            self.usage_output += out_n
+            self.usage_cached_input += cached_n
+            if cost is None:
+                if in_n or out_n:
+                    self.usage_unpriced += 1
+            else:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + cost
+
+    def absorb_usage(self, other):
+        """Roll another context's session totals into this one
+        (issue #35): a sub-agent's spend counts towards the parent's
+        session total, so the per-turn line and the session summary
+        price the whole turn, not just the parent's own calls."""
+        with self._usage_lock:
+            self.usage_input += getattr(other, "usage_input", 0)
+            self.usage_output += getattr(other, "usage_output", 0)
+            self.usage_cached_input += getattr(other, "usage_cached_input", 0)
+            other_cost = getattr(other, "usage_cost_usd", None)
+            if other_cost is not None:
+                self.usage_cost_usd = (self.usage_cost_usd or 0.0) + other_cost
+            self.usage_unpriced += getattr(other, "usage_unpriced", 0)
 
     @staticmethod
     def _registry_key(path):
@@ -7319,7 +7370,10 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
                     # must not re-resolve the parent's small_model (issue
                     # #12): a grandchild is impossible (depth cap), but
                     # compaction inside the child uses this same provider.
-                    small_model=None)
+                    small_model=None,
+                    # Issue #35: the child prices its spend from the
+                    # same table/overrides as the parent.
+                    pricing=getattr(ctx, "pricing", None))
     # A named agent (issue #58) is the child's identity: its tool
     # restrictions are enforced by run_tool on this context. An ad-hoc
     # child keeps agent None and is unrestricted.
@@ -7378,13 +7432,11 @@ def _run_child_agent(ctx, task, steps, index=None, agent=None,
         finally:
             ctx.session_cost_usd = (getattr(ctx, "session_cost_usd", 0.0)
                                     + getattr(child, "session_cost_usd", 0.0))
-            ctx.usage_input = (getattr(ctx, "usage_input", 0)
-                               + getattr(child, "usage_input", 0))
-            ctx.usage_output = (getattr(ctx, "usage_output", 0)
-                                + getattr(child, "usage_output", 0))
-            ctx.usage_cached_input = (
-                getattr(ctx, "usage_cached_input", 0)
-                + getattr(child, "usage_cached_input", 0))
+            # Issue #35: the child's spend (tokens, cached share and
+            # estimated cost) rolls into the parent's session totals
+            # — including when the child's turn raised partway, so
+            # tokens already spent are never silently dropped.
+            ctx.absorb_usage(child)
             # A child's background tasks die with the child, not with the
             # parent session (issue #17).
             finish_background_tasks(child)
@@ -10868,8 +10920,11 @@ class OpenAIProvider:
             calls.append(call)
         usage = data.get("usage") or {}
         return {"text": msg.get("content") or "", "tool_calls": calls,
-                "usage": {"input": usage.get("prompt_tokens", 0),
-                          "output": usage.get("completion_tokens", 0)}}
+                "usage": _usage(
+                    usage.get("prompt_tokens", 0),
+                    usage.get("completion_tokens", 0),
+                    cached_input=(usage.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))}
 
     def _tools_payload(self):
         return [{"type": "function",
@@ -10890,8 +10945,12 @@ class OpenAIProvider:
                 raise ToolError("provider error: %s"
                                 % (err.get("message") or err))
             if ev.get("usage"):
-                usage = {"input": ev["usage"].get("prompt_tokens", 0),
-                         "output": ev["usage"].get("completion_tokens", 0)}
+                raw = ev["usage"]
+                usage = _usage(
+                    raw.get("prompt_tokens", 0),
+                    raw.get("completion_tokens", 0),
+                    cached_input=(raw.get("prompt_tokens_details")
+                                  or {}).get("cached_tokens", 0))
             choices = ev.get("choices") or []
             if not choices:
                 continue
@@ -12067,6 +12126,13 @@ def _compact_context(provider, system, messages, budget=DEFAULT_CONTEXT_BUDGET,
         summary = (resp.get("text") or "").strip()
         if not summary:
             raise ValueError("empty summary")
+        if ctx is not None:
+            # The summariser call itself spends tokens (issue #35):
+            # count its usage in the session totals, priced at the
+            # summariser model's rates, never silently dropped.
+            ctx.note_usage(getattr(summariser, "name", None),
+                           getattr(summariser, "model", None),
+                           resp.get("usage") or {})
     except Exception:
         summary = ("(structural summary — the summariser was unavailable)\n"
                    + _message_digest(middle, per_msg=200)[:6000])
@@ -12246,6 +12312,15 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
     call_counts = {}
     usage_in = usage_out = usage_cached = 0
     turn_cost_usd = 0.0
+    # Turn totals for the printed line are the session counters'
+    # delta over this turn (issue #35): compaction calls and
+    # sub-agent runs inside the turn spend real tokens too, and
+    # they belong to this turn's cost.
+    turn_start = (getattr(ctx, "usage_input", 0),
+                  getattr(ctx, "usage_output", 0),
+                  getattr(ctx, "usage_cached_input", 0),
+                  getattr(ctx, "usage_cost_usd", None),
+                  getattr(ctx, "usage_unpriced", 0))
     steps_used = 0
     warned_token_budget = False
 
@@ -12431,10 +12506,8 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
             usage_in += u.get("input", 0)
             usage_out += u.get("output", 0)
             usage_cached += u.get("cached_input", 0)
-            ctx.usage_input = getattr(ctx, "usage_input", 0) + u.get("input", 0)
-            ctx.usage_output = getattr(ctx, "usage_output", 0) + u.get("output", 0)
-            ctx.usage_cached_input = (getattr(ctx, "usage_cached_input", 0)
-                                      + u.get("cached_input", 0))
+            ctx.note_usage(getattr(provider, "name", None),
+                           getattr(provider, "model", None), u)
             if stats is not None:
                 stats["usage"] = _turn_usage()
             # Issue #41: price this call against the spending cap. The
@@ -12594,12 +12667,12 @@ def agent_turn(provider, ctx, messages, user_text, max_steps=40, system=None,
         else:
             ctx.last_turn_outcome = TURN_STEP_CAP
             ctx.print_fn("(stopped after %d steps)" % max_steps)
-        if usage_in or usage_out or session_token_budget is not None:
-            line = "[tokens: %d in" % usage_in
-            if usage_cached:
-                # Issue #28: cached vs uncached input, per turn.
-                line += " (%d cached)" % usage_cached
-            line += " / %d out" % usage_out
+        turn_delta = _turn_usage_delta(ctx, turn_start)
+        if (turn_delta["input"] or turn_delta["output"]
+                or session_token_budget is not None):
+            # Issue #35: tokens and estimated cost side by side,
+            # covering compaction and sub-agent spend in the turn.
+            line = _turn_usage_line(ctx, turn_start)[:-1]
             if session_token_budget is not None:
                 # Issue #56: surface budget pressure in the
                 # per-turn line.
@@ -12637,7 +12710,7 @@ CONFIG_KEYS = {"provider", "model", "small_model", "max_steps", "shell_timeout",
                "allow_shell", "hooks", "mcp_servers", "require_prior_read",
                "max_tool_output_chars", "shell_env_allowlist", "no_network",
                "max_budget_usd", "session_token_budget",
-               "token_budget_warn_threshold", "fallback_models"}
+               "token_budget_warn_threshold", "fallback_models", "pricing"}
 
 MEMORY_FILES = ("HUKIX.md", "AGENTS.md", "CLAUDE.md")
 
@@ -13245,6 +13318,14 @@ def save_session(name, messages, root=None, checkpoints=None,
             # Issue #28: keep the cached share when there is one;
             # sessions saved before this have no such key.
             saved_usage["cached_input"] = int(usage["cached_input"])
+        # Cost (issue #35) is recorded the same way: the accumulated
+        # USD estimate rides in the usage dict when present, and
+        # "cost_unknown" marks a session whose spend was only partly
+        # priced.
+        if usage.get("cost_usd") is not None:
+            saved_usage["cost_usd"] = float(usage["cost_usd"])
+        if usage.get("cost_unknown"):
+            saved_usage["cost_unknown"] = True
     payload = {"version": VERSION,
                "messages": _redact_value(_strip_message_images(messages)),
                "root": str(Path(root).resolve()) if root else None,
@@ -13272,6 +13353,13 @@ def _session_save_kwargs(ctx, provider=None):
              "output": getattr(ctx, "usage_output", 0)}
     if getattr(ctx, "usage_cached_input", 0):
         usage["cached_input"] = getattr(ctx, "usage_cached_input", 0)
+    # cost_usd is saved only once a priced reply has landed (it stays
+    # None for unpriced sessions, so "free" and "never priced" are not
+    # confused); cost_unknown marks partly-priced sessions (#35).
+    if getattr(ctx, "usage_cost_usd", None) is not None:
+        usage["cost_usd"] = ctx.usage_cost_usd
+    if getattr(ctx, "usage_unpriced", 0):
+        usage["cost_unknown"] = True
     return {"provider": getattr(provider, "name", None),
             "model": getattr(provider, "model", None),
             "usage": usage,
@@ -13319,6 +13407,9 @@ def restore_session_checkpoints(ctx, data):
         ctx.usage_input = int(usage.get("input") or 0)
         ctx.usage_output = int(usage.get("output") or 0)
         ctx.usage_cached_input = int(usage.get("cached_input") or 0)
+        ctx.usage_cost_usd = (float(usage["cost_usd"])
+                              if usage.get("cost_usd") is not None else None)
+        ctx.usage_unpriced = 1 if usage.get("cost_unknown") else 0
     if isinstance(data.get("cost_usd"), (int, float)):
         ctx.session_cost_usd = float(data["cost_usd"])
     todos = []
@@ -13695,19 +13786,39 @@ def render_session_markdown(data, name=None):
              "- Model: %s" % _export_text(data.get("model") or "unknown"),
              "- Project: %s" % _export_text(data.get("root") or "unknown")]
     if isinstance(usage, dict):
-        line = ("- Usage: %d input tokens, %d output tokens"
-                % (int(usage.get("input") or 0),
-                   int(usage.get("output") or 0)))
+        line = "- Usage: %d input tokens" % int(usage.get("input") or 0)
         if usage.get("cached_input"):
             line += " (%d cached)" % int(usage["cached_input"])
+        line += ", %d output tokens" % int(usage.get("output") or 0)
         lines.append(line)
     else:
         lines.append("- Usage: not recorded")
-    # Issue #41: the session payload carries the estimated spend priced
-    # by estimate_cost_usd; sessions saved before that have no cost key
-    # and say so instead of inventing a figure.
-    if isinstance(data.get("cost_usd"), (int, float)):
+    # Cost (issue #35): prefer the estimate recorded during the
+    # session; then the budget-priced session spend (#41); otherwise
+    # price the recorded usage from the built-in table when the
+    # provider/model is known. An unpriced model still says so
+    # plainly — no dollar figure is ever invented.
+    recorded = usage.get("cost_usd") if isinstance(usage, dict) else None
+    if recorded is not None:
+        if usage.get("cost_unknown"):
+            lines.append("- Cost: %s+ estimated (recorded during "
+                         "the session; some usage unpriced)"
+                         % _format_usd(float(recorded)))
+        else:
+            lines.append("- Cost: %s estimated (recorded during "
+                         "the session)" % _format_usd(float(recorded)))
+    elif isinstance(usage, dict) and usage.get("cost_unknown"):
+        lines.append("- Cost: not recorded (some usage has no price)")
+    elif isinstance(data.get("cost_usd"), (int, float)):
         lines.append("- Cost: $%.4f estimated" % float(data["cost_usd"]))
+    elif isinstance(usage, dict):
+        estimate = estimate_cost(data.get("provider"),
+                                 data.get("model"), usage)
+        if estimate is not None:
+            lines.append("- Cost: %s estimated (from recorded usage "
+                         "at list prices)" % _format_usd(estimate))
+        else:
+            lines.append("- Cost: not recorded (no price table)")
     else:
         lines.append("- Cost: not recorded")
     lines.append("")
@@ -15755,6 +15866,198 @@ CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "cerebras", "iteracompute"}
 
 
+def _usage_int(value):
+    """A usage count as a non-negative int; unusable values count as 0."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# Built-in price table (issue #35): USD per 1M tokens, from each
+# provider's published list prices. Every figure is an ESTIMATE —
+# providers change prices, and the table is overridable per model in
+# .hukix.json (see "pricing" in CONFIG_KEYS). "*" is a
+# provider-wide rate (local runtimes cost nothing, whatever model is
+# loaded). A provider/model with no entry here has no price: the cost
+# is reported as unknown, never invented.
+DEFAULT_PRICES = {
+    "anthropic": {
+        "claude-opus-4-5": {"input": 5.0, "output": 25.0, "cached_input": 0.50},
+        "claude-opus-4-1": {"input": 15.0, "output": 75.0, "cached_input": 1.50},
+        "claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cached_input": 0.30},
+        "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "cached_input": 0.10},
+        "claude-haiku-3-5": {"input": 0.80, "output": 4.0, "cached_input": 0.08},
+    },
+    "openai": {
+        "gpt-4.1": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "gpt-4.1-mini": {"input": 0.40, "output": 1.60, "cached_input": 0.10},
+        "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+        "gpt-4o": {"input": 2.50, "output": 10.0, "cached_input": 1.25},
+        "gpt-4o-mini": {"input": 0.15, "output": 0.60, "cached_input": 0.075},
+        "gpt-5": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gpt-5-mini": {"input": 0.25, "output": 2.0, "cached_input": 0.025},
+        "o3": {"input": 2.0, "output": 8.0, "cached_input": 0.50},
+        "o4-mini": {"input": 1.10, "output": 4.40, "cached_input": 0.275},
+    },
+    "gemini": {
+        "gemini-3-flash-preview": {"input": 0.50, "output": 3.0, "cached_input": 0.05},
+        "gemini-2.5-pro": {"input": 1.25, "output": 10.0, "cached_input": 0.125},
+        "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached_input": 0.03},
+        "gemini-2.0-flash": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
+    },
+    "groq": {
+        "openai/gpt-oss-120b": {"input": 0.15, "output": 0.75, "cached_input": 0.15},
+        "llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79, "cached_input": 0.59},
+        "qwen-qwq-32b": {"input": 0.29, "output": 0.39, "cached_input": 0.29},
+    },
+    "moonshot": {
+        "kimi-k3": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+        "kimi-k2-0711-preview": {"input": 0.60, "output": 2.50, "cached_input": 0.15},
+    },
+    "mistral": {
+        "codestral-latest": {"input": 0.20, "output": 0.60, "cached_input": 0.20},
+        "mistral-large-latest": {"input": 2.0, "output": 6.0, "cached_input": 2.0},
+        "mistral-medium-latest": {"input": 0.40, "output": 2.0, "cached_input": 0.40},
+        "mistral-small-latest": {"input": 0.10, "output": 0.30, "cached_input": 0.10},
+    },
+    "ollama": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "lmstudio": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "llamacpp": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+    "vllm": {"*": {"input": 0.0, "output": 0.0, "cached_input": 0.0}},
+}
+
+
+def _parse_rates(rates):
+    """(input, output, cached_input) USD per 1M tokens, or None when
+    the rates object is malformed. A missing cached_input rate bills
+    cached tokens at the full input rate (the conservative reading)."""
+    if not isinstance(rates, dict):
+        return None
+    try:
+        in_rate = float(rates.get("input"))
+        out_rate = float(rates.get("output"))
+        cached_rate = float(rates.get("cached_input", in_rate))
+    except (TypeError, ValueError):
+        return None
+    if min(in_rate, out_rate, cached_rate) < 0:
+        return None
+    return (in_rate, out_rate, cached_rate)
+
+
+def _price_for(provider_name, model, pricing=None):
+    """(input, output, cached_input) USD per 1M tokens for a
+    provider/model, or None when no price is known. Config overrides
+    ("pricing" in .hukix.json) win over the built-in table; their
+    keys are "provider/model" for one model or "provider" for every
+    model of a provider. A dated model id prices as its undated form
+    ("claude-sonnet-4-5-20250929" as "claude-sonnet-4-5"); OpenRouter
+    ":free" models cost nothing. Anything else unknown stays unknown
+    — never priced by guessing."""
+    provider_name = (provider_name or "").strip().lower()
+    model = (model or "").strip()
+    overrides = pricing if isinstance(pricing, dict) else {}
+    for key in ("%s/%s" % (provider_name, model), provider_name):
+        parsed = _parse_rates(overrides.get(key))
+        if parsed is not None:
+            return parsed
+    table = DEFAULT_PRICES.get(provider_name) or {}
+    for candidate in (model, re.sub(r"-\d{8}$", "", model)):
+        parsed = _parse_rates(table.get(candidate))
+        if parsed is not None:
+            return parsed
+    parsed = _parse_rates(table.get("*"))
+    if parsed is not None:
+        return parsed
+    if provider_name == "openrouter" and model.endswith(":free"):
+        return (0.0, 0.0, 0.0)
+    return None
+
+
+def estimate_cost(provider_name, model, usage, pricing=None):
+    """Estimated USD cost of one usage dict, or None when the
+    provider/model has no price. Cached input tokens are billed at
+    the cached rate, not the full input rate — they arrive inside
+    `input` for every provider, so they are subtracted from the
+    full-price count first (and clamped to it, in case a provider
+    ever reports more cached than input tokens)."""
+    rates = _price_for(provider_name, model, pricing)
+    if rates is None or not isinstance(usage, dict):
+        return None
+    in_rate, out_rate, cached_rate = rates
+    input_n = _usage_int(usage.get("input"))
+    output_n = _usage_int(usage.get("output"))
+    cached_n = min(_usage_int(usage.get("cached_input")), input_n)
+    return ((input_n - cached_n) * in_rate + cached_n * cached_rate
+            + output_n * out_rate) / 1_000_000
+
+
+def _format_usd(cost):
+    """$X with 4 decimals under $1 (fractions of a cent matter at
+    these volumes), 2 decimals at $1 and above."""
+    if cost is None:
+        return "unknown"
+    if abs(cost) >= 1:
+        return "$%.2f" % cost
+    return "$%.4f" % cost
+
+
+def _cost_suffix(cost, unpriced):
+    """The cost half of a usage line: always labelled an estimate,
+    and honest about unpriced usage instead of inventing a figure."""
+    if unpriced:
+        if cost:
+            return " · est. cost %s+ (some usage unpriced)" % _format_usd(cost)
+        return " · est. cost unknown (some usage unpriced)"
+    return " · est. cost %s" % _format_usd(cost or 0.0)
+
+
+def _turn_usage_delta(ctx, start):
+    """This turn's usage as a dict, from session-counter deltas over
+    ``start`` (a snapshot taken at the turn's start). The
+    "cached_input" key appears only when cached tokens were spent,
+    matching the provider usage shape."""
+    usage = {"input": getattr(ctx, "usage_input", 0) - start[0],
+             "output": getattr(ctx, "usage_output", 0) - start[1]}
+    cached = getattr(ctx, "usage_cached_input", 0) - start[2]
+    if cached:
+        usage["cached_input"] = cached
+    return usage
+
+
+def _turn_usage_line(ctx, start):
+    """Per-turn line (issue #35): tokens and estimated cost side by
+    side, the dollars always labelled an estimate. The delta covers
+    the turn's own calls plus compaction calls and sub-agent spend
+    inside the turn, so the line prices the whole turn."""
+    turn = _turn_usage_delta(ctx, start)
+    inside = "tokens: %d in" % turn["input"]
+    if turn.get("cached_input"):
+        inside += " (%d cached)" % turn["cached_input"]
+    inside += " / %d out" % turn["output"]
+    cost = (getattr(ctx, "usage_cost_usd", None) or 0.0) - (start[3] or 0.0)
+    unpriced = getattr(ctx, "usage_unpriced", 0) - start[4]
+    return "[%s%s]" % (inside, _cost_suffix(cost, unpriced > 0))
+
+
+def session_usage_line(ctx):
+    """Session totals line (issue #35): tokens and estimated cost
+    side by side, or None when nothing was spent yet."""
+    in_n = getattr(ctx, "usage_input", 0)
+    out_n = getattr(ctx, "usage_output", 0)
+    if not in_n and not out_n:
+        return None
+    inside = "Session: %d in" % in_n
+    cached_n = getattr(ctx, "usage_cached_input", 0)
+    if cached_n:
+        inside += " (%d cached)" % cached_n
+    inside += " / %d out" % out_n
+    return inside + _cost_suffix(getattr(ctx, "usage_cost_usd", None),
+                                getattr(ctx, "usage_unpriced", 0) > 0)
+
+
+
 def _config_value_summary(value):
     if isinstance(value, bool):
         return "boolean %r" % value
@@ -15988,6 +16291,48 @@ def validate_config_data(data, path=".hukix.json"):
                   "an array of environment variable names", value)
     if "no_network" in data and not isinstance(data["no_network"], bool):
         error("no_network", "a boolean", data["no_network"])
+    if "pricing" in data:
+        # Issue #35: per-model price overrides, USD per 1M tokens.
+        # Keys are "provider/model" for one model or "provider" for
+        # every model of a provider; rates are non-negative numbers.
+        value = data["pricing"]
+        if not isinstance(value, dict):
+            error("pricing",
+                  "an object mapping \"provider/model\" or \"provider\" to "
+                  "per-1M-token USD rates", value)
+        else:
+            for key, rates in value.items():
+                if not isinstance(key, str) or not key.strip():
+                    error("pricing", "string keys", key)
+                    continue
+                provider_part = key.split("/", 1)[0].strip().lower()
+                if provider_part not in CONFIG_PROVIDERS:
+                    warnings.append(
+                        "%s: pricing.%s: unknown provider %r"
+                        % (path, key, provider_part))
+                if not isinstance(rates, dict):
+                    error("pricing.%s" % key,
+                          "an object with input/output/cached_input USD "
+                          "rates per 1M tokens", rates)
+                    continue
+                unknown_rates = sorted(set(rates)
+                                       - {"input", "output", "cached_input"})
+                if unknown_rates:
+                    warnings.append(
+                        "%s: pricing.%s: unknown rate(s): %s"
+                        % (path, key, ", ".join(unknown_rates)))
+                for rate_key in ("input", "output", "cached_input"):
+                    if rate_key not in rates:
+                        if rate_key != "cached_input":
+                            error("pricing.%s.%s" % (key, rate_key),
+                                  "a non-negative number", rates.get(rate_key))
+                        continue
+                    rate = rates[rate_key]
+                    if (isinstance(rate, bool)
+                            or not isinstance(rate, (int, float))
+                            or rate < 0):
+                        error("pricing.%s.%s" % (key, rate_key),
+                              "a non-negative number", rate)
     if "hooks" in data:
         value = data["hooks"]
         if not isinstance(value, dict):
@@ -16760,6 +17105,7 @@ REPL_COMMANDS = [
                      "(with `code`, copy the last fenced code block)"),
     ("/rewind [id]", "list conversation checkpoints, or rewind messages and files to one"),
     ("/compact [focus]", "summarise old context, keeping a structured state block (task, files, decisions, errors, todos)"),
+    ("/cost", "show session token usage and estimated cost"),
     ("/skills", "list skills and their source"),
     ("/agents", "list sub-agent definitions and their source"),
     ("/memory", "list auto-memory facts and their origin"),
@@ -17109,6 +17455,16 @@ def handle_repl_command(line, session, input_fn=None):
                   % (len(session.messages), saved_messages, saved_tokens))
         else:
             print("Nothing to compact yet.")
+        return True
+    if line == "/cost":
+        # Issue #35: session totals so far — tokens and estimated
+        # cost side by side, including sub-agent and compaction spend
+        # already rolled into the session totals.
+        summary = session_usage_line(ctx)
+        if summary is None:
+            print("No usage recorded yet this session.")
+        else:
+            print(summary)
         return True
     if line == "/copy" or line.startswith("/copy "):
         arg = line[len("/copy"):].strip()
@@ -18840,6 +19196,7 @@ def main(argv=None):
                       cfg.get("shell_env_allowlist") or [])
                   + list(ns.allow_shell_env),
                   no_network=bool(ns.no_network or cfg.get("no_network")),
+                  pricing=cfg.get("pricing") or {},
                   # Cheap model for compaction and sub-agents (issue #12):
                   # --small-model beats HUKIX_SMALL_MODEL, which beats
                   # the small_model config key; unset means the main
@@ -19217,11 +19574,17 @@ def main(argv=None):
         except (EOFError, KeyboardInterrupt):
             print()
             finish_background_tasks(ctx)
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if not line:
             continue
         result = handle_repl_command(line, session)
         if result == "exit":
+            summary = session_usage_line(ctx)
+            if summary is not None:
+                print(summary)
             return 0
         if result is True:
             continue

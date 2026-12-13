@@ -364,7 +364,12 @@ on stdin). `docs/hooks.md` documents the event contract, which events
 can block, and three complete, tested recipes in `examples/hooks/`
 (dangerous-command validator, auto-format on edit, scan on write). Run
 `hukix config validate` to check that file without starting a
-session; invalid values fail before provider or MCP startup. It also declares
+session; invalid values fail before provider or MCP startup. Every
+turn prints its token usage with the estimated USD cost next to it
+(`[tokens: 1234 in / 567 out · est. cost $0.0123]`); `/cost` shows
+the session totals, costs accumulate across compaction and sub-agent
+runs, and `pricing` in `.hukix.json` overrides the built-in
+per-model price table (docs/cli-reference.md). It also declares
 MCP servers (`mcp_servers`: a stdio `command` with env, or a remote
 `url` with `transport` (`streamable-http`, default, or legacy `sse`)
 and optional `headers`; plus an optional per-call `timeout` in
@@ -418,7 +423,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 853 tests, no network or API key —
+python3 -m unittest tests.selftest   # 875 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

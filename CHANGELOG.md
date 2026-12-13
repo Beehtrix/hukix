@@ -33,10 +33,6 @@
   in one-shot mode). Sub-agent runs get their own counters, so a
   child's repeats never count against the parent or a sibling.
   7 new selftests (839 total).
-- Error diary / self-teacher (fixes #362): records failed tool calls
-  with lessons learned, and the `/diary weekly` review groups recurring
-  failures and promotes lessons into auto-memory, helping the agent
-  avoid repeating mistakes. 10 new selftests (903 total).
 - Task-success eval harness (fixes #13). New `evals/` folder with a
   runner (`evals/run_evals.py`) that copies each task's fixture to a
   temp directory, runs the agent one-shot there (configurable via

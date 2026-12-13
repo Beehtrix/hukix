@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- New `repo_style` tool (fixes #345): samples the repo and returns a
+  short style summary inferring naming conventions, formatting, and
+  test placement from the existing code — layout and root files,
+  Python naming, `.editorconfig` / Black / Ruff / mypy config, test
+  placement, and CI workflows — with every fact verified on disk.
+  No summary when the repo is empty, and the summary is also loaded
+  into the system prompt. 6 new selftests (832 total).
+
 - `backend-patterns` skill adapted for Hukix (fixes #375): a third
   worked example ships in `.hukix/skills/backend-patterns/`, adapted
   from the ECC backend-patterns skill (affaan-m/ECC) for the Flask,

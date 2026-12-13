@@ -27,6 +27,7 @@ back to this guide.
 | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat` | Model-dependent | Model-dependent |
 | `cerebras` | `CEREBRAS_API_KEY` | `gpt-oss-120b` | Model-dependent | Model-dependent |
 | `iteracompute` | `ITERACOMPUTE_API_KEY` | `deepseek/deepseek-v4.1-flash` | Model-dependent | Model-dependent |
+| `fireworks` | `FIREWORKS_API_KEY` | `accounts/fireworks/models/deepseek-v3p1` | Model-dependent | Model-dependent |
 | `ollama` | none (local) | `qwen2.5-coder` | Model-dependent | No |
 | `lmstudio` | none (local) | `local-model` (loaded model) | Model-dependent | No |
 | `llamacpp` | none (local) | `local-model` (loaded model) | Model-dependent | No |
@@ -514,6 +515,43 @@ Troubleshooting:
   models are deprecated, so check the name against the current
   catalogue (`gpt-oss-120b`, `qwen-3.8-27b`), and check
   `HUKIX_MODEL` for leftovers.
+
+## Fireworks
+
+- **Get a key:** create one at https://fireworks.ai (API keys in the
+  account settings).
+- **Configure:**
+
+  ```bash
+export FIREWORKS_API_KEY=<redacted>
+  hukix --provider fireworks     # never auto-detected
+  ```
+
+- **Endpoint / default model:** `https://api.fireworks.ai/inference/v1`
+  (OpenAI-compatible), default model
+  `accounts/fireworks/models/deepseek-v3p1`. Both come from Fireworks'
+  OpenAI-compatibility page
+  (https://docs.fireworks.ai/tools-sdks/openai-compatibility) and its
+  Text Models guide
+  (https://docs.fireworks.ai/guides/querying-text-models). The catalogue
+  turns over, so pick another model with `--model` and a full
+  `accounts/fireworks/models/<name>` id.
+- **Limitations:** Fireworks charges per token for serverless models,
+  and a model name that is not in your account's catalogue returns
+  HTTP 404. Inside Muse, a connected Fireworks account is used when
+  `FIREWORKS_API_KEY` is unset.
+
+Troubleshooting:
+
+- **Auth:** `FIREWORKS_API_KEY is not set`, or HTTP 401 for a rejected
+  key. "No provider available" with the key set means auto-detection
+  did not pick Fireworks (it never does) — add `--provider fireworks`.
+- **Rate limit:** HTTP 429 is retried with backoff; sustained limits
+  mean the account's tier needs raising.
+- **Model not found:** HTTP 404 — check the id against
+  https://fireworks.ai/models, and it needs the full
+  `accounts/fireworks/models/<name>` path, and check `HUKIX_MODEL` for
+  leftovers.
 
 ## IteraCompute
 

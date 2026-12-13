@@ -9244,6 +9244,32 @@ class TestCerebrasProvider(unittest.TestCase):
         self.assertEqual(prov.name, "cerebras")
 
 
+class TestFireworksProvider(unittest.TestCase):
+    # Issue #468: opt-in Fireworks AI preset, never auto-detected.
+    def test_make_provider_fireworks(self):
+        saved = dict(os.environ)
+        try:
+            for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+                         "FIREWORKS_API_KEY"):
+                os.environ.pop(name, None)
+            with patch.object(la, "_connector_key", return_value=None):
+                with self.assertRaises(la.ToolError) as caught:
+                    la.make_provider("fireworks")
+            self.assertIn("FIREWORKS_API_KEY is not set",
+                          str(caught.exception))
+            os.environ["FIREWORKS_API_KEY"] = "k"
+            prov = la.make_provider("fireworks")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertIsInstance(prov, la.OpenAIProvider)
+        self.assertEqual(prov.base_url,
+                         "https://api.fireworks.ai/inference/v1")
+        self.assertEqual(prov.model,
+                         "accounts/fireworks/models/deepseek-v3p1")
+        self.assertEqual(prov.name, "fireworks")
+
+
 class TestIteraComputeProvider(unittest.TestCase):
     # Issue #251: opt-in IteraCompute preset, never auto-detected.
     def test_make_provider_iteracompute(self):
@@ -9495,6 +9521,8 @@ class TestProviderGuides(unittest.TestCase):
         "cerebras": ("CEREBRAS_API_KEY", "gpt-oss-120b"),
         "iteracompute": ("ITERACOMPUTE_API_KEY",
                          "deepseek/deepseek-v4.1-flash"),
+        "fireworks": ("FIREWORKS_API_KEY",
+                      "accounts/fireworks/models/deepseek-v3p1"),
         "ollama": (None, "qwen2.5-coder"),
         "lmstudio": (None, "local-model"),
         "llamacpp": (None, "local-model"),

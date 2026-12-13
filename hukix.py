@@ -12648,6 +12648,24 @@ def _make_provider(provider_name=None, model=None):
                               "https://api.iteracompute.com/v1")
         prov.name = "iteracompute"
         return prov
+    if provider_name == "fireworks":
+        # Fireworks AI — an OpenAI-compatible API on its own host, serving
+        # open-weight models (issue #468). The base URL and the default
+        # model are the ones in Fireworks' OpenAI-compatibility docs
+        # (https://docs.fireworks.ai/tools-sdks/openai-compatibility) and
+        # its Text Models guide
+        # (https://docs.fireworks.ai/guides/querying-text-models); pick any
+        # other catalogue id with --model.
+        key = os.environ.get("FIREWORKS_API_KEY")
+        if not key:
+            key = _connector_key("custom.fireworks")
+        if not key:
+            raise ToolError("FIREWORKS_API_KEY is not set")
+        prov = OpenAIProvider(key, model or _model_env()
+                              or "accounts/fireworks/models/deepseek-v3p1",
+                              "https://api.fireworks.ai/inference/v1")
+        prov.name = "fireworks"
+        return prov
     if provider_name in LOCAL_PROVIDER_PRESETS:
         # Local runtime preset — no API key exists or is needed, so a
         # dummy key (the preset name) fills the Authorization header
@@ -16903,7 +16921,7 @@ def run_review(provider, ctx, base="", post=False, pr_fetcher=None,
 CONFIG_PROVIDERS = {"anthropic", "openai", "openai-compatible", "compatible",
                     "ollama", "lmstudio", "llamacpp", "vllm", "gemini",
                     "moonshot", "groq", "openrouter", "mistral", "deepseek",
-                    "cerebras", "iteracompute"}
+                    "cerebras", "iteracompute", "fireworks"}
 
 
 def _usage_int(value):
@@ -18181,6 +18199,7 @@ PROVIDER_KEY_ENVS = {
     "deepseek": ("DEEPSEEK_API_KEY",),
     "cerebras": ("CEREBRAS_API_KEY",),
     "iteracompute": ("ITERACOMPUTE_API_KEY",),
+    "fireworks": ("FIREWORKS_API_KEY",),
     "ollama": (),
     "lmstudio": (),
     "llamacpp": (),

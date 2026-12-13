@@ -14727,8 +14727,11 @@ def _github_slug(root):
         url = _git(root, ["config", "--get", "remote.origin.url"]).strip()
     except ToolError:
         return None
-    m = re.match(r"(?:https?://github\.com/|git@github\.com:)"
-                 r"([^/\s]+)/([^/\s]+?)(?:\.git)?$", url)
+    # https remotes may carry credentials (https://token@github.com/...),
+    # and git also writes ssh remotes as ssh://git@github.com/owner/repo.
+    m = re.match(r"(?:https?://(?:[^@/\s]+@)?github\.com/"
+                 r"|ssh://git@github\.com(?::\d+)?/|git@github\.com:)"
+                 r"([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
     if not m:
         return None
     return (m.group(1), m.group(2))

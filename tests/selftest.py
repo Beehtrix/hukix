@@ -5078,6 +5078,20 @@ class TestPrReview(unittest.TestCase):
                        check=True, env=self.env)
         self.assertIsNone(la._github_slug(Path(self.tmp)))
 
+    def test_github_slug_from_ssh_url_and_credential_remotes(self):
+        for url in ("ssh://git@github.com/loophalt/hukix.git",
+                    "ssh://git@github.com:22/loophalt/hukix",
+                    "https://x-access-token:secret@github.com/loophalt/hukix.git",
+                    "https://github.com/loophalt/hukix/"):
+            subprocess.run(["git", "-C", self.tmp, "remote", "set-url",
+                            "origin", url], check=True, env=self.env)
+            self.assertEqual(la._github_slug(Path(self.tmp)),
+                             ("loophalt", "hukix"), url)
+        subprocess.run(["git", "-C", self.tmp, "remote", "set-url",
+                        "origin", "ssh://git@gitlab.com/loophalt/hukix.git"],
+                       check=True, env=self.env)
+        self.assertIsNone(la._github_slug(Path(self.tmp)))
+
     def test_fetch_pr_uses_metadata_and_diff_endpoints(self):
         fake = self._fake_urlopen()
         pr = la.fetch_pr("loophalt", "hukix", 123, urlopen=fake)

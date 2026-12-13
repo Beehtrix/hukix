@@ -14557,6 +14557,67 @@ def _export_text(value):
     return _redact_secrets(strip_untrusted_markers(text))
 
 
+def _image_placeholder(value):
+    """Placeholder for an image payload in an export (issue #395).
+
+    Names the media type when the payload carries one, never the
+    payload itself, so an export stays small and carries no base64
+    blobs. ``value`` is an image content block or a tool message's
+    attached image dict.
+    """
+    media = ""
+    candidates = [value]
+    if isinstance(value, dict):
+        for key in ("source", "inline_data", "image_url"):
+            if isinstance(value.get(key), dict):
+                candidates.append(value[key])
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        for key in ("media_type", "mime_type", "mediaType"):
+            found = candidate.get(key)
+            if isinstance(found, str) and found.strip():
+                media = " ".join(found.split())[:80]
+                break
+        if media:
+            break
+    return "[image: %s]" % media if media else "[image]"
+
+
+def _export_content_text(value):
+    """Readable export text for one message's content (issue #395).
+
+    Saved messages carry plain-string content, but a live session can
+    hold structured content blocks. Text blocks render as their text;
+    image blocks render as a placeholder (see _image_placeholder);
+    any other block keeps its JSON form. Non-list content passes
+    through unchanged for _export_text to render and redact.
+    """
+    if not isinstance(value, list):
+        return value
+    parts = []
+    for block in value:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict):
+            btype = str(block.get("type") or "")
+            source = block.get("source")
+            is_image = ("image" in btype or "image_url" in block
+                        or "inline_data" in block
+                        or (isinstance(source, dict) and "data" in source))
+            if is_image:
+                parts.append(_image_placeholder(block))
+            elif isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block.get("content"), str):
+                parts.append(block["content"])
+            else:
+                parts.append(json.dumps(block, indent=2, default=str))
+        else:
+            parts.append(str(block))
+    return "\n".join(parts)
+
+
 def _md_fence(text, info=""):
     """A fenced code block whose fence outlasts any backticks inside."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
@@ -14582,6 +14643,9 @@ def render_session_markdown(data, name=None):
     Long tool results and tool-call arguments are truncated with a
     note. Header fields the payload does not carry (sessions saved
     before provider/model/usage were recorded) say so plainly.
+    A payload with todos gets a task-list section; structured
+    content blocks render as text with image payloads replaced by
+    placeholders (issue #395).
     """
     data = data if isinstance(data, dict) else {}
     usage = data.get("usage")
@@ -14628,11 +14692,33 @@ def render_session_markdown(data, name=None):
     else:
         lines.append("- Cost: not recorded")
     lines.append("")
+    # Issue #395: the saved payload records the session's todo plan
+    # (see restore_session_checkpoints); render it as a task list
+    # instead of dropping it. Sessions saved before todos were
+    # persisted have no usable "todos" and get no section.
+    raw_todos = data.get("todos")
+    if isinstance(raw_todos, list):
+        todo_lines = []
+        for item in raw_todos:
+            if not isinstance(item, dict) or "text" not in item:
+                continue
+            status = item.get("status", "pending")
+            if status not in ("pending", "in_progress", "done"):
+                status = "pending"
+            text = " ".join(_export_text(item["text"]).split())
+            if not text:
+                continue
+            suffix = " (in progress)" if status == "in_progress" else ""
+            todo_lines.append("- [%s] %s%s"
+                              % ("x" if status == "done" else " ",
+                                 text, suffix))
+        if todo_lines:
+            lines += ["## Todos", ""] + todo_lines + [""]
     for message in data.get("messages") or []:
         if not isinstance(message, dict):
             continue
         role = message.get("role") or "message"
-        content = _export_text(message.get("content"))
+        content = _export_text(_export_content_text(message.get("content")))
         if role == "user":
             lines += ["## User", "", content, ""]
         elif role == "assistant":
@@ -14655,6 +14741,12 @@ def render_session_markdown(data, name=None):
                       % _export_text(message.get("name") or "tool"), ""]
             shown, note = _truncate_for_export(content)
             lines += [_md_fence(shown) + note, ""]
+            # A live session's view_image result carries the image
+            # payload on the message; saved sessions strip it. Either
+            # way the export names it, never embeds it (issue #395).
+            if isinstance(message.get("image"), dict):
+                lines += [_export_text(_image_placeholder(message["image"])),
+                          ""]
         else:
             lines += ["## %s" % _export_text(str(role).title()), "",
                       content, ""]
@@ -14664,7 +14756,9 @@ def render_session_markdown(data, name=None):
 def export_session(name, output=None):
     """`hukix sessions export <name>`: Markdown to stdout or a file.
 
-    Returns 0 on success, 2 when no such saved session exists.
+    Returns 0 on success, 2 when no such saved session exists or the
+    --output path cannot be written (issue #395: a clean error, not a
+    traceback). Parent directories of --output are created as needed.
     """
     data = load_session_data(name)
     if data is None:
@@ -14673,7 +14767,14 @@ def export_session(name, output=None):
         return 2
     text = render_session_markdown(data, name=name or "last")
     if output:
-        Path(output).write_text(text, encoding="utf-8")
+        try:
+            target = Path(output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as e:
+            print("error: could not write export to %s: %s" % (output, e),
+                  file=sys.stderr)
+            return 2
         print("Exported to %s" % output)
     else:
         sys.stdout.write(text)
@@ -18388,11 +18489,16 @@ def handle_repl_command(line, session, input_fn=None):
             data = {"messages": session.messages,
                     "root": str(ctx.root),
                     "saved_at": datetime.now().isoformat(timespec="seconds"),
+                    "todos": copy.deepcopy(ctx.todos or []),
                     **_session_save_kwargs(ctx, session.provider)}
         out_path = ctx.root / (re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
                                + ".md")
-        out_path.write_text(render_session_markdown(data, name=name),
-                            encoding="utf-8")
+        try:
+            out_path.write_text(render_session_markdown(data, name=name),
+                                encoding="utf-8")
+        except OSError as e:
+            print("Could not write export to %s: %s" % (out_path, e))
+            return True
         print("Exported to %s" % out_path)
         return True
     if line == "/sessions" or line.startswith("/sessions "):

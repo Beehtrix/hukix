@@ -9,6 +9,16 @@
   placement, and CI workflows — with every fact verified on disk.
   No summary when the repo is empty, and the summary is also loaded
   into the system prompt. 6 new selftests (832 total).
+- Loop detection (fixes #7). The agent loop now counts identical
+  (tool, arguments) calls per run — arguments are canonicalised, so
+  dict key order does not disguise a repeat, and interleaving different
+  calls does not reset a count. The 3rd identical call still runs but
+  its result carries a system observation telling the model it is
+  looping and must change approach; the 5th is not executed and stops
+  the run with a clear message (outcome `loop_detected`, exit code 3
+  in one-shot mode). Sub-agent runs get their own counters, so a
+  child's repeats never count against the parent or a sibling.
+  7 new selftests (839 total).
 
 - `backend-patterns` skill adapted for Hukix (fixes #375): a third
   worked example ships in `.hukix/skills/backend-patterns/`, adapted

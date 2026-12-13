@@ -608,6 +608,36 @@ undoes the file changes made after it, and saves the rewound state
 as a new `fork-<id>-<timestamp>` session — continue from there with
 `--resume fork-<id>-<timestamp>`. The original session is untouched.
 
+## Run reports
+
+If a run ends abnormally — step/budget/token cap, loop detection,
+provider outage, crash, malformed-call stop, or Ctrl-C — Hukix writes a
+run report next to the session (`~/.hukix/sessions/<name>.run-report.json`) with the
+task, the stop reason, the files changed in the session with a diff
+summary (created / modified / deleted / moved, with added and removed
+line counts), and the last known todo state, and saves the transcript
+so far with the session. The next `--resume` / `--continue` (or
+`/resume` in the REPL) surfaces it before the new turn starts:
+
+```
+Last run ended abnormally (step_cap) — run report available: /home/you/.hukix/sessions/last.run-report.json
+Task: rewrite the thing
+Files changed: hello.txt (modified)
+Still to do: finish the thing [in_progress]
+```
+
+A provisional report (`stop_reason: "in_progress"`) is written
+before the turn runs and refreshed after every tool step, so even a
+SIGKILL mid-turn — which no handler can observe — leaves a report
+behind with the last known state. Normal completions write no
+failure report (and clear a stale one). Files changed outside the
+file tools (for example by a shell command) are not checkpointed and
+do not appear in the report; the file list is the session's net
+change via its file checkpoints. Secrets are redacted from the
+report the same way they are from saved sessions. In the machine-readable
+formats the report path is reported as the `run_report` field
+(`null` when no report was written).
+
 ## Exit codes (one-shot mode)
 
 Exit status is part of the CLI contract: shell scripts and CI must be able
@@ -653,7 +683,7 @@ The `json` result object (also the final `result` event in
 `stream-json`):
 
 ```json
-{"outcome": "completed", "exit_code": 0, "text": "Done — added the login form.", "stop_reason": "completed", "session_id": "last", "usage": {"input": 1200, "output": 340}, "cost_usd": 0.0087, "steps": 3, "requeries": 0}
+{"outcome": "completed", "exit_code": 0, "text": "Done — added the login form.", "stop_reason": "completed", "session_id": "last", "usage": {"input": 1200, "output": 340}, "cost_usd": 0.0087, "steps": 3, "run_report": null, "requeries": 0}
 ```
 
 Every run ends with exactly one structured stop reason, from the
@@ -668,7 +698,9 @@ before producing one). `session_id` is the session name for the run
 usage (`input` / `output`), `cost_usd` the estimated cost of the turn
 in USD (0.0 when nothing was spent), `steps` the number of provider
 calls made this turn, and `requeries` how many malformed-call
-requeries were spent. In plain (non-JSON) one-shot mode a
+requeries were spent. `run_report` is the path of the run report
+written for an abnormal ending (see Run reports above), or `null`
+when the run completed normally. In plain (non-JSON) one-shot mode a
 non-completed run's stderr message also names the reason verbatim,
 e.g. `(stop_reason: step_cap)`. Automation run history and log lines
 and detached run records carry the same verbatim `stop_reason`

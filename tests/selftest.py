@@ -5236,13 +5236,27 @@ class TestSkills(unittest.TestCase):
         skills = la.load_skills(REPO_ROOT)
         self.assertIn("release-notes", skills)
         self.assertIn("test-writing", skills)
-        for name in ("release-notes", "test-writing"):
+        self.assertIn("backend-patterns", skills)
+        for name in ("release-notes", "test-writing", "backend-patterns"):
             desc = skills[name]["description"]
             self.assertTrue(desc, name)
             self.assertNotIn("\n", desc, name)
             self.assertLessEqual(len(desc), 120, name)
         self.assertIn("CHANGELOG", skills["release-notes"]["body"])
         self.assertIn("ScriptedProvider", skills["test-writing"]["body"])
+        # backend-patterns is the ECC skill adapted for Hukix: the
+        # body names its origin and the Hukix scaffolds, and carries
+        # the load-bearing patterns (layering, N+1, cache-aside)
+        # rather than the ECC Node-only code samples.
+        bp_body = skills["backend-patterns"]["body"]
+        self.assertIn("ECC", bp_body)
+        self.assertIn("scaffold_project", bp_body)
+        self.assertIn("FastAPI", bp_body)
+        self.assertIn("N+1", bp_body)
+        self.assertIn("repository", bp_body.lower())
+        self.assertIn("cache-aside", bp_body)
+        self.assertIn("loophalt_scan", bp_body)
+        self.assertLessEqual(len(bp_body), 16000)
 
     def test_shipped_examples_usable_via_use_skill(self):
         ctx = la.Context(self.tmp, print_fn=lambda s: None)
@@ -5251,13 +5265,17 @@ class TestSkills(unittest.TestCase):
         self.assertIn("git log", out)
         out = la.run_tool(ctx, "use_skill", {"name": "test-writing"})
         self.assertIn("tests/selftest.py", out)
+        out = la.run_tool(ctx, "use_skill", {"name": "backend-patterns"})
+        self.assertIn("N+1", out)
+        self.assertIn("Express", out)
 
     def test_guide_exists_and_matches_examples(self):
         guide = REPO_ROOT / "docs" / "writing-skills.md"
         self.assertTrue(guide.is_file())
         text = guide.read_text(encoding="utf-8")
         lowered = text.lower()
-        for needle in ("release-notes", "test-writing", "frontmatter",
+        for needle in ("release-notes", "test-writing", "backend-patterns",
+                       "frontmatter",
                        "slash command", "common mistakes", "16,000"):
             self.assertIn(needle, lowered, needle)
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

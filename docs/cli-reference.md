@@ -176,6 +176,7 @@ session itself.
 | `/model [name]` | Show the current model (with a local preset — `ollama`, `lmstudio`, `llamacpp`, `vllm` — also list the models the runtime reports from `GET /models`), or switch to a named model. |
 | `/plan` | Toggle plan mode (read-only until a plan is approved). |
 | `/undo` | Revert the last file change. |
+| `/undo-task` | Revert every file change from the last task in one command (creations removed, edits/deletes restored, moves moved back). The conversation is kept, unlike `/rewind`; repeat to step back one more task. |
 | `/diff` | Show everything this session has changed (unified diff per file, with added/removed line counts). |
 | `/commit [hint]` | Draft a conventional commit message from the session diff (small model when configured), show it, and — only after confirmation — stage and commit just the session-changed files. Unrelated dirty files are listed and never included. |
 | `/copy [code]` | Copy the last assistant response (plain text) to the clipboard using the OSC 52 terminal escape, which also works over SSH. With `code`, copy the last fenced code block instead; if there is none, print a message and copy nothing. Your terminal must allow OSC 52 clipboard writes. |
@@ -660,6 +661,9 @@ it lists the checkpoints, prompts for an id when none is given,
 undoes the file changes made after it, and saves the rewound state
 as a new `fork-<id>-<timestamp>` session — continue from there with
 `--resume fork-<id>-<timestamp>`. The original session is untouched.
+`/undo-task` is the lighter form: it reverts only the files the last
+task changed, keeps the conversation as it is, and each repeat steps
+back one more task.
 
 ## Run reports
 

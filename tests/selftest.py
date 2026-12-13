@@ -12097,6 +12097,89 @@ class TestConversationCheckpoints(unittest.TestCase):
         self.assertIn("Rewound to checkpoint", out.getvalue())
         self.assertEqual(messages, [{"role": "user", "content": "hello"}])
 
+    def test_undo_last_task_reverts_whole_task_and_steps_back(self):
+        # Issue #383: one call reverts every file change of the last
+        # task (edit + creation + delete), earlier tasks stay put, and
+        # a second call steps back one more task.
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        (self.root / "c.txt").write_text("keep", encoding="utf-8")
+        self.ctx.snapshot_conversation([], "first task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        self.ctx.snapshot_conversation([], "second task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v3"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "b.txt", "content": "new"})
+        la.run_tool(self.ctx, "delete_file", {"path": "c.txt"})
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "second task")
+        self.assertEqual(len(result["undone"]), 3)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v2")
+        self.assertFalse((self.root / "b.txt").exists())
+        self.assertEqual((self.root / "c.txt").read_text(encoding="utf-8"),
+                         "keep")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "first task")
+        self.assertEqual(len(result["undone"]), 1)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertEqual(self.ctx.checkpoints, [])
+
+    def test_undo_last_task_no_changes_and_no_task(self):
+        # Issue #383: no task yet, and a task that changed no files,
+        # both report cleanly and touch nothing; the no-change task is
+        # consumed so the next call reaches the task before it.
+        result = self.ctx.undo_last_task()
+        self.assertIsNone(result["checkpoint"])
+        self.assertEqual(result["undone"], [])
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        self.ctx.snapshot_conversation([], "changing task")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        self.ctx.snapshot_conversation([], "read-only task")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "read-only task")
+        self.assertEqual(result["undone"], [])
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v2")
+        result = self.ctx.undo_last_task()
+        self.assertEqual(result["checkpoint"]["label"], "changing task")
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+
+    def test_repl_undo_task_keeps_conversation(self):
+        # Issue #383: /undo-task reverts the files but, unlike
+        # /rewind, leaves the messages exactly as they are.
+        provider = ScriptedProvider([])
+        provider.model = "mock-model"
+        (self.root / "a.txt").write_text("v1", encoding="utf-8")
+        messages = [{"role": "user", "content": "hello"}]
+        self.ctx.snapshot_conversation(messages, "change a")
+        la.run_tool(self.ctx, "read_file", {"path": "a.txt"})
+        la.run_tool(self.ctx, "write_file",
+                    {"path": "a.txt", "content": "v2"})
+        messages.append({"role": "user", "content": "change a"})
+        session = la.ReplSession(provider, self.ctx, messages,
+                                 la.build_system_prompt(self.ctx), {},
+                                 max_steps=40)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(la.handle_repl_command("/undo-task", session))
+            self.assertTrue(la.handle_repl_command("/undo-task", session))
+        self.assertIn("Undid 'change a': 1 file change(s) reverted",
+                      out.getvalue())
+        self.assertIn("Nothing to undo", out.getvalue())
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"),
+                         "v1")
+        self.assertEqual(messages, [{"role": "user", "content": "hello"},
+                                    {"role": "user",
+                                     "content": "change a"}])
+
     def test_diff_empty_session(self):
         self.assertEqual(la.format_session_diff(self.ctx),
                          "No file changes this session.")

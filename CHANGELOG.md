@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `.gitignore` leading-slash patterns now work: `/generated/` and
+  `/root-only.txt` anchor to the project root (and `!/important.log`
+  re-includes only the root file), as git specifies and the
+  `_gitignore_rules` docstring already claimed. The leading slash was
+  being compiled into the match regex, so project-relative paths —
+  which have no leading slash — could never match, and root-anchored
+  entries were silently ignored by `list_files` / `search_code`.
+  2 new selftests.
+
 - macOS CI coverage (fixes #320): `.github/workflows/selftest.yml`
   gains a `selftest-macos` job (`macos-latest`, Python 3.12) running
   the same full selftest as the Linux 3.10/3.14 matrix, so

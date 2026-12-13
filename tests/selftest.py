@@ -2833,6 +2833,46 @@ class TestListFiles(unittest.TestCase):
         self.assertIn("docs/notes.tmp", out)
         self.assertIn("important.log", out)
 
+    def test_gitignore_leading_slash_anchors_to_root(self):
+        # "/generated/" and "/root-only.txt" match only at the project
+        # root; the same names nested under src/ stay listed. The
+        # leading slash used to be compiled into the regex, so these
+        # patterns never matched anything.
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text(
+                "/generated/\n/root-only.txt\n", encoding="utf-8")
+            for rel in ["generated/out.js", "src/generated/keep.js",
+                        "root-only.txt", "src/root-only.txt", "keep.py"]:
+                p = Path(tmp) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "keep.py",
+                                   "src/generated/keep.js",
+                                   "src/root-only.txt"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gitignore_leading_slash_negation_anchors_to_root(self):
+        # "!/important.log" re-includes only the root file; a nested
+        # important.log is still caught by the unanchored "*.log".
+        tmp = tempfile.mkdtemp()
+        try:
+            ctx = la.Context(tmp, auto_yes=True, print_fn=lambda *a: None)
+            (Path(tmp) / ".gitignore").write_text(
+                "*.log\n!/important.log\n", encoding="utf-8")
+            for rel in ["important.log", "a.log", "src/important.log",
+                        "keep.py"]:
+                p = Path(tmp) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x", encoding="utf-8")
+            out = la.run_tool(ctx, "list_files", {}).splitlines()
+            self.assertEqual(out, [".gitignore", "important.log", "keep.py"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_dir_only_pattern_keeps_same_named_file(self):
         tmp = tempfile.mkdtemp()
         try:

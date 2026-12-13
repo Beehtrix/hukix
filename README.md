@@ -194,6 +194,22 @@ session. A memory file can split instructions across focused files with
 an `@path` line (e.g. `@testing.md`), resolved relative to the memory
 file; import cycles are reported and missing files warn instead of
 crashing.
+Put the project's hard intent in `INTENT.md` in the project root and
+Hukix loads it into every session like a memory file. Its
+machine-readable rules also power the intent drift alarm: bullets
+under a `Do not touch` heading are path globs the agent must not
+change, and bullets under `Must keep` must hold after a change
+(`src/auth.py contains "require_login"`,
+`src/auth.py must not contain "debug_bypass"`, `LICENSE exists`; a
+bare path under `Must keep` means the file must exist). The same
+rules can be written anywhere with `- forbid: <glob>` or
+`- require: <rule>`. After a file write, edit, delete or move that
+conflicts with a rule, the tool result carries an `[intent drift
+alarm]` note and the same warning is printed. The change is kept:
+fix it, or update `INTENT.md` if the intent has changed. Editing
+`INTENT.md` itself never alarms, prose in it is loaded for the model
+but ignored by the checker, and `hukix doctor` re-checks the
+`Must keep` rules against the files on disk when `INTENT.md` exists.
 `--system-prompt` / `--system-prompt-file` replace the built-in base
 prompt, and `--append-system-prompt` / `--append-system-prompt-file`
 append extra instructions; the effective prompt is always composed in
@@ -385,7 +401,7 @@ to its token count; `HUKIX_DEBUG=1` prints the budget in force.
 ## Development
 
 ```bash
-python3 -m unittest tests.selftest   # 813 tests, no network or API key —
+python3 -m unittest tests.selftest   # 825 tests, no network or API key —
                                      # a scripted mock provider drives the
                                      # real loop and tools end to end
 ```

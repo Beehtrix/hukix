@@ -2228,6 +2228,293 @@ def tool_remember(ctx, fact, source=None):
     return "remembered in %s: %s" % (AUTO_MEMORY_REL, fact)
 
 
+# --------------------------------------------------------------------------
+# Intent drift alarm (issue #346): warn when a change conflicts with
+# INTENT.md
+#
+# INTENT.md sits in the project root next to the memory files, and
+# load_memory_files loads it into every session like one of them, so
+# the model reads the intent before it acts. On top of that, a
+# successful write/edit/delete/move is checked against the file's
+# machine-readable rules and any conflict is reported as an alarm on
+# the tool result (so the model can react) and printed to the user.
+# The change itself is not blocked or reverted: the issue asks for a
+# warning, and blocking would make INTENT.md a second permission
+# system. Editing INTENT.md itself never alarms: it is the remedy.
+#
+# The rule grammar is deliberately tiny and deterministic, so a
+# check never depends on a model call. Bullets under a "Do not touch"
+# heading are path globs (fnmatch, matched against the
+# project-relative path); bullets under "Must keep" are one of:
+#
+#   src/auth.py contains "require_login"
+#   src/auth.py must not contain "debug_bypass"
+#   LICENSE exists
+#
+# (a bare path under "Must keep" means exists). The same rules can be
+# written anywhere in the file with an explicit prefix:
+#
+#   - forbid: secrets/**
+#   - require: src/auth.py contains require_login
+#
+# Everything else in INTENT.md is prose for the model: headings and
+# bullets that do not parse as a rule are ignored by the checker.
+# --------------------------------------------------------------------------
+
+INTENT_FILENAME = "INTENT.md"
+_INTENT_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_INTENT_BULLET_RE = re.compile(r"^\s*-\s+(.+?)\s*$")
+_INTENT_PREFIX_RE = re.compile(r"^(forbid|require)\s*:\s*(.+)$", re.IGNORECASE)
+_INTENT_READ_CAP = 1024 * 1024
+
+
+def _intent_clean_token(token):
+    token = (token or "").strip().strip("`").strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+        token = token[1:-1].strip()
+    token = token.strip("`").strip()
+    while token.startswith("./"):
+        token = token[2:]
+    return token
+
+
+def _intent_rule_path_ok(path):
+    """Refuse rules pointing outside the project root."""
+    if not path or path.startswith("/") or path.startswith("~"):
+        return False
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    return bool(parts) and ".." not in parts
+
+
+def _parse_intent_required(bullet):
+    """One 'Must keep' bullet as {path, kind, text}, or None."""
+    bullet = bullet.strip()
+    match = re.match(r"^(\S+)\s+must not contain\s+(.+)$", bullet)
+    kind = "absent" if match else None
+    if not match:
+        match = re.match(r"^(\S+)\s+contains\s+(.+)$", bullet)
+        kind = "contains" if match else None
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": kind,
+                    "text": _intent_clean_token(match.group(2))}
+        return None
+    match = re.match(r"^(\S+)\s+exists$", bullet)
+    if match:
+        path = _intent_clean_token(match.group(1))
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+        return None
+    if re.match(r"^\S+$", bullet):
+        path = _intent_clean_token(bullet)
+        if _intent_rule_path_ok(path):
+            return {"path": path, "kind": "exists", "text": ""}
+    return None
+
+
+def parse_intent(text):
+    """Machine-readable rules from INTENT.md text.
+
+    Returns {"forbidden": [glob, ...],
+             "required": [{path, kind, text}, ...]} where kind is
+    "exists", "contains" or "absent". Prose and unparseable bullets
+    are ignored, so hand-written intent notes never break the check.
+    """
+    rules = {"forbidden": [], "required": []}
+    section = None
+    for line in (text or "").splitlines():
+        heading = _INTENT_HEADING_RE.match(line.strip())
+        if heading:
+            title = heading.group(1).lower()
+            if ("do not touch" in title or "forbidden" in title
+                    or "never" in title):
+                section = "forbidden"
+            elif ("must keep" in title or "required" in title
+                    or "must have" in title):
+                section = "required"
+            else:
+                section = None
+            continue
+        bullet_match = _INTENT_BULLET_RE.match(line)
+        if not bullet_match:
+            continue
+        bullet = bullet_match.group(1).strip()
+        prefix = _INTENT_PREFIX_RE.match(bullet)
+        if prefix:
+            rest = prefix.group(2).strip()
+            if prefix.group(1).lower() == "forbid":
+                glob = _intent_clean_token(rest.split()[0]) \
+                    if rest.split() else ""
+                # A glob may contain spaces only in quotes; the first
+                # token is the pattern, matching the required grammar.
+                if glob:
+                    rules["forbidden"].append(glob)
+            else:
+                rule = _parse_intent_required(rest)
+                if rule:
+                    rules["required"].append(rule)
+            continue
+        if section == "forbidden":
+            glob = _intent_clean_token(bullet)
+            if glob:
+                rules["forbidden"].append(glob)
+        elif section == "required":
+            rule = _parse_intent_required(bullet)
+            if rule:
+                rules["required"].append(rule)
+    return rules
+
+
+def load_intent(root):
+    """Parsed INTENT.md rules for a project, or None when there is none."""
+    try:
+        text = (Path(root) / INTENT_FILENAME).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return parse_intent(text)
+
+
+def _intent_path_matches(pattern, rel_path):
+    """True when a forbidden glob matches a project-relative path.
+
+    fnmatch with a directory-prefix fallback: "secrets/", "secrets"
+    and "secrets/**" all cover files under secrets/.
+    """
+    rel = rel_path.replace("\\", "/").strip("/")
+    pat = pattern.replace("\\", "/").strip()
+    while pat.endswith("/"):
+        pat = pat[:-1]
+    if fnmatch.fnmatchcase(rel, pat):
+        return True
+    if not any(char in pat for char in "*?["):
+        return rel == pat or rel.startswith(pat + "/")
+    return False
+
+
+def _intent_touches(target, changed_paths):
+    """True when a changed path is, contains, or is inside the target."""
+    target = target.replace("\\", "/").strip("/")
+    for changed in changed_paths:
+        changed = changed.replace("\\", "/").strip("/")
+        if (changed == target or target.startswith(changed + "/")
+                or changed.startswith(target + "/")):
+            return True
+    return False
+
+
+def intent_warnings(root, changed_paths=None):
+    """INTENT.md conflicts as warning strings ([] when INTENT.md is
+    absent, has no matching rules, or nothing drifts).
+
+    changed_paths is the project-relative paths a tool call just
+    touched: forbidden globs only count against an actual change, so
+    with changed_paths=None (the whole-project check /doctor runs)
+    only the "must keep" rules are evaluated against the files on
+    disk. A required rule is only re-checked when its own path was
+    touched, so pre-existing drift does not re-alarm on every
+    unrelated edit.
+    """
+    root_path = Path(root)
+    rules = load_intent(root_path)
+    if rules is None:
+        return []
+    warnings = []
+    if changed_paths is not None:
+        for pattern in rules["forbidden"]:
+            for changed in changed_paths:
+                if changed == INTENT_FILENAME:
+                    continue
+                if _intent_path_matches(pattern, changed):
+                    warnings.append(
+                        "change to %s matches a 'do not touch' rule in "
+                        "%s: %s" % (changed, INTENT_FILENAME, pattern))
+    for rule in rules["required"]:
+        if (changed_paths is not None
+                and not _intent_touches(rule["path"], changed_paths)):
+            continue
+        target = root_path / rule["path"]
+        try:
+            resolved = target.resolve()
+            resolved.relative_to(root_path.resolve())
+        except (OSError, ValueError):
+            continue
+        if not target.is_file():
+            if rule["kind"] in ("exists", "contains"):
+                warnings.append(
+                    "%s requires %s to %s, but it is missing"
+                    % (INTENT_FILENAME, rule["path"],
+                       "exist" if rule["kind"] == "exists"
+                       else 'contain "%s"' % rule["text"]))
+            continue
+        if rule["kind"] == "exists":
+            continue
+        try:
+            content = target.read_bytes()[:_INTENT_READ_CAP].decode(
+                "utf-8", errors="replace")
+        except OSError:
+            continue
+        if rule["kind"] == "contains" and rule["text"] not in content:
+            warnings.append(
+                '%s requires %s to contain "%s", but it does not'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+        elif rule["kind"] == "absent" and rule["text"] in content:
+            warnings.append(
+                '%s requires %s to not contain "%s", but it does'
+                % (INTENT_FILENAME, rule["path"], rule["text"]))
+    seen = set()
+    unique = []
+    for warning in warnings:
+        if warning not in seen:
+            seen.add(warning)
+            unique.append(warning)
+    return unique
+
+
+def _intent_changed_paths(ctx, name, args):
+    """Project-relative paths a file tool call touched, for the alarm."""
+    keys = ("src", "dst") if name == "move_file" else ("path",)
+    root_path = Path(ctx.root)
+    rels = []
+    for key in keys:
+        raw = (args or {}).get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_path / candidate
+        try:
+            rel = str(candidate.resolve().relative_to(
+                root_path.resolve())).replace(os.sep, "/")
+        except (OSError, ValueError):
+            rel = raw.replace("\\", "/").strip("/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+        rels.append(rel)
+    return rels
+
+
+def _intent_alarm(ctx, name, args):
+    """The alarm block for a finished file change, or "" when clean.
+
+    Any failure here must never break the tool call that already
+    succeeded: the caller treats exceptions as no alarm.
+    """
+    warnings = intent_warnings(
+        ctx.root, _intent_changed_paths(ctx, name, args))
+    if not warnings:
+        return ""
+    joined = "; ".join(warnings)
+    try:
+        ctx.print_fn("warning: intent drift: %s" % joined)
+    except Exception:
+        pass
+    return ("\n[intent drift alarm] %s. The change was kept (this is a "
+            "warning, not a block): fix it, or update %s if the intent "
+            "has changed." % (joined, INTENT_FILENAME))
+
+
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea"}
 
 _LIST_FILES_CAP = 500
@@ -7914,6 +8201,15 @@ def run_tool(ctx, name, args):
             ctx.auto_yes = saved_auto_yes
         if name in ("write_file", "edit_file") and not result.startswith("error"):
             result += _run_hook(ctx, "after_write")
+        if name in ("write_file", "edit_file", "delete_file",
+                    "move_file") and not result.startswith("error"):
+            # Intent drift alarm (issue #346): a warning appended to
+            # the result and printed to the user, never a block. A
+            # checker failure must not break a call that succeeded.
+            try:
+                result += _intent_alarm(ctx, name, args or {})
+            except Exception:
+                pass
         if name in UNTRUSTED_TOOLS and not result.startswith("error"):
             result = wrap_untrusted_content(name, result)
     post = run_lifecycle_hook(ctx, "PostToolUse",
@@ -12212,6 +12508,9 @@ def load_memory_files(root, include_project=True):
     once. Each file's @imports are expanded and its text capped at
     12000 chars, as load_memory always did. The loaded set is
     debug-logged so the order is visible with --verbose / --debug-file.
+    The project-root INTENT.md loads after the hierarchical files as
+    well (issue #346), so the intent drift alarm and the model read
+    the same text.
 
     With include_project=False (issue #86, untrusted folder) only the
     user-level file loads — project memory is project-supplied text,
@@ -12254,6 +12553,13 @@ def load_memory_files(root, include_project=True):
         # as ../AGENTS.md and the project file as HUKIX.md.
         label = os.path.relpath(candidate, root_path)
         _add(candidate, label)
+    # INTENT.md (issue #346) loads with the project memory, after the
+    # hierarchical files and before auto-memory: the model reads the
+    # intent every session, and the drift alarm checks each change
+    # against it. Only the root file counts, and (like all project
+    # memory) it is skipped for an untrusted folder, because the
+    # include_project=False return above already happened.
+    _add(root_path / INTENT_FILENAME, INTENT_FILENAME)
     # Auto-memory (issue #50) loads last: facts distilled from earlier
     # sessions, after the user-authored memory files they supplement.
     _add(_auto_memory_file(root_path), ".hukix/memory.md")
@@ -15819,6 +16125,29 @@ def run_doctor_checks(ctx, provider=None, check_endpoint=True,
                        "detail": "Loophalt scanner not found",
                        "fix": "pip install loophalt, or set "
                               "LOOPHALT_SCANNER to the path of loophalt.py"})
+
+    # Intent drift (issue #346): only reported when INTENT.md exists,
+    # so a project without one keeps its previous checkup. This is
+    # the whole-project half of the alarm: each change is checked as
+    # it lands, and here the "must keep" rules are re-checked against
+    # the files on disk (a "do not touch" glob needs a change to
+    # conflict with, so it only counts rules).
+    intent = load_intent(ctx.root)
+    if intent is not None:
+        violations = intent_warnings(ctx.root)
+        rule_count = len(intent["forbidden"]) + len(intent["required"])
+        if violations:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "warn",
+                           "detail": "; ".join(violations),
+                           "fix": "fix the drift, or update "
+                                  "INTENT.md if the intent has changed"})
+        else:
+            checks.append({"name": "Intent (INTENT.md)",
+                           "status": "pass",
+                           "detail": "%d rule(s) in INTENT.md, no "
+                                     "drift" % rule_count,
+                           "fix": None})
 
     return checks
 
